@@ -1153,8 +1153,13 @@ class Hc:
                     return "unknown", f"hc get {address} gave no answer"
             known[address] = labels
             if isinstance(labels, dict) and labels.get("tempo-fleet-run") == rec["run_id"]:
-                space = next((sid for sid, (_, terms) in (herdr_spaces() or {}).items() if address in terms), None)
-                return "found", {"terminal": address, "name": self.term_name(rec["key"]), "space": space}
+                spaces = herdr_spaces()
+                space = space_of(address, spaces)
+                got = {"terminal": address, "space": space,
+                       "name": self.space_name(rec["key"]) if space else self.term_name(rec["key"])}
+                if spaces is None and tempo_os.which("herdr-app"):
+                    got["space_unread"] = True  # it may be in one all the same: `stop` asks again
+                return "found", got
         if not tempo_os.which("herdr-app"):
             return "none", None
         # a space is made before its terminal is labelled: an unlabelled one in the worker's space may be this run's
@@ -1283,6 +1288,11 @@ def herdr_spaces():
                 for sp in json.loads(r.stdout).get("spaces") or []}
     except (ValueError, AttributeError, KeyError, TypeError):
         return None
+
+
+def space_of(terminal, spaces):
+    """The id of the space that holds the terminal, None when none does or `spaces` could not be listed."""
+    return next((sid for sid, (_, terminals) in (spaces or {}).items() if terminal in terminals), None)
 
 
 def space_holds_only(space, terminal):
@@ -1431,7 +1441,8 @@ class Headless:
         return {"terminal": str(Headless.proc.pid), "pid": Headless.proc.pid, "log_offset": offset}
 
     def look(self, rec):
-        """As Hc.look: by the session id on a command line of the process listing."""
+        """As Hc.look: by the session id and the worker's name on a command line of the process listing. The id alone
+        may be that of a session you resumed by hand."""
         try:
             table = tempo_procs.snapshot()
         except Exception as e:
@@ -1439,7 +1450,8 @@ class Headless:
         if os.getpid() not in table:
             return "unknown", "the process listing did not answer"
         for pid, p in table.items():
-            if rec["session_id"] in (p.get("command") or ""):
+            command = p.get("command") or ""
+            if rec["session_id"] in command and f"tempo-fleet {rec['key']}" in command:
                 return "found", {"terminal": str(pid), "pid": pid}
         return "none", None
 
@@ -1651,7 +1663,7 @@ def launch(rec, message=None, resume=None):
     mark = {"at": now(), "step": "run", "back": before, "supervisor": os.getpid()}
     log_file = log_path(key, "jsonl")
     fields = dict(run_id=run_id, session_id=session, status="STARTING", session_closed=None, launching=mark,
-                  pending=message, terminal=None, pid=None, space=None)
+                  pending=message, terminal=None, pid=None, space=None, space_unread=None)
     if headless:
         fields["log_offset"] = log_file.stat().st_size if log_file.exists() else 0
     started = []
@@ -4241,6 +4253,10 @@ def close_session(rec):
     left open. `end` itself reads a backend that does not answer as nothing to end."""
     b = backend_of(rec)
     headless = isinstance(b, Headless)
+    if rec.get("space_unread") and not rec.get("space"):
+        space = space_of(rec["terminal"], herdr_spaces())
+        if space:
+            rec = {**rec, "space": space, "name": b.space_name(rec["key"])}
 
     def runs():
         if headless:
@@ -4269,7 +4285,12 @@ def close_session(rec):
 def space_left(rec):
     """What the STOP line adds when the Herdr space the fleet opened for the worker is still there."""
     if not rec.get("space"):
-        return ""
+        if not rec.get("space_unread"):
+            return ""
+        spaces, name = herdr_spaces(), Hc.space_name(rec["key"])
+        if spaces is None:
+            return f'; the Herdr spaces could not be listed: its space "{name}" may still be open'
+        return f'; its Herdr space "{name}" is still open' if space_of(rec["terminal"], spaces) else ""
     name = rec.get("name") or rec["space"]
     for _ in range(10):  # the window may still be closing it
         spaces = herdr_spaces()
@@ -4291,7 +4312,7 @@ def close_failed_session(rec):
         info = b.info(rec, strict=True)
         if info is None:  # its terminal is gone: the space may still be open, and a new launch would open a second one
             if not (rec.get("space") and space_holds_only(rec["space"], rec["terminal"])):
-                return ""
+                return space_left(rec)  # "" when it is gone too
             return close_session(rec) or "; closed its space"
         if info.get("state", "live") != "live":
             return ""
@@ -4325,11 +4346,12 @@ def look_again(rec):
     """`stop` again of a worker whose stop could not close everything: look for the session of that run once more and
     end it. The reason then says what is still open. Returns what the STOP line adds."""
     known = rec.get("terminal") or rec.get("pid")
-    kind, got = "found", {}
+    kind, got, seen = "found", {}, {}
     if not known or rec["backend"] == "headless":  # a pid may be another process's by now
         kind, got = backend_of(rec).look(rec)
     if kind == "found":
-        note = close_session(rec if known else {**rec, **got})
+        seen = {} if known else got
+        note = close_session({**rec, **seen})
         said = note or "; its session is closed"
     elif kind == "none" and (known or now() - (rec.get("ended") or 0) >= SENDING_MAX):
         # an unrecorded run's: until then the backend's own program may still open it
@@ -4337,7 +4359,7 @@ def look_again(rec):
     else:
         note = said = not_found(rec, kind, got)
     task = re.search(r"; (?:its task could not be read|tempo_state set failed).*", rec["reason"], re.S)
-    update_if(rec["key"], {"ABORTED"}, reason=STOPPED + note + (task.group() if task else ""))
+    update_if(rec["key"], {"ABORTED"}, reason=STOPPED + note + (task.group() if task else ""), **seen)
     return said
 
 
@@ -4393,10 +4415,12 @@ def stop_one(key):
         warn_unread(e, key)
         note = "; fleet record could not be read: check that its session ended"
     mark = rec.get("launching") or {}
+    seen = {}  # what the look found: recorded, so that a second stop closes what this one could not
     if mark.get("step") == "run":
         kind, got = backend_of(rec).look(rec)
         if kind == "found":
-            rec = {**rec, **got}
+            seen = got
+            rec = {**rec, **seen}
         else:
             note += not_found(rec, kind, got, mark["at"])
     if rec.get("terminal") or rec.get("pid"):
@@ -4411,7 +4435,7 @@ def stop_one(key):
             note += f"; tempo_state set failed: {(r.stderr or r.stdout).strip()[:200]}"
     rec = end_run(rec)
     rec = update(key, status="ABORTED", reason=STOPPED + note, ended=now(), stop=None, launching=None,
-                 sending=None, supervisor_pid=None, supervisor_start=None) or rec
+                 sending=None, supervisor_pid=None, supervisor_start=None, **seen) or rec
     ledger(rec, "ABORTED")
     log(key, "stopped" + note)
     print(f"STOP: {key} ABORTED{note}")

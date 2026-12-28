@@ -1778,8 +1778,10 @@ class Looks(Base):
         rec = {"key": "K-1", "session_id": "sid-7", "run_id": "r"}
         own = {os.getpid(): {"command": "python"}}
         for table, want in ((own, ("none", None)), ({}, "unknown"),
-                            ({**own, 42: {"command": "claude -p --session-id sid-7"}},
-                             ("found", {"terminal": "42", "pid": 42}))):
+                            ({**own, 41: {"command": "claude --resume sid-7"},  # one you resumed by hand
+                              42: {"command": "claude -p --session-id sid-7 --name tempo-fleet K-1 --settings {}"}},
+                             ("found", {"terminal": "42", "pid": 42})),
+                            ({**own, 41: {"command": "claude --resume sid-7"}}, ("none", None))):
             with mock.patch.object(tempo_procs, "snapshot", lambda: table):
                 got = tempo_fleet.Headless().look(rec)
                 self.assertEqual(got[0] if want == "unknown" else got, want)
@@ -3483,6 +3485,75 @@ class Stop(Base):
                     self.assertEqual(self.fleet("stop", "K-1").strip(),
                                      "STOP: K-1 already ABORTED; its session is closed")
         self.assertIn("STOP: no worker is live", self.fleet("stop", "--all"))
+
+    def unrecorded(self):
+        """A worker whose launch was never recorded: its terminal t1 runs in the space sp1."""
+        put(self.fake / "hc.json", json.dumps({"next": 9, "sent": [], "terms": {"t1": {
+            "address": "t1", "labels": {"tempo-fleet": "K-1", "tempo-fleet-run": "run1"}, "state": "live",
+            "status": "idle", "turn": 1, "screen": ""}}}))
+        self.herdr_up(spaces={"sp1": {"name": "tempo: K-1", "terminal": "t1"}})
+        self.record(status="STARTING", terminal=None,
+                    launching={"at": time.time(), "step": "run", "back": "QUEUED", "supervisor": 1})
+
+    def failing(self, part, times=10 ** 6):
+        """run(), whose first `times` calls that match `part` time out."""
+        real, left = tempo_fleet.run, [times]
+
+        def run(cmd, *a, **k):
+            if re.search(part, " ".join(map(str, cmd))) and left[0]:
+                left[0] -= 1
+                return subprocess.CompletedProcess(cmd, 127, "", "timed out")
+            return real(cmd, *a, **k)
+
+        return mock.patch.object(tempo_fleet, "run", run)
+
+    def test_a_space_that_a_stop_of_an_unrecorded_run_left_open_is_closed_by_the_next_one(self):
+        for part, says in (("space.close", 'its Herdr space "tempo: K-1" is still open'),
+                           ("herdr-app ls", 'could not be listed: its space "tempo: K-1" may still be open')):
+            with self.subTest(part):
+                self.unrecorded()
+                with self.failing(part), mock.patch.object(tempo_fleet.time, "sleep"):
+                    self.assertIn(says, self.fleet("stop", "K-1"))
+                self.assertEqual((self.hc()["terms"], self.herdr()["closed"]), ({}, []))
+                tempo_fleet.update("K-1", ended=time.time() - 400)
+                self.assertEqual(self.fleet("stop", "K-1").strip(),
+                                 "STOP: K-1 already ABORTED; its session is closed")
+                self.assertEqual((self.herdr()["closed"], tempo_fleet.load("K-1")["reason"]),
+                                 (["sp1"], "stopped by you"))
+
+    def test_one_failed_list_of_spaces_leaves_no_space_open(self):
+        self.unrecorded()
+        with self.failing("herdr-app ls", times=1):
+            self.assertEqual(self.fleet("stop", "K-1").strip(), "STOP: K-1 ABORTED")
+        self.assertEqual(self.herdr()["closed"], ["sp1"])
+
+    def test_stop_of_a_failed_worker_names_the_space_it_leaves(self):
+        for case, extra, part, says in (("not listed", [], "herdr-app ls", "the Herdr spaces could not be listed"),
+                                        ("another tab", ["t9"], "nothing", "stays open: it holds another terminal")):
+            with self.subTest(case):
+                put(self.fake / "hc.json", json.dumps({"next": 9, "sent": [], "terms": {}}))
+                self.herdr_up(spaces={"sp1": {"name": "tempo: K-1", "terminal": "t1", "extra": extra}})
+                self.record(status="FAILED", reason="run ended with no task folder", terminal="t1", space="sp1",
+                            name="tempo: K-1")
+                with self.failing(part):
+                    out = self.fleet("stop", "K-1")
+                self.assertIn("STOP: K-1 already FAILED; ", out)
+                self.assertIn(says, out)
+
+    def test_a_second_stop_leaves_a_session_you_resumed_by_hand(self):
+        sid = str(uuid.uuid4())
+        child = subprocess.Popen([PY, "-c", "import time; time.sleep(60)", "claude", "--resume", sid],
+                                 start_new_session=True)
+        self.addCleanup(child.wait)
+        self.addCleanup(child.kill)
+        self.record(backend="headless", status="ABORTED", reason="stopped by you; a session may still run",
+                    ended=time.time() - 400, session_id=sid)
+        # only these two are listed, so no other process can be taken for it
+        table = {os.getpid(): {"command": "python"}, child.pid: {"command": f"claude --resume {sid}"}}
+        with mock.patch.object(tempo_procs, "snapshot", lambda: table):
+            out = self.fleet("stop", "K-1")
+        self.assertIn("no session of its run was found", out)
+        self.assertIsNone(child.poll())
 
     def test_the_state_command_of_a_stop_starts_no_import(self):
         d = self.task("PD-8")
