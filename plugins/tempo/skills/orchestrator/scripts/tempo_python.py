@@ -333,8 +333,9 @@ _no_rerun = set()  # the runs again that failed in this process: a second check 
 
 def rerun_hook(raw, limit=None):
     """Run this hook's own file again on the recorded Python, with `raw` as its stdin, and print what it printed.
-    Returns its exit code, or None when no recorded Python works. It never searches and takes `limit` seconds at most
-    (HOOK_S by default)."""
+    Returns its exit code, or None when no recorded Python works: also when the run failed and printed nothing, so that
+    the caller goes on by itself. It never searches and takes `limit` seconds at most (HOOK_S by default). The run is
+    told in TEMPO_HOOK_END by when it has to have printed."""
     known = record()
     if os.environ.get(MARK) or not known or not os.path.isfile(known["path"]):
         return None
@@ -348,6 +349,7 @@ def rerun_hook(raw, limit=None):
         return None
     env = {**os.environ, MARK: "2:"}
     env.pop("__PYVENV_LAUNCHER__", None)
+    env["TEMPO_HOOK_END"] = str(time.time() + end - time.monotonic() - 1.0)  # 1 s to print and exit
     try:
         r = subprocess.run([known["path"], os.path.abspath(sys.argv[0]), *sys.argv[1:]], input=raw, capture_output=True,
                            text=True, encoding="utf-8", errors="replace", env=env,
@@ -355,6 +357,9 @@ def rerun_hook(raw, limit=None):
     except (OSError, subprocess.SubprocessError):
         _no_rerun.add(tried)
         return None
-    sys.stdout.write(r.stdout)
     sys.stderr.write(r.stderr)
+    if r.returncode and not r.stdout:  # died with no answer
+        _no_rerun.add(tried)
+        return None
+    sys.stdout.write(r.stdout)
     return r.returncode

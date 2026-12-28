@@ -378,6 +378,8 @@ sys.exit(7 if answer else 3)
             self.assertEqual(out.getvalue(), 'got {"a": 1}\n')
             hook.write_text("import time\ntime.sleep(30)\n", encoding="utf-8")
             self.assertIsNone(tempo_python.rerun_hook("{}"))
+            hook.write_text("import sys\nsys.exit(1)\n", encoding="utf-8")  # died with no answer: not answered
+            self.assertIsNone(tempo_python.rerun_hook('{"b": 1}'))
             os.environ["TEMPO_PYTHON_SWITCH"] = "2:"
             self.assertIsNone(tempo_python.rerun_hook("{}"))
 

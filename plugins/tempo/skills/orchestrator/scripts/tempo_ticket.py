@@ -35,7 +35,8 @@ if __name__ == "__main__":  # on a fixed Python, before anything else
 
 if sys.platform == "win32":
     for _s in (sys.stdin, sys.stdout, sys.stderr):
-        _s.reconfigure(encoding="utf-8")
+        if hasattr(_s, "reconfigure"):  # a hook may hold stdout in a StringIO
+            _s.reconfigure(encoding="utf-8")
 
 KINDS = ("STORY", "CRITERION", "DEPENDENCY", "STEP")
 STATES = ("OPEN", "PARTLY", "DONE", "BLOCKED", "ELSEWHERE")

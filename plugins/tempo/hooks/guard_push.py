@@ -389,7 +389,7 @@ def session_bases(raw="", off=None, broke=None, limit=None):
     if off is not None and unreadable and tempo_state and isinstance(unreadable[0], tempo_state.StoreError):
         off.append((tempo_state.hook_off(unreadable[0]), bases is not None))
     elif broke is not None and unreadable:
-        broke.append(("push guard's TEMPO-session rules", unreadable[0]))
+        broke.append(("push guard's TEMPO-session check", unreadable[0]))
     return bases
 
 

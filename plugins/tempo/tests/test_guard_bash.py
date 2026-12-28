@@ -32,8 +32,36 @@ class OneAnswer(Bash):
         self.assertEqual(self.bash("ls"), "")
         self.assertIn("this session runs a TEMPO task", self.reason(self.bash(DETACH)))
         self.assertIn("the base branch", self.reason(self.bash("git push origin develop")))
-        both = self.reason(self.bash(PUSH_AND_DETACH))
-        self.assertLess(both.index("the base branch"), both.index("this session runs a TEMPO task"))
+        both = self.reason(self.bash(PUSH_AND_DETACH))  # the push deny is final: the spawn check does not run
+        self.assertIn("the base branch", both)
+        self.assertNotIn("this session runs a TEMPO task", both)
+
+    def copy_with(self, script, header, line):
+        """A copy of the plugin whose `script` runs `line` first in the function `header` opens."""
+        copy = self.tmp / "plugin"
+        for part in ("hooks", "skills/orchestrator/scripts"):
+            shutil.copytree(PLUGIN / part, copy / part, ignore=shutil.ignore_patterns("__pycache__", "panel"))
+        changed = copy / "hooks" / script
+        text = changed.read_text(encoding="utf-8")
+        self.assertIn(header, text)
+        changed.write_text(text.replace(header, f"{header}    {line}\n", 1), encoding="utf-8")
+        return copy / "hooks" / "guard_bash.py"
+
+    def test_a_slow_spawn_check_does_not_cost_the_push_deny(self):
+        self.task()
+        slow = self.copy_with("guard_spawn.py", "def var_command(command):\n", "__import__('time').sleep(60)")
+        self.assertIn("the base branch", self.reason(self.bash(PUSH_AND_DETACH, None, slow)))
+
+    def test_windows_keeps_the_session_rules(self):
+        self.task()
+        script = self.tmp / "win.py"  # what posix needs is imported before the platform is changed
+        script.write_text("import contextlib, fnmatch, json, re, runpy, shlex, shutil, sqlite3, subprocess, sys, tempfile, threading\n"
+                          "sys.platform = 'win32'\n"
+                          f"sys.argv = [{str(PLUGIN / 'hooks' / 'guard_bash.py')!r}]\n"
+                          "runpy.run_path(sys.argv[0], run_name='__main__')\n", encoding="utf-8")
+        out = self.bash(DETACH, None, script)
+        self.assertIn("this session runs a TEMPO task", self.reason(out))
+        self.assertNotIn("crashed", out)
 
     def test_a_message_both_checks_give_is_said_once(self):
         self.task()
@@ -51,13 +79,8 @@ class OneAnswer(Bash):
 
     def test_a_check_that_crashes_is_named_and_the_other_one_still_decides(self):
         self.task()
-        copy = self.tmp / "plugin"
-        for part in ("hooks", "skills/orchestrator/scripts"):
-            shutil.copytree(PLUGIN / part, copy / part, ignore=shutil.ignore_patterns("__pycache__", "panel"))
-        push = copy / "hooks" / "guard_push.py"
-        push.write_text(push.read_text(encoding="utf-8").replace(
-            "def segments(command):\n", "def segments(command):\n    raise RuntimeError('boom')\n", 1), encoding="utf-8")
-        out = self.bash(PUSH_AND_DETACH, None, copy / "hooks" / "guard_bash.py")
+        broken = self.copy_with("guard_push.py", "def segments(command):\n", "raise RuntimeError('boom')")
+        out = self.bash(PUSH_AND_DETACH, None, broken)
         self.denies(out)
         self.assertIn("the push guard is off for this command, because it crashed: RuntimeError: boom",
                       json.loads(out)["systemMessage"])
@@ -76,10 +99,11 @@ class RunAgain(Base):
         self.task()
         store.FixedPython.setUp_blocked(self)
         store.FixedPython.record(self)
-        out = self.run_hook("guard_bash.py", {"tool_input": {"command": PUSH_AND_DETACH}, "cwd": str(self.repo)},
-                            self.without)
-        self.denies(out)
-        for part in ("the base branch", "this session runs a TEMPO task"):
+        for command, part in (("git push origin develop", "the base branch"),  # the push check starts the run again,
+                              ("git push origin feat/x; " + DETACH, "this session runs a TEMPO task")):  # which does both
+            out = self.run_hook("guard_bash.py", {"tool_input": {"command": command}, "cwd": str(self.repo)},
+                                self.without)
+            self.denies(out)
             self.assertIn(part, json.loads(out)["hookSpecificOutput"]["permissionDecisionReason"])
 
 

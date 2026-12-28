@@ -21,7 +21,7 @@ Protect the base branch on the forge too (no direct pushes, no force pushes, PRs
 
 `hooks/hooks.json` installs these. "In a TEMPO session" means the session's Claude Code process has registered a task that is still open; outside one, only the first rule of the push guard applies and the other guards do nothing, except for the one shell-variable case below.
 
-Before Bash there is one hook, `guard_bash.py`: it runs the checks of `guard_push.py` and `guard_spawn.py` in one Python process and gives one answer. It denies when either denies (the push reason first when both do).
+Before Bash there is one hook, `guard_bash.py`: it runs the checks of `guard_push.py` and `guard_spawn.py` in one Python process and gives one answer. The push check runs first, and when it denies that is the answer: the spawn check is not run, so a command it is slow on cannot cost the push deny. Else the spawn check decides.
 
 | Hook | Event | What it does |
 |---|---|---|
@@ -36,9 +36,9 @@ Before Bash there is one hook, `guard_bash.py`: it runs the checks of `guard_pus
 
 The hooks read the store with a 1 s limit. They never import and never write a task. A guard that cannot read the store (damaged, too new, not imported yet, or a `python3` with an affected SQLite and no fixed Python recorded) lets the call through and says so: `TEMPO guard is off, so this call was not checked: <why>`, with the `db status` command to run. `reorient.py` then adds no note, and `session-end` still stops the session's processes. The rule against pushing a `tempo/` branch needs no store.
 
-The guards fail open by choice: an error inside a hook lets the command through, so a broken hook never blocks every Bash command. A Bash check that crashes, or cannot be loaded, is named with why in a `systemMessage` (`TEMPO guard: the push guard is off for this command, because it crashed: ...`), and the other check still runs. Input the hook cannot parse is passed without a word.
+The guards fail open by choice: an error inside a hook lets the command through, so a broken hook never blocks every Bash command. A Bash check that crashes, or cannot be loaded, is named with why in a `systemMessage` (`TEMPO guard: the push guard is off for this command, because it crashed: ...`), and the other check still runs. Input the hook cannot parse is passed without a word. `kill <pid>` stays allowed. When you want one blocked command through, add `TEMPO_ALLOW_KILL=1`, `TEMPO_ALLOW_RM=1` or `TEMPO_ALLOW_DETACH=1` to it.
 
-Claude Code ends a hook after its time limit (15 s for `guard_bash.py` and `guard_write.py`) and runs the call unchecked. `guard_bash.py` stops itself before that and names the check that did not finish. When Claude Code still ends a guard, only the session's transcript says so: at `init`, `set --stage` and `log --to`, `tempo_state.py` reads the transcripts of its session (the main one and the subagents') and prints once per session `GUARDS OFF: <n> commands or edits of this session ran unchecked, ...`, which the orchestrator passes on. A transcript that cannot be read, or whose form changed, says nothing: the lack of that line is no proof that every call was checked. `kill <pid>` stays allowed. When you want one blocked command through, add `TEMPO_ALLOW_KILL=1`, `TEMPO_ALLOW_RM=1` or `TEMPO_ALLOW_DETACH=1` to it.
+Claude Code ends a hook after its time limit (15 s for `guard_bash.py` and `guard_write.py`) and runs the call unchecked. `guard_bash.py` stops itself before that and names the check that did not finish. When Claude Code still ends a guard, only the session's transcript says so: at `init`, `set --stage` and `log --to`, `tempo_state.py` reads the transcripts of its session (the main one and the subagents') and prints once per session `GUARDS OFF: <n> commands or edits of this session ran unchecked, ...`, which the orchestrator passes on. A transcript that cannot be read, or whose form changed, says nothing: the lack of that line is no proof that every call was checked.
 
 ## Network
 
