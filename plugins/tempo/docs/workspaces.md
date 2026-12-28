@@ -4,7 +4,7 @@
 
 Read this when one request needs changes in more than one repo (an API and the app that calls it, a library and its users).
 
-![A workspace task: one plan across repos, a child task and PR per repo, joint QA, PRs marked ready in merge order](assets/workspace.svg)
+![A workspace task: one plan across repos, a child task and PR per repo, joint QA, a PR for each](assets/workspace.svg)
 
 ## Set up the workspace
 
@@ -29,14 +29,14 @@ Run `/tempo:feature`, `/tempo:bug` or `/tempo:plan` from the workspace folder. T
 5. Stops at GATE-PLAN. Autopilot accepts the plan, except while an explanation is pending.
 6. Runs one child task per repo, in `<repo>/.tempo/<task-id>/`, each ending in its own draft PR. An S or M slice goes straight to Work Orders from its plan slice; an L slice, or one with an open decision, runs its own triage, explore and spec. `tracker.md` in the workspace task folder holds the cross-repo status.
 7. Runs a joint QA across the task branches with `validation.steps`, then `validation.teardown`.
-8. Hands over every PR link and marks the PRs ready in merge order. With `limits.ci_rounds` above 0, each child then waits on its own CI, and the task ends when no child waits. The ticket moves to merged only once every PR merged.
+8. Marks the PRs ready, except one that must merge after another: that one stays a draft, and the final message says after which merge to mark it ready. Each child then watches its own PR, and the task ends when all of them are green and quiet. The ticket moves to merged only once every PR merged.
 
 ## Dependencies between slices
 
 | Kind | Meaning |
 |---|---|
 | blocks-start | the target slice starts only after the source passed Integrate; the source's build runs first so local artifacts (an installed library, a generated client) match it |
-| blocks-merge | the target PR is marked ready only after the source PR merged, so a CI auto-merge cannot merge it first; its body lists the source PR under "Depends on" |
+| blocks-merge | the target PR stays a draft, so a CI auto-merge cannot merge it first; you mark it ready after the source PR merged. Its body lists the source PR under "Depends on" |
 | blocks-validation | both can be built and merged; only the joint check waits for both |
 
 Only blocks-start orders the work. See `skills/triage-rubric/SKILL.md` §5.

@@ -1058,7 +1058,7 @@ def render_plan(plan, a, settings):
              f"{len(by)} nodes, {len(plan.get('edges') or [])} edges, {nw} waves; max weight "
              f"{settings.get('max_weight')}.  ",
              f"Critical path: {' > '.join(a['critical_path'])} (~{a['critical_hours']:g} h). Estimates ignore "
-             f"capacity and merge waits: they are a floor.", "",
+             f"capacity and the time you take to merge: they are a floor.", "",
              "Delivery: " + ("one stacked PR per repo at the end; you merge that one."
                              if delivery_of(plan, settings) == "stack" else "one PR per node; you merge each."), ""]
     for w in range(nw):

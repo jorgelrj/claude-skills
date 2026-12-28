@@ -125,8 +125,8 @@ Commands:
                                          links [{kind blocks|blocked_by|other, rel, key}], labels, priority,
                                          description}. Bad flags: TICKETS: FAILED <why>, exit 1; the tracker
                                          or its tool fails: TICKETS: FAILED <why>. Fix: <how>, exit 2
-  ci-rules [--out FILE]                  the repo's pr.ignored_checks, pr.reviewers, pr.reviewer_wait_minutes and
-                                         pr.open_findings as JSON, for `tempo_ci.py --rules FILE`. --out writes
+  ci-rules [--out FILE]                  the repo's pr.ignored_checks, pr.required_checks, pr.reviewers,
+                                         pr.reviewer_wait_minutes and pr.open_findings as JSON, for `tempo_ci.py --rules FILE`. --out writes
                                          FILE and prints CI-RULES: FILE  reviewers <n>  ignored <n>
   ticket-news KEY --task DIR [--start | --ack]
                                          what changed on the ticket since the task read it. --start saves its

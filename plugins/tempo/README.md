@@ -82,7 +82,9 @@ Details, updates and loading from a checkout: [install.md](docs/install.md).
 | EXPLAIN (optional) | only with `--explain`: a plain-words account of what will be built, before it is |
 | PLAN | a plan-only run, or a workspace task: approve the plan |
 | CRITERIA | `/tempo:qa` without `--auto`: approve the criteria it will check |
-| PR | always: review the PR and the decisions TEMPO took, and merge |
+| PR | only when a confirmed HIGH finding could not be fixed: open the PR with that risk, or not |
+
+A task ends when its PR is green and quiet: every check passed and every comment is handled. You review it and merge it. To change it later, run the `/tempo:feature --onto <task-id> <change>` line the final message gives.
 
 Escalations stop it too, on autopilot as well for the ones that need you: a COSTLY decision (a wrong reading that would cost data, access or a cross-repo contract), a bug that will not reproduce, a fix that changes intended behaviour, anything hard to undo, a source it cannot open, a loop past its limit. The full table, and what autopilot changes, is in [flows.md](docs/flows.md#where-you-are-needed).
 
@@ -90,7 +92,7 @@ Escalations stop it too, on autopilot as well for the ones that need you: a COST
 
 A run that stops for you can go unseen. When a run waits on you, TEMPO's own script sends the alert, so it reaches your phone with or without a push tool in the session. Nothing is sent until you set a channel up, except the desktop banner.
 
-- **What is sent.** An alert the moment a run waits on a question (a watched fleet or campaign worker's can come later, next point), then reminders after 15, 60 and 240 minutes. Reminders also show on the desktop and their title ends with `(waiting <age>)`. If the first alert was lost (the machine slept, the session ran an older plugin), the next scheduled check sends it. A wait on CI, a merge or a reviewer is `external` (one reminder, at 240 minutes); a pause you asked for sends nothing. A wait open more than 3 days gets no reminders. Fleet workers that get BLOCKED, STALLED or FAILED reach Pushover, and the Slack destination of the worker's repo, too.
+- **What is sent.** An alert the moment a run waits on a question (a watched fleet or campaign worker's can come later, next point), then reminders after 15, 60 and 240 minutes. Reminders also show on the desktop and their title ends with `(waiting <age>)`. If the first alert was lost (the machine slept, the session ran an older plugin), the next scheduled check sends it. A wait on someone else is `external` (one reminder, at 240 minutes); a pause you asked for sends nothing. A wait open more than 3 days gets no reminders. Fleet workers that get BLOCKED, STALLED or FAILED reach Pushover, and the Slack destination of the worker's repo, too.
 - **Who is alerted when, for a fleet or campaign worker's question.** While a session watches the worker, its question is held: no alert, reminder or digest row on any channel. Watching means the watcher runs: for a fleet worker the fleet watcher of the session that started it or of its repo, for a campaign node a watcher of its campaign; a `status --wait` that returned with a change counts for one more time limit. The alert goes out when that session asks you (it runs `tempo_notify.py relay <file>`), when the question is `notify.session_hold_minutes` old (default 10, `0` holds nothing; it can come up to 1 minute early), or within 15 seconds of the watcher stopping, with no scheduled check needed. A watcher not heard from for 5 minutes counts as stopped. With no watching session the alert goes out at once. A question the session answered with its own pick stays silent, unless the queued answer is dropped or refused, the same question is reported again, or it is relayed; a pick made while two or more children of a workspace worker wait silences none. An answer in your own words changes nothing. `external` and `pause` waits, waits of a task that is no worker, and BLOCKED, STALLED and FAILED workers are never held. A held question still shows in `/tempo:notify list`.
 - **Quiet hours.** With `quiet_hours`, nothing goes to Pushover or Slack inside it (the desktop banner is silent). At the first check after it ends, one digest per channel lists the open questions, the stale ones with their dismiss command, and the fleet workers blocked, stalled or failed overnight. It is sent even when no question is open, replaces the reminders due at that moment, and never replaces a Pushover emergency alert.
 
@@ -162,7 +164,7 @@ To pick a task up again:
 | It waits on a question | `/tempo:resume <task-id> <your answer>` |
 | A plan is approved | `/tempo:resume <task-id> build` |
 | Review hit its round limit | `/tempo:resume <task-id> review-limit <N>` |
-| CI-WAIT ran out of rounds | `/tempo:resume <task-id> ci-limit <N>` |
+| The PR ran out of fix rounds | `/tempo:resume <task-id> ci-limit <N>` |
 | A bug reporter answered | `/tempo:resume <task-id> reporter: <their words>` |
 | The PR got comments after the task ended | `/tempo:resume <task-id> <what to change>` |
 
@@ -170,11 +172,11 @@ When tasks pile up, `/tempo:cleanup` finishes merged tasks (ticket, local docs, 
 
 ## Review and QA are different checks
 
-Review reads the diff: one reviewer per lens (correctness, security, spec and conventions), then a verifier that drops false positives and ranks the rest. QA uses the product: it starts the app and checks each acceptance criterion as a user would, with a screenshot or a saved response as proof. A change can pass review and fail QA. A review lens that did not run blocks the PR until a full review round runs it, and a live QA failure is run twice from fresh state before it counts. The QA report goes on the PR as a comment, with the screenshots attached. With CI-WAIT on, TEMPO also watches the PR's checks and review comments and fixes what they report. See [review-and-qa.md](docs/review-and-qa.md).
+Review reads the diff: one reviewer per lens (correctness, security, spec and conventions), then a verifier that drops false positives and ranks the rest. QA uses the product: it starts the app and checks each acceptance criterion as a user would, with a screenshot or a saved response as proof. A change can pass review and fail QA. A review lens that did not run blocks the PR until a full review round runs it, and a live QA failure is run twice from fresh state before it counts. The QA report goes on the PR as a comment, with the screenshots attached. TEMPO then watches the PR's checks and review comments, fixes what they report, and ends the task when the PR is green and quiet. See [review-and-qa.md](docs/review-and-qa.md).
 
 ## Several repos
 
-Run any task command from a folder that holds several repos and has `.tempo/workspace.yaml`. TEMPO scouts each repo, writes one plan with a slice per repo and typed dependencies, stops for your approval, runs one child task per repo (each ending in its own PR), runs a joint QA across them, and marks the PRs ready in merge order. See [workspaces.md](docs/workspaces.md).
+Run any task command from a folder that holds several repos and has `.tempo/workspace.yaml`. TEMPO scouts each repo, writes one plan with a slice per repo and typed dependencies, stops for your approval, runs one child task per repo (each ending in its own PR), runs a joint QA across them, and marks the PRs ready, except one that must merge after another. See [workspaces.md](docs/workspaces.md).
 
 ## Before adopting
 
