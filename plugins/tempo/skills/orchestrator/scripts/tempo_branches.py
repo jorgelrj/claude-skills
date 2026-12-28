@@ -59,6 +59,9 @@ its worktrees are ended. Then:
                shipped  (the local branch only) one of its PRs MERGED into the task's base (baseRefName) with
                         this tip as head; the PR keeps the commits. It never counts for another branch, and never
                         for a remote delete: a merge that was reverted since is not in the base
+                          A branch something still builds on is always kept, local and remote: the base of an open PR, of a task
+             that has not ended, or of a campaign node or queued fleet worker that starts on it. The same holds for
+             `shipped` and for a slice's branch in `prune`. When an open PR on it cannot be asked for, it is kept.
              A slice's task branch that was never pushed also goes when the parent task branch holds its work
              (prune's rules), so the slices go at SHIP while the PR is still open.
   remote task branches: `git push <remote> --force-with-lease=<branch>:<tip> --delete <branch>`, only when its
@@ -98,7 +101,9 @@ Usage: tempo_branches.py <command> [args]
          [--worktree-root PATH] [--from SHA ...] [--worktrees-only] [--dry-run]
          the end of task DIR (.tempo/<task-id>) and its slices: worktrees, local and remote branches, as above;
          --cfg is the config script command (`<cfg>`), to run each worktree's teardown lines first; --from as prune;
-         --worktrees-only leaves every branch alone (git.delete_merged_local_branches: false)
+         --worktrees-only leaves every branch alone (git.delete_merged_local_branches: false).
+         tempo_land.py calls it from Python, with the final base branch (a stacked task's own base is the branch below)
+         and the PR heads whose merge it found there: such a local branch counts as shipped
 Prints one line per branch: DELETED <branch> <sha> (<why>), WOULD-DELETE (--dry-run) or
 KEPT <branch> (<reason>); SKIPPED <task branch> when it does not exist; PUSHED <remote>/<branch>.
 finish also prints REMOVED <worktree> (<branch>), WOULD-REMOVE or KEPT <worktree> (<reason>), and the remote's
@@ -244,8 +249,11 @@ def prune(repo, task, base, names, globs, extra, dry):
             print(f"KEPT {n} (pushed or tracking a remote branch)")
         else:
             why = contained(repo, tip, task, tips, extra)
+            needed = builds_on(repo, n) if why and n in names and not n.startswith(LOCAL_PREFIX) else None
             if not why:
                 print(f"KEPT {n} ({unshipped(repo, tip, tips)} commits not in {task})")
+            elif needed:
+                print(f"KEPT {n} ({needed})")
             elif dry:
                 print(f"WOULD-DELETE {n} {tip[:10]} ({why})")
             elif sha(repo, f"refs/heads/{n}") != tip:
@@ -289,6 +297,8 @@ def shipped(repo, branch, pr, dry):
     elif any(sha(repo, r) != head for r in out(repo, "for-each-ref", "--format=%(refname)", "refs/remotes").splitlines()
              if r.count("/") >= 3 and r.split("/", 3)[-1] == branch):
         print(f"KEPT {branch} (a remote copy is not at the PR head)")
+    elif (needed := builds_on(repo, branch)):
+        print(f"KEPT {branch} ({needed})")
     elif dry:
         print(f"WOULD-DELETE {branch} {tip[:10]} (shipped)")
     elif sha(repo, f"refs/heads/{branch}") != tip:
@@ -413,7 +423,7 @@ def run_teardown(repo, cfg, path):
     if not cfg:
         return None
     try:
-        r = subprocess.run([*tempo_os.split(cfg), "teardown", "--repo", str(repo), "--worktree", path], cwd=repo,
+        r = subprocess.run([*(cfg if isinstance(cfg, list) else tempo_os.split(cfg)), "teardown", "--repo", str(repo), "--worktree", path], cwd=repo,
                            capture_output=True, text=True, timeout=300, stdin=subprocess.DEVNULL)
     except (OSError, subprocess.TimeoutExpired) as e:
         return f"teardown lines not read: {e}"
@@ -693,7 +703,8 @@ class Content:
     branch tip that is itself merged or landed (a slice inside the parent that shipped as one squash). For the local
     branch only, `shipped` also counts: a PR of that branch MERGED into the base at that tip (the PR keeps it)."""
 
-    def __init__(self, repo, remote, base, base_name, merge_tree, task_branches, prs):
+    def __init__(self, repo, remote, base, base_name, merge_tree, task_branches, prs, landed=()):
+        self.landed = set(landed)  # (branch, head) of the PRs whose merge the caller found in the base
         self.repo, self.base, self.base_name, self.merge_tree, self.prs = repo, base, base_name, merge_tree, prs
         self.settled = []  # (branch, tip) whose content is in the base; never by `shipped` alone
         for b in task_branches:
@@ -707,14 +718,67 @@ class Content:
             for b, t in self.settled:
                 if b != branch and ok(self.repo, "merge-base", "--is-ancestor", tip, t):
                     return f"in {b}, which is in {short(self.base or '')}", None
-        if why is None and shipped and any(
+        if why is None and shipped and ((branch, tip) in self.landed or any(
                 p.get("state") == "MERGED" and p.get("headRefOid") == tip and p.get("baseRefName") == self.base_name
-                for p in self.prs.get(branch, (None,))[0] or []):
+                for p in self.prs.get(branch, (None,))[0] or [])):
             why = "shipped"
         return why, reason
 
 
-def finish_task_branch(repo, branch, keep, busy, content, dry, parent=None, extra=()):
+def builds_on(repo, branch, own=()):
+    """What still builds on `branch`: a task that has not ended, a campaign node or a queued fleet worker, or an open
+    PR; None when nothing does. `own`: task folders that do not count, the ones being finished. What cannot be read
+    counts, since the branch may be needed."""
+    own = {Path(d).resolve() for d in own}
+    try:
+        states = tempo_state.tasks()
+        for folder, s in states:
+            if folder.resolve() not in own and s.get("status") not in ("DONE", "DROPPED") and s.get("stage") != "DONE" \
+                    and branch in (s.get("base_branch"), s.get("pr_base")):
+                return f"task {folder.name} builds on it"
+        makers = {folder.resolve() for folder, s in states if s.get("task_branch") == branch}
+        if makers:
+            who = waits_for(makers)
+            if who:
+                return f"{who} builds on it"
+    except tempo_state.StoreError as e:
+        return f"could not read what builds on it: {e}"
+    if not ok(repo, "remote", "get-url", "origin"):
+        return None
+    try:
+        r = subprocess.run(["gh", "pr", "list", "--base", branch, "--state", "open", "--json", "url"], cwd=repo,
+                           capture_output=True, text=True, timeout=120, stdin=subprocess.DEVNULL)
+        found = json.loads(r.stdout or "[]") if r.returncode == 0 else None
+    except (OSError, ValueError, subprocess.TimeoutExpired):
+        found = None
+    if found is None:
+        return "could not ask which open PR builds on it"
+    return f"PR {found[0].get('url')} is open and builds on it" if found else None
+
+
+def waits_for(makers):
+    """The campaign node or fleet worker with no task yet that will start on the branch of one of the task folders."""
+    def made(rec):
+        return bool(rec and rec.get("task_dir") and Path(rec["task_dir"]).resolve() in makers)
+
+    for c in tempo_state.records("campaign").values():
+        if c.get("state") in ("DONE", "PARTIAL", "STOPPED"):
+            continue
+        nodes = c.get("nodes") or {}
+        for e in c["plan"].get("edges") or []:
+            to = nodes.get(e.get("to")) or {}
+            if e.get("kind") == "stack" and made(nodes.get(e.get("from"))) and not to.get("task_dir") \
+                    and to.get("status") not in ("DONE", "SKIPPED"):
+                return f"campaign node {e['to']}"
+    workers = tempo_state.records("fleet")
+    for key, w in workers.items():
+        if w.get("stack_on") and not w.get("task_dir") and made(workers.get(w["stack_on"])) \
+                and w.get("status") not in ("DONE", "FAILED", "ABORTED", "DROPPED"):
+            return f"fleet worker {key}"
+    return None
+
+
+def finish_task_branch(repo, branch, keep, busy, content, dry, parent=None, extra=(), blocked=lambda b: None):
     """parent: the task branch a slice's task branch went into (9.6); an unpushed slice branch it holds goes too."""
     tip = sha(repo, f"refs/heads/{branch}")
     if tip is None:
@@ -729,8 +793,11 @@ def finish_task_branch(repo, branch, keep, busy, content, dry, parent=None, extr
     if why is None and parent and not (has_upstream(repo, branch) or on_remote(repo, branch)):
         ptips = task_tips(repo, parent)
         why = (contained(repo, tip, parent, ptips, list(extra)) if ptips else None) and f"in {parent}"
+    needed = blocked(branch) if why else None
     if why is None:
         print(f"KEPT {branch} ({reason})")
+    elif needed:
+        print(f"KEPT {branch} ({needed})")
     elif dry:
         print(f"WOULD-DELETE {branch} {tip[:10]} ({why})")
     elif sha(repo, f"refs/heads/{branch}") != tip:
@@ -740,7 +807,7 @@ def finish_task_branch(repo, branch, keep, busy, content, dry, parent=None, extr
         print(f"DELETED {branch} {tip[:10]} ({why})")
 
 
-def finish_remote(repo, remote, branch, keep, prs, err, content, dry):
+def finish_remote(repo, remote, branch, keep, prs, err, content, dry, blocked=lambda b: None):
     label = f"{remote}/{branch}"
     tip, terr = remote_tip(repo, remote, branch)
     if terr:
@@ -774,6 +841,10 @@ def finish_remote(repo, remote, branch, keep, prs, err, content, dry):
     why, reason = content.why(branch, tip)
     if why is None:
         print(f"KEPT {label} (PR {pr.get('url')} {state} into {pr.get('baseRefName') or '?'}; {reason})")
+        return
+    needed = blocked(branch)
+    if needed:
+        print(f"KEPT {label} ({needed})")
         return
     note = f"PR {pr.get('url')} {state}, {why}; restore it from the PR page"
     if dry:
@@ -813,7 +884,10 @@ def task_root(repo, task_dir):
     return root
 
 
-def finish(repo, task_dir, patterns, remote, cfg, dry, worktrees_only=False, extra=(), worktree_root=None):
+def finish(repo, task_dir, patterns, remote, cfg, dry, worktrees_only=False, extra=(), worktree_root=None, final=None,
+           landed=()):
+    """final: the branch the work ended in, where that is not the task's own base. landed: (branch, head) of its PRs whose
+    merge is in it."""
     root = task_root(repo, task_dir)
     repo = root  # .tempo, the worktree root and the teardown lines are this checkout's
     wroot = Path(worktree_root or ".tempo/worktrees").expanduser()
@@ -825,7 +899,7 @@ def finish(repo, task_dir, patterns, remote, cfg, dry, worktrees_only=False, ext
     # another checkout's .tempo can link to the same folder: every folder in it but a worktree may be a task, whoever's
     # it is
     others = (others | {p.name for p in (root / ".tempo").resolve().iterdir() if not (p / ".git").exists()}) - ids
-    base_name = tasks[0][1].get("base_branch")
+    base_name = final or tasks[0][1].get("base_branch")
     has_remote = ok(repo, "remote", "get-url", remote)
     if has_remote:
         f = git(repo, "fetch", "--prune", remote, check=False)
@@ -892,14 +966,17 @@ def finish(repo, task_dir, patterns, remote, cfg, dry, worktrees_only=False, ext
         if b and b not in prs:
             pr = s.get("pr") if isinstance(s.get("pr"), (str, int)) else None
             prs[b] = gh_prs(repo, b, pr) if has_remote else ([], None)
-    content = Content(repo, remote, base, base_name, merge_tree, task_branches, prs)
+    content = Content(repo, remote, base, base_name, merge_tree, task_branches, prs, landed)
+    needed = {}
+    blocked = lambda b: needed[b] if b in needed else needed.setdefault(
+        b, builds_on(repo, b, [root / ".tempo" / i for i in ids]))
     parent = tasks[0][1].get("task_branch") if tasks[0][1].get("flow") not in NOT_OWNER_FLOWS else None
     # task branches, slices first and the parent last: the local branch, then its copy on the remote
     for b in reversed(task_branches):
         found, err = prs[b]
-        finish_task_branch(repo, b, keep, busy, content, dry, None if b == parent else parent, extra)
+        finish_task_branch(repo, b, keep, busy, content, dry, None if b == parent else parent, extra, blocked)
         if has_remote:
-            finish_remote(repo, remote, b, keep, found or [], err, content, dry)
+            finish_remote(repo, remote, b, keep, found or [], err, content, dry, blocked)
 
 
 def leftovers(wt, branch):

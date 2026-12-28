@@ -26,6 +26,8 @@ import os, sys, pathlib
 p = pathlib.Path(os.environ["STUB"]) / "pr.json"
 if sys.argv[1:3] == ["pr", "view"] and p.exists():
     sys.stdout.write(p.read_text()); sys.exit(0)
+if sys.argv[1:3] == ["pr", "list"]:
+    print("[]"); sys.exit(0)
 sys.stderr.write("no pull requests found\\n"); sys.exit(1)
 """
 
@@ -165,6 +167,8 @@ if (stub / "gh_fail").exists():
 prs = json.loads((stub / "prs.json").read_text())
 a = sys.argv[1:]
 if a[:2] == ["pr", "list"]:
+    if "--base" in a:
+        print(json.dumps([p for p in prs if p["state"] == "OPEN" and p.get("baseRefName") == a[a.index("--base") + 1]])); sys.exit(0)
     head = a[a.index("--head") + 1]
     print(json.dumps([p for p in prs if p["headRefName"] == head])); sys.exit(0)
 if a[:2] == ["pr", "view"]:
@@ -620,6 +624,20 @@ class Finish(unittest.TestCase):
         self.assertIn("KEPT origin/feat/PD-1-s1 (gh failed: HTTP 502: Bad Gateway)", o)
         self.assertIn("KEPT origin/feat/PD-1-s2 (gh failed: HTTP 502: Bad Gateway)", o)
         self.assertEqual(self.remote(), ["feat/PD-1-s1", "feat/PD-1-s2", "main"])
+
+    def test_an_open_pr_or_a_waiting_task_keeps_the_branch(self):  # #354
+        up = {"url": "https://x/pull/30", "state": "OPEN", "headRefName": "feat/PD-9", "headRefOid": "0" * 40,
+              "baseRefName": "feat/PD-1-s2"}
+        (self.tmp / "prs.json").write_text(json.dumps([*self._prs, up]))
+        tempo_state.change(self.repo / ".tempo" / "T-001-2", lambda s: s.update(base_branch="feat/PD-1"))
+        r = _inproc.run_main(tempo_branches.main, ["finish", "--repo", str(self.repo), "--task",
+                                                   str(self.repo / ".tempo" / "T-001")], env=self.env, use_sys_argv=True)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("KEPT feat/PD-1 (task T-001-2 builds on it)", r.stdout)
+        self.assertIn("KEPT feat/PD-1-s2 (PR https://x/pull/30 is open and builds on it)", r.stdout)
+        self.assertIn("KEPT origin/feat/PD-1-s2 (PR https://x/pull/30 is open and builds on it)", r.stdout)
+        self.assertIn("DELETED feat/PD-1-s1 ", r.stdout)  # nothing builds on this one
+
 
 class FinishSubmodules(unittest.TestCase):
     """A repo with a submodule: `<cfg> setup` fills it in the task's worktree, and git then refuses a plain

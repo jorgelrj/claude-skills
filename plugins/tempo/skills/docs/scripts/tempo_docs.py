@@ -275,7 +275,7 @@ Usage: tempo_docs.py <command> [--repo R] [--home H] [--adr A] [args]
       ACK <doc>                                     per acks.txt doc
       STAGED: <n>                                   n counts the lines above. --diff: after each NEW or CHANGED
                                                     line (and each DELETE), the unified diff base -> new
-  apply --task-dir D [--sha S] [--dry-run] [--workspace W] [--layer L] [--resolved <doc> ...]
+  apply --task-dir D [--sha S] [--dry-run] [--workspace W] [--layer L] [--keep-changed] [--resolved <doc> ...]
       Lands D's staged docs in the live home (--repo: the main checkout; S: the commit the docs now describe,
       normally the merge commit, default HEAD; --home and --adr may be absolute). An UNCHANGED copy is skipped;
       an applied copy becomes its own base, so a copy staged or edited after an apply (a follow-up PR of the
@@ -287,6 +287,12 @@ Usage: tempo_docs.py <command> [--repo R] [--home H] [--adr A] [args]
                                                     doc are unchanged since: not retried, and not counted against
                                                     ALREADY (nor in APPLY:'s CONFLICT count)
       SKIPPED <doc> empty                           a --new copy never written
+      SKIPPED <doc> changed in your checkout <abs path>
+                                                    --keep-changed: the live doc is neither the copy the task started
+                                                    from nor what an apply last wrote, so the person changed it (or
+                                                    made it). It is left alone, the task's copy too (the path); an
+                                                    apply without --keep-changed merges the two. Listed in
+                                                    applied.json's "skipped" until then
       --workspace (in place of --repo, no --sha): the workspace layer; each citation is acked at the HEAD of the
       repo that holds it.
       RENUMBERED <old doc> -> <new doc>             a staged new ADR whose number the live folder already holds
@@ -1948,6 +1954,34 @@ def merge_file(live, base_text, new_text):
     return r.stdout, r.returncode
 
 
+APPLIED = ".applied.json"  # in a local home: {doc: the sha256 of what the last apply wrote there}
+
+
+def read_applied(home):
+    try:
+        found = json.loads((home / APPLIED).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        found = {}
+    return found if isinstance(found, dict) else {}
+
+
+def write_applied(home, wrote, docs, gone):
+    new = {k: v for k, v in wrote.items() if k not in gone}
+    new.update({k: hashlib.sha256((home / k).read_bytes()).hexdigest() for k in docs})
+    if new != wrote:
+        home.mkdir(parents=True, exist_ok=True)
+        (home / APPLIED).write_text(json.dumps(new, indent=1, sort_keys=True) + "\n", encoding="utf-8")
+
+
+def by_person(live, key, base, wrote):
+    """Whether the live doc holds a change no apply made: it is neither the copy the task started from nor what the last
+    apply wrote. A doc that is gone is no such change."""
+    if not live.is_file():
+        return False
+    data = live.read_bytes()
+    return (base is None or data != base.read_bytes()) and hashlib.sha256(data).hexdigest() != wrote.get(key)
+
+
 def cmd_apply(ctx, a):
     root = stage_root(ctx, a)
     record = root / "applied.json"
@@ -1999,6 +2033,13 @@ def cmd_apply(ctx, a):
     for k in skipped:
         del texts[k]
     deleted = [k for k in st["deleted"] if k not in texts and k not in gone_done and k not in resolved]
+    wrote = read_applied(ctx.home)
+    changed = [k for k in [*texts, *deleted] if by_person(ctx.home / renames_all.get(k, k), renames_all.get(k, k),
+                                                          st["base"].get(k), wrote)] if a.keep_changed else []
+    texts = {k: t for k, t in texts.items() if k not in changed}
+    deleted = [k for k in deleted if k not in changed]
+    for k in changed:
+        print(f"SKIPPED {k} changed in your checkout {st['new'].get(k) or root / 'deleted.txt'}")
     known = {}  # a conflict reported before whose copy (or live doc, for a deletion) did not change since
     for k in list(texts) + deleted:
         c = cver.get(k)
@@ -2009,7 +2050,7 @@ def cmd_apply(ctx, a):
     acks_due = [k for k in st["acks"] if acked_done.get(k) != version(k)]
     for k, c in known.items():
         print(f"CONFLICT-KNOWN {c.get('doc', k)} {c.get('path', '')}".rstrip())
-    if done and not (texts or deleted or acks_due or resolved):
+    if done and not (texts or deleted or acks_due or resolved) and sorted(changed) == (done.get("skipped") or []):
         print(f"APPLY: ALREADY {done.get('date', '?')}")
         return
     for k in skipped:
@@ -2067,6 +2108,7 @@ def cmd_apply(ctx, a):
                     (root / sub / final).write_bytes(texts[k].encode("utf-8"))
                     if final != k:
                         (root / sub / k).unlink(missing_ok=True)
+            write_applied(ctx.home, wrote, [f for _, f in landed], gone)
         except OSError as e:
             raise Fail(f"cannot apply: {e}")
         got = {f for f in ctx.adrs for k in applied + gone
@@ -2093,6 +2135,7 @@ def cmd_apply(ctx, a):
                 "renumbered": {**prev_ren, **renames},
                 "deleted": sorted(gone_done | set(gone)),
                 "resolved": sorted(set(done.get("resolved") or []) | set(resolved)),
+                **({"skipped": sorted(changed)} if changed else {}),
                 "acks": {**acked_done, **{k: version(k) for k in acks_due if k not in conflicts}}},
                 indent=2) + "\n", encoding="utf-8")
         except OSError as e:
@@ -2583,6 +2626,7 @@ def main(argv=None):
     s.add_argument("--workspace")
     s.add_argument("--layer", choices=tuple(LAYERS))
     s.add_argument("--resolved", action="append")
+    s.add_argument("--keep-changed", action="store_true")
     s.set_defaults(fn=cmd_apply)
     s = sub.add_parser("move", parents=[common])
     s.add_argument("--from", dest="src", required=True)

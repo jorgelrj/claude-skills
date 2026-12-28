@@ -149,7 +149,7 @@ Commands:
                                          post FILE on the ticket when its tracker has sync.qa_comment: true:
                                          TICKET-COMMENT: POSTED <where>, ALREADY <where> (the same text, once per
                                          task) or OFF (<why>); a failure is a WARN:. Exit 0 always
-  sync    start|pr|merged --text REQUEST [--task DIR] [--check]
+  sync    start|pr|merged --text REQUEST [--task DIR] [--check] [--forward]
                                          assign the request's ticket and move it to the status that tracker's
                                          sync: sets for the event (Jira via atlassian-multi's atl.py, GitHub
                                          via gh and its Projects board). A card already in the event's status
@@ -159,6 +159,9 @@ Commands:
                                          task's state that the sync ran (a RECORDED: line): tempo_state.py
                                          refuses BUILD, SLICES and REPOS without a due start sync recorded.
                                          --check writes nothing anywhere: SYNC: DUE or SYNC: OFF
+                                         --forward moves the card only from a status TEMPO gave it (sync.start,
+                                         sync.pr; with neither set, any that is not closed). Another one is
+                                         left: SYNC: LEFT. One that cannot be read is a WARN: and no move
   claim   --item LABEL=TEXT ... [--apart TEXT ...] --record FILE
                                          claim the ticket each TEXT names, and its sub-tasks, before the work starts
                                          (a campaign's or a fleet's queued items): assign it and move it to
@@ -860,9 +863,10 @@ def jira_status(base, key, cwd):
     return (((body.get("fields") or {}).get("status") or {}).get("name")) or None
 
 
-def sync_ticket(cfg, cwd, event, text, check=False):
+def sync_ticket(cfg, cwd, event, text, check=False, forward=False):
     """Print what was done. Never raises: a tracker that refuses never stops a task.
-    check: write nothing to the tracker, only say whether the event is due (SYNC: DUE) or off (SYNC: OFF)."""
+    check: write nothing to the tracker, only say whether the event is due (SYNC: DUE) or off (SYNC: OFF).
+    forward: a card someone moved on since TEMPO's own last move is left alone, and so is one that cannot be read."""
     key, tr = find_ticket(cfg, text)
     if not key:
         return ["SYNC: OFF (no ticket in the request)"]
@@ -897,11 +901,18 @@ def sync_ticket(cfg, cwd, event, text, check=False):
         else:
             try:
                 now = current()  # a card already in the status is left alone: the move would find no transition
-            except Exception:
+            except Exception as e:
                 now = None  # unreadable: try the move as before
+                if forward:
+                    return [*out, f"WARN: {key} not moved: its status could not be read: {e}"]
             if isinstance(now, str) and now.strip().lower() == status.lower():
                 out.append(f"SYNC: OK (already in {status})")
                 return out
+            if forward:
+                was = str(now or "").strip().lower()
+                ours = {str(sync[e]).lower() for e in ("start", "pr") if sync.get(e)}
+                if was not in ours if ours else was in JIRA_CLOSED:
+                    return [*out, f"SYNC: LEFT ({key} is in {now or 'no status'}, not where TEMPO put it)"]
             try:
                 move(); out.append(f"MOVED: {key} -> {status}")
             except Exception as e:
@@ -3233,6 +3244,7 @@ def main(argv=None):
     du.add_argument("--branch", action="append", required=True, help="the task's own branch; repeat for a split task's slices")
     sy = add("sync"); sy.add_argument("event", choices=["start", "pr", "merged"]); sy.add_argument("--text", required=True)
     sy.add_argument("--task", help="the task folder: record in its state that this event's sync ran (tempo_state.py synced)")
+    sy.add_argument("--forward", action="store_true", help="move the card only from a status TEMPO gave it")
     sy.add_argument("--check", action="store_true", help="write nothing: print SYNC: DUE when the event would sync, else SYNC: OFF")
     cl = add("claim"); cl.add_argument("--item", action="append", required=True, metavar="LABEL=TEXT"); cl.add_argument("--record", required=True)
     cl.add_argument("--apart", action="append", default=[], metavar="TEXT", help="a ticket that is an item of its own and not claimed now")
@@ -3646,7 +3658,7 @@ def main(argv=None):
             print(f"TICKET: {key}\nTRACKER: {tr['type']}" if key else "TICKET: NONE"); return 0
 
         if a.cmd == "sync":
-            out = sync_ticket(cfg, info.get("repo") or a.repo, a.event, a.text, a.check)
+            out = sync_ticket(cfg, info.get("repo") or a.repo, a.event, a.text, a.check, a.forward)
             code = 0
             if a.task and not a.check:
                 code, line = record_sync(a.task, a.event, out)

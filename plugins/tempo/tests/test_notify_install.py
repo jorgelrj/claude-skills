@@ -55,8 +55,21 @@ class Base(unittest.TestCase):
         self.calls = self.tmp / "calls.log"
         self.crontab = self.tmp / "crontab.txt"
         self.notify_file = self.tmp / "notify.yaml"
-        script(self.bin / "launchctl", f'echo "launchctl $*" >> "{self.calls}"\n')
-        script(self.bin / "systemctl", f'echo "systemctl $*" >> "{self.calls}"\n')
+        # starting the job answers the install's question, as its tick would
+        answer = (f'n=$(cat "{self.cache}/notify/probe.request")\n'
+                  f'printf \'{{"gh": "ok", "tickets": {{}}, "nonce": "%s"}}\' "$n" > "{self.cache}/notify/probed"\n'
+                  f'mv "{self.cache}/notify/probed" "{self.cache}/notify/probe.json"\n')
+        script(self.bin / "launchctl", f'echo "launchctl $*" >> "{self.calls}"\nif [ "$1" = kickstart ]; then\n{answer}fi\n')
+        script(self.bin / "systemctl", f'echo "systemctl $*" >> "{self.calls}"\nif [ "$2" = start ]; then\n{answer}fi\n')
+        script(self.bin / "schtasks", f'''echo "schtasks $*" >> "{self.calls}"
+case "$1" in
+/Create) cp "$5" "{self.tmp}/task-$3";;
+/Query) [ -f "{self.tmp}/task-$3" ];;
+/Delete) rm "{self.tmp}/task-$3";;
+/Run) {answer};;
+esac
+''')
+        script(self.bin / "gh", f'echo "gh $*" >> "{self.calls}"\necho someone\n')
         script(self.bin / "crontab", f'if [ "$1" = "-l" ]; then [ -f "{self.crontab}" ] && cat "{self.crontab}" || {{ echo "no crontab for test" >&2; exit 1; }}; '
                                      f'else cat > "{self.crontab}"; fi\n')
         self.uv = self.bin / "uv"  # forwards `uv run --quiet <script> ...` to this python, which has yaml and jsonschema
@@ -333,7 +346,8 @@ class Other(Base):
         self.assert_nothing_written()
 
     def test_windows_command_keeps_backslashes_and_has_no_quotes(self):
-        code, text = self.refuse("--every", "12", python=self.WIN_PY, script=self.WIN_SCRIPT)
+        with mock.patch.object(I, "pick_scheduler", return_value=None):
+            code, text = self.refuse("--every", "12", python=self.WIN_PY, script=self.WIN_SCRIPT)
         self.assertEqual(code, 1)
         self.assertEqual(text.strip(), f"no supported scheduler here: run {self.WIN_PY} {self.WIN_SCRIPT} tick every 12 minutes "
                                        "with your system's scheduler")
@@ -343,7 +357,8 @@ class Other(Base):
 
     def test_windows_command_double_quotes_only_a_path_with_a_space(self):
         py = r"C:\Program Files\Python312\python.exe"
-        code, text = self.refuse("--every", "12", python=py, script=self.WIN_SCRIPT)
+        with mock.patch.object(I, "pick_scheduler", return_value=None):
+            code, text = self.refuse("--every", "12", python=py, script=self.WIN_SCRIPT)
         self.assertEqual(text.strip(), f'no supported scheduler here: run "{py}" {self.WIN_SCRIPT} tick every 12 minutes '
                                        "with your system's scheduler")
         self.assert_nothing_written()
@@ -364,6 +379,43 @@ class Other(Base):
         self.assertEqual(code, 1)
         self.assertIn("--every must be at least 1", text)
         self.assertFalse(self.cache.exists())
+
+
+class Windows(Base):
+    """The Task Scheduler job, with `sys.platform` patched and a stub of `schtasks`."""
+
+    def win(self, *args):
+        with mock.patch.object(I, "host", return_value="win32"):
+            return self.cli(*args, env={"USERDOMAIN": "BOX", "USERNAME": "me & co"})
+
+    def test_install_status_uninstall(self):
+        import xml.etree.ElementTree as ET
+        r = self.win("install")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn("JOB: OK gh works from the job", r.stdout)
+        raw = (self.tmp / "task-tempo.notify").read_bytes()
+        tree, ns = ET.fromstring(raw), "{http://schemas.microsoft.com/windows/2004/02/mit/task}"
+        at = lambda name: [x.text for x in tree.iter(ns + name)]
+        self.assertEqual((at("Interval"), at("UserId"), at("RunLevel")), (["PT5M"], ["BOX\\me & co"], ["LeastPrivilege"]))
+        self.assertEqual((at("DisallowStartIfOnBatteries"), at("StopIfGoingOnBatteries")), (["false"], ["false"]))
+        self.assertIn(str(self.shim()), at("Arguments")[0])
+        self.assertIn(repr(str(self.cache)), self.shim().read_text())  # the task gives the shim no environment
+        self.assertEqual(self.win("install").returncode, 0)  # replaced, not added
+        self.assertEqual((self.tmp / "task-tempo.notify").read_bytes(), raw)
+        self.assertIn("Windows task (tempo.notify)", self.win("status").stdout)
+        (self.tmp / "task-other").write_text("x")
+        self.assertEqual(self.win("uninstall").returncode, 0)
+        self.assertFalse((self.tmp / "task-tempo.notify").exists() or self.shim().exists())
+        self.assertTrue((self.tmp / "task-other").exists())
+
+
+class JobTest(Base):
+    def test_the_install_asks_the_job_itself_and_says_what_it_cannot_use(self):
+        script(self.bin / "gh", 'echo "gh auth login needed" >&2\nexit 4\n')
+        r = self.cli("install", "--scheduler", "cron")  # a real tick, through the shim
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertRegex(r.stdout, r"WARN: gh does not work from the job \(gh: gh auth login needed\)")
+        self.assertFalse((self.cache / "notify" / "probe.request").exists())
 
 
 class Shim(Base):
@@ -401,7 +453,7 @@ class Shim(Base):
         p = self.run_shim()
         self.assertNotEqual(p.returncode, 0)
         log = (self.cache / "notify" / "tick.log").read_text()
-        self.assertRegex(log, r"^\d{4}-\d\d-\d\d \d\d:\d\d runner: \S+ missing$")
+        self.assertRegex(log, r"(?m)^\d{4}-\d\d-\d\d \d\d:\d\d runner: \S+ missing$")
 
 
 class Waiting(Base):
