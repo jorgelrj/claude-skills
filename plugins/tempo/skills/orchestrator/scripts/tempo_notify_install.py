@@ -50,7 +50,7 @@ SCHEDULERS = ("launchd", "systemd", "cron", "schtasks")
 PROBE, PROBED = "probe.request", "probe.json"  # in the notify folder: the install asks, the next tick of the job answers
 PROBE_WAIT = 90  # seconds
 BAKED_ENV = ("TEMPO_CACHE", "TEMPO_MACHINE_FILE", "TEMPO_LOCK_DIR", "TEMPO_CHECKOUT_STORE", "XDG_CONFIG_HOME",
-             "TEMPO_NOTIFY_FILE", "TEMPO_PUSHOVER_API", "TEMPO_SLACK_API", "TEMPO_NOTIFY_NOW")
+             "TEMPO_NOTIFY_FILE", "TEMPO_PUSHOVER_API", "TEMPO_SLACK_API", "TEMPO_NOTIFY_NOW", "TEMPO_LAND")
 SECRET_VARS = ("TEMPO_PUSHOVER_USER_KEY", "TEMPO_PUSHOVER_APP_TOKEN", "TEMPO_SLACK_WEBHOOK_URL", "TEMPO_SLACK_BOT_TOKEN")
 NO_CRONTAB_CMD = "(exit 127)"
 SCRIPT = os.path.join(os.path.dirname(os.path.abspath(__file__)), "tempo_notify.py")

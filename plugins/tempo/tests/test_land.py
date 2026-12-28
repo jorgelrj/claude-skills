@@ -101,7 +101,7 @@ class Land(unittest.TestCase):
                          "baseRefName": base, "mergeCommit": None, "isCrossRepository": False})
         self.save()
         d = state_seed.seed_task(self.repo / ".tempo", name, {
-            "title": "AB-1 do it", "stage": "DONE", "status": "DONE", "flow": "FEATURE", "task_branch": branch, "base_branch": base,
+            "task": name, "title": "AB-1 do it", "stage": "DONE", "status": "DONE", "flow": "FEATURE", "task_branch": branch, "base_branch": base,
             "prs": [{"url": f"{PR}{number}", "main": True, "state": "OPEN", "number": number}], 
             "log": [], "counters": {"review": 0, "review_limit": 2, "review_extensions": 0, "qa": 0, "qa_limit": 2, "reissue": 0},
             "agents": {}, "work_orders": {}, "children": {}, "followups": [], **more})
@@ -210,6 +210,30 @@ class Land(unittest.TestCase):
         self.due_now(d)
         self.run_land()
         self.assertEqual(tempo_state.read(d)["synced"]["merged"]["result"], "MOVED: AB-1 -> In QA")
+
+    def test_a_workspace_task_lands_when_its_last_child_did(self):
+        ws = self.tmp / "ws"
+        parent = ws / ".tempo" / "W-1"
+        kids = [self.task(f"T-00{n}", f"feat/{n}", n, stage="CI-WAIT", status="WAITING-ON-JORGE", waiting="pr.md",
+                          parent=str(parent)) for n in (1, 2)]
+        state = tempo_state.read(kids[0])
+        state_seed.seed_task(ws / ".tempo", "W-1", {
+            **state, "task": "W-1", "title": "AB-1 both", "parent": None, "prs": [], "task_branch": None, "status": "RUNNING", "waiting": None,
+            "next": "CI-WAIT: children watch their PRs (6.8.1)",
+            "children": {f"r{n}": {"folder": str(k), "stage": "CI-WAIT", "status": "RUNNING", "pr": None} for n, k in enumerate(kids)}})
+        (parent / "docs-workspace" / "new").mkdir(parents=True)
+        (parent / "docs-workspace" / "new" / "all.md").write_text("# All\n")
+        self.merge(1, "main")
+        said = self.run_land()
+        self.assertEqual([tempo_state.read(d)["stage"] for d in (*kids, parent)], ["DONE", "CI-WAIT", "CI-WAIT"])
+        self.assertEqual((self.synced, self.branches()), ([], ["feat/2", "main"]), said)
+        self.git(self.repo, "fetch", "-q", "origin")
+        self.merge(2, "main")
+        self.run_land()
+        self.assertEqual([tempo_state.read(d)["stage"] for d in (*kids, parent)], ["DONE"] * 3)
+        self.assertEqual((len(self.synced), self.branches()), (1, ["main"]))
+        self.assertTrue((ws / ".tempo" / "docs" / "all.md").is_file())
+        self.assertEqual(self.run_land(), "LAND: 0 landed, 0 open, 0 to retry, 0 left\n")
 
     def test_the_note_says_who_finishes(self):
         note = lambda: _inproc.run_main(L.main, ["note"], cwd=self.repo).stdout

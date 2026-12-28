@@ -1435,7 +1435,7 @@ def land(say=print):
         return log(f"land: stopped after {LAND_MAX} s; the next tick goes on")
     for line in out.splitlines():
         say(line)
-        if not line.startswith(("OPEN:", "LAND: 0 landed")):
+        if not line.startswith(("OPEN:", "CLOSED:", "HOLD:", "LAND: 0 landed")):
             log(f"land: {line}")
 
 

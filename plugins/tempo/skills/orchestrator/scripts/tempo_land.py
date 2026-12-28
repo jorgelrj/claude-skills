@@ -41,7 +41,7 @@ Lines of `run`, each `<WORD>: <project>/<task> ...`:
 A local doc that the person changed since the task staged its copy is skipped and listed, never merged over.
 The ticket moves only from a status TEMPO itself gave it (sync.start, sync.pr), so a ticket someone moved on since stays
 where it is. A branch that an open PR or a waiting task builds on is kept, and tried again later.
-TEMPO_LAND=0 turns the scheduled run off.
+TEMPO_LAND=0 turns the scheduled run off; the job keeps the value it was installed with.
 Exit 0; 1 when the landing of another process did not end in time; 4 when old files wait for the import.
 """
 import argparse
@@ -184,6 +184,11 @@ def holds(host, repo, ref, commit):
     return said in ("behind", "identical")
 
 
+def made_here(branch):
+    """Whether a task made the branch: its work still has to reach the base, with a PR not opened yet."""
+    return any(s.get("task_branch") == branch and s.get("flow") not in OTHER_FLOWS for _, s in tempo_state.tasks())
+
+
 def landed_in(url, pr, checkout, reads):
     """(the final branch that holds the merged PR, the commit it holds it in), or (None, why not yet). Where the PR
     merged into the branch of another PR, that one is followed, however it was merged: its head must hold the commit."""
@@ -198,7 +203,7 @@ def landed_in(url, pr, checkout, reads):
         above = [p for p in gh_json("pr", "list", "-R", repo if host == "github.com" else f"{host}/{repo}", "--head", base,
                                     "--state", "all", "--json", FIELDS + ",isCrossRepository") or []
                  if not p.get("isCrossRepository")]
-        if not above:  # a branch no PR brings anywhere: the run was given it as its base
+        if not above and not made_here(base):  # a branch no PR brings anywhere: the run was given it as its base
             return (base, commit) if holds(host, repo, base, commit) else (None, f"its merge is no longer in {base}")
         step = next((p for p in above if p.get("state") == "MERGED" and (p.get("mergeCommit") or {}).get("oid")
                      and holds(host, repo, p["headRefOid"], commit)), None)
@@ -301,7 +306,8 @@ def due(st, kids, scheduled, now):
         return True
     if here.get("done"):
         return bool(here.get("left")) and not scheduled
-    return not scheduled or (bool(here) and now >= float(here.get("next") or 0))
+    # a child's record counts too: a run that was cut short may have written that one only
+    return not scheduled or (any(s.get("landing") for s in found) and now >= float(here.get("next") or 0))
 
 
 class Landing:
@@ -337,6 +343,8 @@ class Landing:
                 self.again(f"{e['url']}: {v['why']}", d)
             elif v["state"] == "MERGED":
                 if v["final"]:
+                    if (known.get(e["url"]) or {}).get("final") and not self.by_hand:
+                        continue  # said by the run that found it
                     self.landed += 1
                     self.out("LANDED", f"{e['url']} in {v['final']}", d)
                 else:
@@ -519,11 +527,12 @@ class Landing:
             if st.get("status") == "WAITING-ON-JORGE":
                 state("wait", d, "--clear")
             state("set", d, "--stage", "DONE")
-            if st.get("parent") and Path(st["parent"]).is_dir():
-                state("tracker", st["parent"])
         except Unread as e:
             self.again(str(e), d)
             return False
+        if st.get("parent") and Path(st["parent"]).is_dir():
+            with contextlib.suppress(Unread):  # a list of the children, which the next change writes again
+                state("tracker", st["parent"])
         self.out("ENDED", "DONE", d)
         return True
 
@@ -580,16 +589,16 @@ class Landing:
                 ended = False
         whole = whole and ended
         if not self.dry and any(found for _, _, found in read):
-            self.close(whole)
+            self.close(whole, any(v["state"] == "MERGED" for _, _, found in read for _, v in found))
         return self
 
-    def close(self, whole):
+    def close(self, whole, merged):
         """Record how far it came: nothing more to do, or when to try again."""
         left, again, at = list(dict.fromkeys(self.left)), bool(self.retry), time.time()
 
         def record(s):
             here = s.get("landing")
-            if here is None and not (whole or again):
+            if here is None and not (whole or again or merged):
                 return False
             here = s.setdefault("landing", {})
             before = json.dumps(here, sort_keys=True)
@@ -597,7 +606,7 @@ class Landing:
             if whole and not again:
                 here.setdefault("done", dt.datetime.now().strftime("%Y-%m-%d %H:%M"))
                 here.pop("next", None), here.pop("tries", None)
-            elif again and at >= float(here.get("next") or 0):
+            elif at >= float(here.get("next") or 0):  # an open follow-up or a task at work is looked at again too
                 n = int(here.get("tries") or 0)
                 here.update(tries=n + 1, next=at + 60 * RETRY_MINUTES[min(n, len(RETRY_MINUTES) - 1)])
             return json.dumps(here, sort_keys=True) != before
@@ -756,7 +765,11 @@ def probe():
     except Unread as e:
         out["gh"] = str(e)
     seen = {}
-    for d, st in reversed(tempo_state.tasks()):
+    try:
+        found = tempo_state.tasks()
+    except tempo_state.StoreError:  # the import still waits: `gh` is all there is to say
+        found = []
+    for d, st in reversed(found):
         if not st.get("parent"):
             seen.setdefault(root_of(d), []).append(st.get("title") or "")
     for root, titles in seen.items():
@@ -790,13 +803,13 @@ def main(argv=None):
         p.error("--docs-only needs --task, and --scheduled takes no other option")
 
     def command():
-        tempo_state.require_import("tasks", "fleet", "campaign")
-        if a.cmd == "run":
-            return cmd_run(a)
         if a.cmd == "note":
             return cmd_note(a)
-        print(json.dumps(probe(), ensure_ascii=False))
-        return 0
+        if a.cmd == "probe":
+            print(json.dumps(probe(), ensure_ascii=False))
+            return 0
+        tempo_state.require_import("tasks", "fleet", "campaign")
+        return cmd_run(a)
     return tempo_state.not_imported_exit(command)
 
 
