@@ -101,14 +101,27 @@ def failed_names(text):
     return out
 
 
+WRONG = re.compile(r"error|warning|fail|✗|✘|✖", re.I)
+TOTAL = re.compile(r"[^\w#]*(?:found )?# (?:problem|error|warning)s?(?=[\s.,(]*(?:$|#|(?:in|and|found|generated|total)\b))", re.I)
+
+
 def problems(text, root=""):
-    """The error lines of a check (typecheck, lint, build), with no line numbers, so two trees can be compared."""
-    out = set()
+    """The error lines of a check (typecheck, lint, build), with no line numbers, so two trees can be compared.
+    An indented line below a file name (ESLint) gets that name in front, the n-th equal line ` (n)` at its end, so one
+    more error of a kind the base has is new. The totals (`Found 2 errors`) are left out."""
+    seen, file = {}, ""
     for line in text.splitlines():
         line = ANSI.sub("", line).split("\r")[-1].replace(str(root), "") if root else ANSI.sub("", line).split("\r")[-1]
-        if re.search(r"error|warning|fail|✗|✘|✖", line, re.I):
-            out.add(re.sub(r"\s+", " ", re.sub(r"\d+", "#", line)).strip())
-    return out
+        if not line[:1].isspace():
+            alone = re.fullmatch(r"(?:[A-Za-z]:)?[^:]+\.[A-Za-z]\w*:?", line.rstrip()) and (
+                not re.search(r"\s", line.strip()) or (line[0] in "/\\" and not WRONG.search(line)))
+            file = line.strip().rstrip(":") + ": " if alone else ""
+            if alone:
+                continue
+        name = re.sub(r"\s+", " ", re.sub(r"\b\d+", "#", line)).strip()
+        if WRONG.search(line) and not TOTAL.match(name):
+            seen[file + name] = seen.get(file + name, 0) + 1
+    return {name if n == 0 else f"{name} ({n + 1})" for name, times in seen.items() for n in range(times)}
 
 
 def main(argv=None):

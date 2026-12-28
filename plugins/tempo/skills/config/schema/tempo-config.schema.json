@@ -58,7 +58,7 @@
         },
         "test_related": {
           "$ref": "#/$defs/command",
-          "description": "The test runner's own related-tests feature, with {files}: the changed source files (jest --findRelatedTests {files} --passWithNoTests). When set, an integrate runs it in place of the tests found by import; the other groups still run. A file more than 20 test files import is left out of it. It must pass when it finds no test. null: TEMPO finds the importing tests itself."
+          "description": "The test runner's own related-tests feature, with {files}: the changed source files (jest --findRelatedTests {files} --passWithNoTests). When set, an integrate runs it in place of the tests found by import for the files it is given: those in its cd folder and in the runner's language. The other tests still run. A file more than 20 test files import is left out of it. It must pass when it finds no test. null: TEMPO finds the importing tests itself."
         },
         "build": {
           "$ref": "#/$defs/command"

@@ -19,7 +19,7 @@ Inputs: {{report-nn.md list}} · Issued by: {{tempo_integrate.py | integrator}}
 - Bars: {{AFFECTED (WAVE | LAST | FIX): the packages, or NONE: its WHY}}
 - `{{test command}}`: exit {{code}}, run {{id}}, TREE {{sha}} {{clean | dirty}} AT {{tree top}}
 - `{{typecheck, build or lint command}}`: exit {{code}}, run {{id}}, TREE {{sha}} {{clean | dirty}} AT {{tree top}}
-- FAILED `{{command}}`: exit {{code}}, run {{id}}, TREE {{sha}} {{clean | dirty}} AT {{tree top}}. Only for a failure returned in §6; the next integrate runs it again.
+- FAILED ({{§5 when a Work Order names the command, else run}}: {{its test files}}) `{{command}}`: exit {{code}}, run {{id}}, TREE {{sha}} {{clean | dirty}} AT {{tree top}}. Only for a failure returned in §6; the next integrate runs it again, without the test files the fix removed.
 - {{NO-TEST | SKIPPED | MISSING | REFUSED | NOT RUN | CI | FLAKY | FAILS ON BASE}}: {{the file or command, and why}}. The PR names these.
 
 ## 5 Result

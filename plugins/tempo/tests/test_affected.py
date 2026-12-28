@@ -87,6 +87,11 @@ class Affected(unittest.TestCase):
         self.assertEqual([t["test"] for t in found["tests"]], ["py/tests/test_cart.py"])
         self.assertEqual(ta.notes(found), ["SKIPPED: 21 test files import py/src/shop/cart.py"])
 
+    def test_generated_files_and_snapshots_are_no_tests(self):
+        for path, want in {"test/a_test.dart": True, "a.e2e.spec.tsx": True, "test_a.py": True, "ATest.java": True, "test/a_test.mocks.dart": False,
+                           "__snapshots__/b.test.tsx.snap": False, "__snapshots__/b.test.js": False, "a_test.json": False}.items():
+            self.assertEqual(ta.is_test(path), want, path)
+
     def test_a_code_file_without_a_known_test_is_named(self):
         found = self.look("contracts/a.json", "docs/readme.md", "web/package.json")[1]
         self.assertEqual(found["untested"], ["contracts/a.json"])

@@ -38,9 +38,10 @@ integration.md (integration-docs-<n>.md for a FIX with no code) is checked with 
   NOTE: <line>                                        what the PR names: SKIPPED, NO-TEST, REFUSED, NOT RUN, FLAKY ...
 or, for what it cannot decide,
   INTEGRATE: AGENT | <reason>                         exit 3: call the integrator agent
-The reasons: a merge conflict, a dirty or half-merged worktree, two staged ADRs with one number, a failure with no
-readable name on both sides, one that several orders may own, a command that cannot start, or no command to run. It
-never resolves a conflict and never skips a test unsaid. Orders already merged then stay merged. Exit 2: usage.
+The reasons: a merge conflict, a dirty or half-merged worktree, a folder in its place that is no worktree, two staged
+ADRs with one number, a red run on the base commit that names no failure, a failure that several orders may own, a
+command that cannot start (a test command only when none could), or no command to run. It never resolves a conflict and
+never skips a test unsaid. Orders already merged then stay merged. Exit 2: usage.
 Standard library only.
 """
 import argparse
@@ -71,6 +72,10 @@ HERE = Path(__file__).resolve().parent
 CHECK = HERE.parents[1] / "document-standard" / "scripts" / "check_doc.py"
 CARRIED = ("REFUSED", "NOT RUN", "FLAKY", "FAILS ON BASE", "CI")  # notes that hold for the task, not for one integrate
 
+TOOLS = {fam: re.compile(rf"(?:^|[\s/;&|])(?:{rx})(?=\s|$)") for fam, rx in (  # the language a related-tests command reads
+    ("js", r"jest|vitest|mocha|ava|npm|npx|pnpm|yarn|bunx?|node|deno|nx|turbo"), ("py", r"pytest|python[\d.]*|uv|poetry|tox"),
+    ("dart", r"dart|flutter|melos"), ("java", r"mvnw?|gradlew?"), ("go", r"go"))}
+
 
 class Agent(Exception):
     """The integrator agent has to do this one."""
@@ -82,6 +87,17 @@ def git(wt, *args, ok=False):
     if r.returncode and not ok:
         raise Agent(f"git {args[0]}: {(r.stderr.strip() or 'failed').splitlines()[-1]}")
     return None if r.returncode else r.stdout.strip()
+
+
+def own_tree(path):
+    """Whether path is the top of a worktree. In a plain folder inside a checkout, git would act on that checkout."""
+    top = git(path, "rev-parse", "--show-toplevel", ok=True)
+    return bool(top) and Path(top).resolve() == Path(path).resolve()
+
+
+def plain(text):
+    """No double braces: the document checker reads them as a leftover placeholder, and a test name may hold them."""
+    return re.sub(r"([{}])(?=\1)", r"\1 ", text)
 
 
 def covers(templates, cmds, packages):
@@ -98,11 +114,27 @@ def fill(template, **values):
     return re.sub(r"\{(\w+)\}", lambda m: values.get(m.group(1), m.group(0)), template)
 
 
-def under(template, paths):
-    """The paths as a template's leading `cd` folder sees them; None for one outside it."""
+def cd_root(template):
+    """The folder a template's leading `cd` names, with a slash at its end; empty for the repo root."""
     m = re.match(r"\s*cd\s+([^\s&;{]+)\s*(?:&&|;)", ta.bare(template))
     root = posixpath.normpath(m.group(1).strip("'\"")) + "/" if m else ""
-    root = "" if root == "./" else root
+    return "" if root == "./" else root
+
+
+def related_files(template, cmd):
+    """The repo files that fill {files} in cmd, or None when cmd is not this related-tests command."""
+    head, _, tail = (template or "").partition("{files}")
+    if not template or not (cmd.startswith(head) and cmd.endswith(tail) and len(cmd) > len(head) + len(tail)):
+        return None
+    try:
+        return [cd_root(template) + p for p in shlex.split(cmd[len(head):len(cmd) - len(tail)])]
+    except ValueError:
+        return None
+
+
+def under(template, paths):
+    """The paths as a template's leading `cd` folder sees them; None for one outside it."""
+    root = cd_root(template)
     return [p[len(root):] if p.startswith(root) else None for p in paths]
 
 
@@ -133,12 +165,16 @@ def aim(template, tests, packages, read=lambda p: ""):
 
 def last_report(text):
     """What the last code integrate proved: its head, result, kind, run lines, what failed, and its carried notes."""
-    runs = re.findall(r"^- (FAILED )?(`+)(.+?)\2: exit -?\d+, run (\S+), TREE ([0-9a-f]{7,40}) .*$", text, re.M)
+    runs = re.findall(r"^- (FAILED (?:\([^`]*\) )?)?(`+)(.+?)\2: exit -?\d+, run (\S+), TREE ([0-9a-f]{7,40}) .*$", text, re.M)
     heads = {r[4] for r in runs}
     result = re.search(r"^## 5 Result\s+(PASS|FAIL)\b", text, re.M)
     if len(heads) != 1 or not result:
         return None
-    failed = [r[2] for r in runs if r[0]]
+    failed = []  # (command, a Work Order's §5 names it, its test files)
+    for mark, _, cmd, _, _ in runs:
+        if mark:
+            of, _, tests = mark[len("FAILED "):].strip()[1:-1].partition(": ")
+            failed.append((cmd, of == "§5", [t for t in tests.split(", ") if t]))
     if result.group(1) == "FAIL" and not failed:  # nothing says what was left red
         return None
     kind = re.search(r"^- Bars: \w+ \((\w+)\)", text, re.M)
@@ -153,6 +189,7 @@ class Integrate:
         self.config, self.lines, self.notes, self.returned, self.edits = {}, [], [], [], []
         self.rulings = dict(x.rsplit("=", 1) for x in a.place)
         self.done = {}  # command -> exit code
+        self.asked = set()  # the commands of every order's §5
         self._base = None
 
     # ---------- commands ----------
@@ -198,7 +235,8 @@ class Integrate:
         if r.code in (124, 126, 127):
             raise Agent(f"{'timed out' if r.code == 124 else 'cannot start'}: {cmd}")
         verdict = self.judge(cmd, list(tests), kind, r) if r.code else None
-        self.lines.append(f"- {'FAILED ' if verdict else ''}{tick}{cmd}{tick}: exit {r.code}, run {r.id}, {r.tree}")
+        mark = f"FAILED ({'§5' if cmd in self.asked else 'run'}: {', '.join(tests)}) " if verdict else ""
+        self.lines.append(f"- {mark}{tick}{cmd}{tick}: exit {r.code}, run {r.id}, {r.tree}")
 
     # ---------- a red command ----------
 
@@ -221,14 +259,12 @@ class Integrate:
                 continue
             read = tempo_baseline.failed_names if kind not in ("check", "build") else lambda t: tempo_baseline.problems(t, self.wt)
             now, before = read(alone.text), self.on_base(unit, mine, read)
-            if before and not now and "*" in before and not ruling:
-                raise Agent(f"red here and on the base, and the log names no failure to compare: {what}  RUN: {alone.id}")
-            if not before:
+            if "*" in before and not ruling:  # the base may have stopped before it reached what fails here
+                raise Agent(f"red here and on the base, and the base log names no failure to compare: {what}  RUN: {alone.id}")
+            if not before or "*" in before:
                 new = now or {"no failing test named"}
-            elif not now:  # the base names its failures, this head does not get that far
-                new = {"no failing test named" if "*" in before else "it does not load"}
-            else:
-                new = set() if "*" in before else now - before
+            else:  # no name: the base names its failures, this head does not get that far
+                new = now - before if now else {"it does not load"}
             if not new:
                 self.notes.append(f"FAILS ON BASE: {what}: red on {self.a.base[:12]} too, not from this change")
                 continue
@@ -254,14 +290,18 @@ class Integrate:
             if r.code in (124, 126, 127):
                 raise Agent(f"exit {r.code} on the base commit, so nothing to compare with: {cmd}")
             names = (read(r.text.replace(str(self._base), "")) or {"*"}) if r.code else set()
-            tempo_baseline.record(cache, [key], {(key, n) for n in names})
+            if "*" not in names:  # nothing to compare with: no later task may trust it
+                tempo_baseline.record(cache, [key], {(key, n) for n in names})
             return names
         return {n for f, n in fails if f == key}
 
     def base_tree(self, base):
         if not self._base:
             name = self.wt.name[:-4] if self.wt.name.endswith("-int") else self.wt.name
-            path = self.wt.parent / f"{name}-base"
+            path, n = self.wt.parent / f"{name}-base", 1
+            while path.exists() and not own_tree(path):  # what a removal left behind: never run git or a test there
+                n += 1
+                path = self.wt.parent / f"{name}-base-{n}"
             if path.exists():  # a crash left it
                 git(path, "checkout", "-q", "--detach", base)
             else:
@@ -326,8 +366,10 @@ class Integrate:
             self.merged.append((name, order, tip))
         if git(a.repo, "merge-base", "--is-ancestor", a.base, start, ok=True) is None:
             raise Agent(f"{a.task_branch} does not hold the base {a.base}")
-        fresh = not self.wt.exists()
+        fresh = not self.wt.exists() or (self.wt.is_dir() and not any(self.wt.iterdir()))
         if not fresh:
+            if not own_tree(self.wt):
+                raise Agent(f"{self.wt} is a folder, not a worktree: move it away, never run git in it")
             if git(self.wt, "status", "--porcelain", "--untracked-files=no"):
                 raise Agent("the integration worktree has uncommitted changes")
             for name in ("rebase-merge", "rebase-apply", "MERGE_HEAD"):
@@ -403,6 +445,24 @@ class Integrate:
     def aimed(self, tests):
         return aim(self.command("test_one"), tests, self.packages, lambda p: git(self.wt, "show", f"HEAD:{p}", ok=True) or "")
 
+    def named(self, cmd):
+        """The test files a command names, those the change removed included."""
+        files = self.files | self.gone
+        found = ta.tests_in(cmd, files)
+        if re.search(r"-Dtest=|--tests\b", cmd):  # these name the class
+            found += [f for f in files if f not in found and ta.is_test(f) and re.search(rf"\b{re.escape(posixpath.basename(ta.noext(f)))}\b", cmd)]
+        return found
+
+    def living(self, cmd, named):
+        """The command without the test files the change removed; None when none is left or they cannot be taken out."""
+        live, both = [t for t in named if t in self.files], self.files | self.gone
+        for lost in [t for t in named if t not in self.files]:
+            cuts = (re.sub(rf" {re.escape(w)}(?=\s|$)", "", cmd, count=1) for w in cmd.split()[1:]) if live else ()
+            cmd = next((c for c in cuts if (left := ta.tests_in(c, both)) and lost not in left and set(live) <= set(left)), None)
+            if not cmd:
+                return None
+        return cmd
+
     def order_plan(self, names):
         """The runnable §5 lines of these orders: [(command, the tests it names, SLOW)]. The rest is named in the report."""
         out = []
@@ -418,24 +478,42 @@ class Integrate:
                     if why:
                         self.notes.append(f"REFUSED: `{what}` ({name}): {why}")
                     else:
-                        out.append((what, ta.tests_in(what, self.files), kind == "SLOW"))
+                        tests = self.named(what)
+                        self.notes += [f"MISSING: {t} (order): the change removed it" for t in tests if t not in self.files]
+                        out.append((self.living(what, tests), [t for t in tests if t in self.files], kind == "SLOW"))
         return out
 
     def run_tests(self, last, extra):
         a, slow = self.a, set((self.config.get("tests") or {}).get("slow") or [])
         final = a.kind == "LAST" and not (last and last.kind == "LAST")
+        self.asked = {what for wo in self.d.glob("wo-*.md") for _, kind, what in ta.order_lines(self.order_text(wo.stem)) if kind in ("RUN", "SLOW")}
         lines = self.order_plan([n for n, _, _ in self.merged]) if a.kind != "FIX" else []
         self.found = ta.affected(self.wt, self.since, self.head, paths=a.fix_path or None, config=self.config,
                                  orders=[t for _, tests, _ in lines for t in tests], repro=a.repro)
         whole = self.found if self.since == a.base and not a.fix_path else ta.affected(self.wt, a.base, self.head, config=self.config, repro=a.repro)
         self.notes += ta.notes({**whole, "missing": self.found["missing"]})
         want = [t["test"] for t in self.found["tests"]]
-        for cmd in last.failed if last else []:  # what was red, then only what the fix affects
-            self.run(cmd, ta.tests_in(cmd, self.files), "test" if ta.tests_in(cmd, self.files) else "check")
+        related, again = self.command("test_related"), []
+        for cmd, order, tests in last.failed if last else []:  # what was red, then only what the fix affects
+            files = related_files(related, cmd)
+            if files is not None:  # filled again below, without the files the fix removed
+                again += files
+                continue
+            if any(p.startswith(cd_root(cmd) or "\0") for p in self.moved) and not any(p.startswith(cd_root(cmd)) for p in self.files):
+                continue  # the check of a package the fix removed
+            tests = tests or self.named(cmd)
+            live = [t for t in tests if t in self.files]
+            self.notes += [f"MISSING: {t} (it failed before): the change removed it" for t in tests if t not in self.files]
+            now = None if order and cmd not in self.asked else self.living(cmd, tests)
+            if now:
+                self.run(now, live, "test" if live else "check")
+            else:  # no order asks for this command any more, or it names a removed file
+                want += [t for t in live if t not in want]
         for cmd, tests, _ in lines:
-            self.run(cmd, tests, "test" if tests else "check")
-        done = {t for cmd in self.done for t in ta.tests_in(cmd, self.files) if not ta.filtered(cmd)}
-        filters = [(c, t) for c, t, _ in (lines or self.order_plan(sorted(p.stem.upper() for p in self.d.glob("wo-*.md"))))]
+            if cmd:
+                self.run(cmd, tests, "test" if tests else "check")
+        done = {t for cmd, code in self.done.items() if code not in (126, 127) for t in ta.tests_in(cmd, self.files) if not ta.filtered(cmd)}
+        filters = [(c, t) for c, t, _ in (lines or self.order_plan(sorted(p.stem.upper() for p in self.d.glob("wo-*.md")))) if c]
         if final:
             want += [t["test"] for t in whole["tests"] if t["test"] in slow and t["test"] not in want]
         else:
@@ -445,15 +523,18 @@ class Integrate:
                     self.run(cmd, [t])
                 if mine or a.kind == "WAVE":  # whole at LAST
                     want.remove(t)
-        related = self.command("test_related")
-        if related:  # the runner finds these itself
-            only = {t["test"] for t in self.found["tests"] if t["groups"] == ["import"]}
+        if related:  # the runner finds the tests of the files it is given; the import search keeps the rest
             many = {s["path"] for s in self.found["skipped"]}
-            files = [p for p in self.found["paths"] if p in self.files and ta.family(p) and not ta.is_test(p) and p not in many]
-            files = [shlex.quote(p) for p in under(related, files) if p]
-            want = [t for t in want if t not in only]
+            files = [p for p in dict.fromkeys([*self.found["paths"], *again]) if p in self.files and ta.family(p) and not ta.is_test(p) and p not in many]
+            files = [p for p, seen in zip(files, under(related, files)) if seen]
+            line = re.sub(r"^\s*cd\s+\S+\s*(?:&&|;)", "", ta.bare(related))
+            speaks = next((fam for fam, rx in TOOLS.items() if rx.search(line)), None)
+            files = [p for p in files if speaks in (None, ta.family(p))]
             if files:
-                self.run(fill(related, files=" ".join(files)), kind="related")
+                self.run(fill(related, files=" ".join(shlex.quote(p) for p in under(related, files))), kind="related")
+            if speaks or len({ta.family(p) for p in files}) == 1:  # else nothing says which files it understood
+                only = {t["test"] for t in self.found["tests"] if t["groups"] == ["import"] and set(t["because"]) <= set(files)}
+                want = [t for t in want if t not in only]
         batches = {}
         for t in want:
             if t in done:
@@ -474,8 +555,12 @@ class Integrate:
                 self.notes.append(f"REFUSED: `{cmd}` (a saved decision): {why}")
             else:
                 self.run(cmd, ta.tests_in(cmd, self.files), "extra")
-        if want and not [c for c in self.done if ta.tests_in(c, self.files) or c in extra] and not related:
-            raise Agent(f"no command could run an affected test: {want[0]}")
+        absent = [c for c, code in self.done.items() if code in (126, 127)]
+        if not [c for c in self.done if c not in absent and (ta.tests_in(c, self.files) or c in extra or related_files(related, c))]:
+            if absent:  # a missing tool or a broken worktree setup is no pass
+                raise Agent(f"cannot start, and no other test ran: {absent[0]}")
+            if want and not related:
+                raise Agent(f"no command could run an affected test: {want[0]}")
 
     def dependents(self, touched):
         """The packages whose package file depends on a touched one."""
@@ -542,6 +627,9 @@ class Integrate:
             raise Agent("the diff is empty")
         self.files = set(ta.files_at(self.wt, self.head))
         self.packages = ta.packages_in(self.files)
+        lost = git(self.wt, "log", "--no-merges", "--diff-filter=D", "--no-renames", "--format=", "--name-only", f"{a.base}..{self.head}").splitlines()
+        self.moved = moved
+        self.gone = {p for p in [*lost, *moved, *whole] if p and p not in self.files and ta.is_test(p)}
         if last and last.head == self.head:  # what passed on this very commit is not run again
             self.lines = list(last.lines)
             self.done = {re.match(r"- (`+)(.+?)\1: exit", x).group(2): 0 for x in last.lines}
@@ -591,8 +679,8 @@ class Integrate:
              "## 3 Conflicts", *([f"- {x}" for x in self.edits] or ["- NIL"]), "",
              "## 4 Verification", f"- Bars: {what}"]
         L += self.lines or ["- NIL: no command runs on a diff with no code"]
-        L += [f"- {n}" for n in self.notes]
-        L += ["", "## 5 Result", result, "", "## 6 Returned to build", *([f"- {o}: {t}: {why} (run {i})" for o, t, why, i in self.returned] or ["- NIL"])]
+        L += [f"- {plain(n)}" for n in self.notes]
+        L += ["", "## 5 Result", result, "", "## 6 Returned to build", *([plain(f"- {o}: {t}: {why} (run {i})") for o, t, why, i in self.returned] or ["- NIL"])]
         out = self.d / "integration.md"
         if bars == "NONE" and a.kind == "FIX":
             taken = [int(m.group(1)) for p in self.d.glob("integration-docs-*.md") if (m := re.search(r"-(\d+)\.md$", p.name))]

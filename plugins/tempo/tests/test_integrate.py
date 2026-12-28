@@ -22,6 +22,7 @@ sys.path.insert(0, str(SCRIPTS))
 import _inproc  # noqa: E402
 import state_seed  # noqa: E402
 import tempo_affected as ta  # noqa: E402
+import tempo_baseline  # noqa: E402
 import tempo_integrate as ti  # noqa: E402
 
 UNIT = f"{shlex.quote(Path(sys.executable).as_posix())} -B -m unittest"
@@ -155,6 +156,36 @@ class Affected(Bench):
         self.assertIn("RESULT: PASS", self.go("FIX"))
         self.assertEqual(sorted(self.names_run()), ["test_m1", "test_m3"])
 
+    def test_a_fix_that_removes_a_failing_test_file_ends_it(self):
+        self.commit("wo-1", {"m1.py": "VALUE = 9\n", "m2.py": "VALUE = 9\n"})
+        self.order(1, f"- `{UNIT} test_m1 test_m2` passes.")
+        self.assertIn("RESULT: FAIL", self.go())
+        self.commit("wo-1", {"m2.py": "VALUE = 1  # b\n", "test_m1.py": None, "test_renamed.py": TEST.format(m="m1", v=9)})
+        for kind in ("FIX", "LAST"):
+            out = self.go(kind)
+            self.assertIn("RESULT: PASS", out)
+            self.assertNotIn("FAILS ON BASE", out)
+            self.assertNotIn("test_m1", " ".join(self.ran))
+        self.assertIn("MISSING: test_m1.py (order)", out)
+
+    def test_the_related_command_replaces_only_the_import_tests_of_its_files(self):
+        self.base = self.commit("main", {"test_other.py": TEST.format(m="m1", v=1), "test_m1.py": None})
+        self.commit("wo-1", {"m1.py": "VALUE = 9\n", "web/a.ts": ""})
+        for related, says in (("cd web && : jest {files}", ["cd web && : jest a.ts", "unittest test_other"]), (": pytest {files}", [": pytest m1.py"]),
+                              (": related {files}", [": related m1.py web/a.ts", "unittest test_other"])):
+            self.config["commands"]["test_related"] = related
+            (self.d / "integration.md").unlink(missing_ok=True)
+            self.go()
+            self.assertEqual([c for c in dict.fromkeys(self.ran) if c in says], says)
+            self.assertEqual("unittest test_other" in self.ran, "unittest test_other" in says)
+        self.config["commands"]["test_related"], self.sick[": pytest m1.py m2.py"] = ": pytest {files}", [(1, "x"), (1, "FAIL: t (t.T)")]
+        self.commit("wo-1", {"m2.py": "VALUE = 1  # b\n", "test_other.py": None})
+        (self.d / "integration.md").unlink()
+        self.assertIn("RESULT: FAIL", self.go())
+        self.commit("wo-1", {"m2.py": None, "test_m2.py": None})
+        self.assertIn("RESULT: PASS", self.go("FIX"))
+        self.assertIn(": pytest m1.py", self.ran)  # what was red, without the file the fix removed
+
     def test_a_whole_folder_is_refused_wherever_it_is_asked_for(self):
         self.config["tests"] = {"always": ["sub/"], "when": [{"paths": ["m1.py"], "run": "test_m5.py"}]}
         self.commit("wo-1", {"m1.py": "VALUE = 1  # a\n", "tool.py": "", "sub/data.txt": ""})
@@ -237,7 +268,7 @@ class HandOver(Bench):
         return self.one()
 
     def a_test_only_ci_runs(self):
-        self.config["commands"]["test_one"] = "no-such-runner {pattern}"
+        self.order(1, "- `no-such-runner test_m1.py` passes.")
         return self.one()
 
     def a_conflict(self):
@@ -269,6 +300,33 @@ class HandOver(Bench):
             self.assertIn(says, got[name], name)
         for name in ("a_flaky_test", "red_on_the_base_too", "orders_apart", "a_fix_with_no_order", "a_keep_out_path"):
             self.assertIn("RESULT: PASS", got[name], name)
+
+    def test_a_missing_test_runner_is_no_pass(self):
+        self.config["commands"]["test_one"] = "no-such-runner {pattern}"
+        self.assertIn("INTEGRATE: AGENT | cannot start, and no other test ran", self.one({"m1.py": "VALUE = 9\n"}))
+
+    def test_a_leftover_folder_never_moves_the_checkout_around_it(self):
+        """In a folder without a .git file, git finds the repo that holds it."""
+        self.wt = self.repo / ".tempo" / "worktrees" / "T-1-int"
+        (self.wt.parent / "T-1-base" / "build").mkdir(parents=True)
+        self.commit("wo-1", {"m1.py": "VALUE = 9\n"})
+        self.git("checkout", "-q", "main")
+        self.assertIn("RETURNED: WO-01 (test_m1.py)", self.go())
+        self.git("worktree", "remove", "--force", str(self.wt))
+        (self.wt / "build").mkdir(parents=True)
+        self.assertIn("is a folder, not a worktree", self.go())
+        self.assertEqual(self.git("symbolic-ref", "HEAD"), "refs/heads/main")
+        self.assertEqual(sorted(p.name for p in self.wt.parent.iterdir()), ["T-1-base", "T-1-int"])
+
+    def test_a_base_run_that_names_no_failure_hides_nothing(self):
+        for _ in (1, 2):  # and no later task trusts it
+            self.sick["unittest test_m1"] = [(1, "FAIL: test_m1 (test_m1.T)"), (1, "FAIL: test_m1 (test_m1.T)"), (1, "cannot open generated client")]
+            self.assertIn("the base log names no failure", self.one({"m1.py": f"VALUE = 9  # {_}\n"}))
+
+    def test_a_test_name_with_double_braces_can_be_reported(self):
+        self.sick["unittest test_m1"] = [(1, "x"), (1, "  ● Button › renders {{value}}")]
+        self.assertIn("RESULT: FAIL", self.one())
+        self.assertIn("renders { {value} }", self.report())
 
     def test_the_integrators_ruling_finishes_the_script(self):
         self.assertIn("AGENT", self.a_red_test_of_two_orders())
@@ -321,6 +379,14 @@ class Real(unittest.TestCase):
 
 
 class Parts(unittest.TestCase):
+    def test_check_output_is_compared_by_count_and_file(self):
+        base = "/r/a.ts\n  1:2  error  Unexpected any\n\n✖ 1 problem (1 error, 0 warnings)\nb.ts:1:1 - error TS1: x\nb.ts:9:1 - error TS1: x\nFound 2 errors in 2 files.\n"
+        fewer = "/r/a.ts\n  4:2  error  Unexpected any\n\n✖ 1 problem (1 error, 0 warnings)\nb.ts:7:1 - error TS1: x\nFound 1 error in 1 file.\n"
+        read = lambda text: tempo_baseline.problems(text, "/r")
+        self.assertEqual(read(fewer) - read(base), set())
+        self.assertEqual(read(base + "/r/new.ts\n  1:2  error  Unexpected any\n") - read(base), {"/new.ts: #:# error Unexpected any"})
+        self.assertEqual(read(base + "b.ts:3:1 - error TS1: x\n") - read(base), {"b.ts:#:# - error TS1: x (3)"})
+
     def test_covers(self):
         self.assertTrue(ti.covers(["lint"], ['export A="1"; lint'], {"a"}))
         self.assertTrue(ti.covers([None, "cd {package} && lint"], ["cd a && lint", "cd . && lint"], {"a", ""}))

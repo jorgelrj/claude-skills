@@ -47,6 +47,9 @@ if sys.platform == "win32":  # the console code page cannot carry every characte
 
 IMPORT_LIMIT = 20
 TEST_GLOBS = ["*_test.*", "*.test.*", "*.spec.*", "test_*.py", "*Test.java", "*Test.kt"]  # files a runner runs
+# What follows the test marker in a file a runner runs: one code extension. Not a snapshot, a generated mock or data.
+MARKED = re.compile(r"(?:_test|\.test|\.spec)\.(?!(?:snap|jsonc?|ya?ml|toml|txt|mdx?|csv|tsv|xml|html?|s?css|lock|map|out|log|golden|"
+                    r"orig|bak|png|jpe?g|gif|svg|webp|pdf|zip|gz|bin|dat|db)$)[A-Za-z]\w*$", re.I)
 PACKAGE_MARKERS = ["pubspec.yaml", "package.json", "go.mod", "Cargo.toml", "pyproject.toml", "pom.xml", "build.gradle", "build.gradle.kts"]
 MANIFESTS = set(PACKAGE_MARKERS) | {"pubspec.lock", "package-lock.json", "pnpm-lock.yaml", "yarn.lock", "bun.lock", "bun.lockb",
                                     "Cargo.lock", "go.sum", "uv.lock", "poetry.lock", "requirements.txt", "Gemfile.lock",
@@ -74,7 +77,10 @@ def matches(rel, pattern, anchored=False):
 
 
 def is_test(rel, globs=None):
+    """Whether a runner runs this file. The default globs also match what tools write next to a test: that is none."""
     name = rel.rsplit("/", 1)[-1]
+    if globs in (None, TEST_GLOBS) and ("__snapshots__/" in rel or (re.search(r"_test\.|\.test\.|\.spec\.", name) and not MARKED.search(name))):
+        return False
     return any(matches(rel, g) or (("/" not in g) and fnmatch_path(name, g)) for g in globs or TEST_GLOBS)
 
 

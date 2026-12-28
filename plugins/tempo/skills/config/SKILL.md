@@ -77,7 +77,7 @@ task:
 2.7 Which tests a task runs, and CI.
   - Every integrate runs the affected tests only: those a Work Order names, the changed ones, those that match a changed file by name or directly import one, `tests.always`, and the `tests.when` entries whose `paths` match (`tempo_affected.py`, orchestrator skill 0.30). No setting, order or saved decision makes a task run a whole folder, package or suite: only `/tempo:verify` does.
   - `tests.when` is for tests no import leads to: contract tests, end-to-end tests, tests that start a program. A list of `{paths: [globs], run: <test file or list of them>}`.
-  - `commands.test_related` MAY name the runner's own related-tests command, with `{files}` (`npx jest --passWithNoTests --findRelatedTests {files}`): it replaces TEMPO's import search.
+  - `commands.test_related` MAY name the runner's own related-tests command, with `{files}` (`npx jest --passWithNoTests --findRelatedTests {files}`): it replaces TEMPO's import search for the files it is given (those in its `cd` folder and in the runner's language).
   - `gates.full_bars` is gone. A config that still holds it passes, with a `NOTE:` line, whatever its value.
   - `commands.test_local` is the test-one command for this machine, with the same placeholders, pointed at a runner that skips what only CI can run (browser tests, for example). When set, `cmd test_one` prints it.
   - `targets[].run: ci` marks a target only CI runs; it never prints here, `/tempo:verify` included.
