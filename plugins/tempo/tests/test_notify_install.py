@@ -286,6 +286,23 @@ class Cron(Base):
                 self.assertEqual(self.crontab.read_text(), before)
             self.assertFalse(self.shim().exists())
 
+    def test_adds_and_removes_only_its_line(self):
+        self.crontab.write_text("MAILTO=me\n0 3 * * * /usr/bin/backup\n")
+        r = self.cli("install", "--scheduler", "cron", "--every", "5")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        lines = self.crontab.read_text().splitlines()
+        self.assertEqual(lines[:2], ["MAILTO=me", "0 3 * * * /usr/bin/backup"])
+        self.assertEqual(len([x for x in lines if x.endswith("# tempo-notify")]), 1)
+        self.assertEqual(len(lines), 3)
+        self.assertEqual(self.cli("install", "--scheduler", "cron", "--every", "10").returncode, 0)  # replaces, not adds
+        lines = self.crontab.read_text().splitlines()
+        self.assertEqual(len([x for x in lines if "tempo-notify" in x]), 1)
+        self.assertEqual(len(lines), 3)
+        u = self.cli("uninstall", "--scheduler", "cron")
+        self.assertEqual(u.returncode, 0, u.stderr)
+        self.assertEqual(self.crontab.read_text().splitlines(), ["MAILTO=me", "0 3 * * * /usr/bin/backup"])
+        self.assertFalse(self.shim().exists())
+
 class Other(Base):
     WIN_PY, WIN_SCRIPT = r"C:\Python312\python.exe", r"C:\tempo\skills\orchestrator\scripts\tempo_notify.py"
 
