@@ -47,6 +47,30 @@ class Pick(unittest.TestCase):
         self.assertIn("test_stack", chosen)
         self.assertIn("test_agents", chosen)
 
+    def made_up(self, **files):
+        """`run_tests` on a made-up plugin: `test_*` files in tests/, the others in hooks/."""
+        root = Path(tempfile.mkdtemp(prefix="tempo-pick-test-"))
+        self.addCleanup(shutil.rmtree, root, True)
+        for folder in ("tests", "hooks"):
+            (root / folder).mkdir()
+        for name, text in files.items():
+            (root / ("tests" if name.startswith("test_") else "hooks") / f"{name}.py").write_text(text, encoding="utf-8")
+        for name, value in (("PLUGIN", root), ("TESTS", root / "tests")):
+            patch = mock.patch.object(run_tests, name, value)
+            patch.start()
+            self.addCleanup(patch.stop)
+
+    def test_a_script_change_follows_an_import_inside_a_function_but_not_through_a_hub(self):
+        lazy = "def f():\n    import changed\n"
+        self.made_up(changed="", user=lazy, hub=lazy, test_changed="import changed\n", test_user="import user\n",
+                     test_a="import hub\n", test_b="import hub\n", test_c="import hub\n")
+        self.assertEqual(self.picked(["plugins/tempo/hooks/changed.py"])[0], ["test_changed", "test_user"])
+
+    def test_a_test_file_change_picks_the_test_files_that_import_from_it(self):
+        self.made_up(test_base="", test_top="from test_base import x\n", test_in="def f():\n    import test_base\n",
+                     test_other="")
+        self.assertEqual(self.picked(["plugins/tempo/tests/test_base.py"])[0], ["test_base", "test_in", "test_top"])
+
     def test_anything_else_picks_every_test(self):
         doc = "plugins/tempo/docs/install.md"
         for path in ("plugins/tempo/tests/run_tests.py", "plugins/tempo/tests/state_seed.py",
