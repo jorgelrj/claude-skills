@@ -245,6 +245,30 @@ class Finish(unittest.TestCase):
         self.assertIn(f"ERROR {self.repo / '.tempo' / 'T-001-2'}: the task's state cannot be read: ", r.stderr)
         self.assertNotIn("state.json", r.stderr)
 
+    def test_a_sweep_goes_on_beside_a_state_that_is_not_tempos(self):
+        state_seed.use(self, Path(os.environ["TEMPO_CACHE"]))
+        other = self.repo / ".tempo" / "cache" / "state.json"
+        other.parent.mkdir(parents=True)
+        other.write_text('{"name": "x"}')
+        r = subprocess.run([sys.executable, str(SCRIPTS / "tempo_branches.py"), "sweep", "--repo", str(self.repo)],
+                           capture_output=True, text=True, env=self.env)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertEqual(other.read_text(), '{"name": "x"}')
+
+    @unittest.skipIf(os.name == "nt", "a symlink needs a right")
+    def test_a_sweep_goes_on_beside_a_neighbour_of_a_linked_tempo(self):
+        state_seed.use(self, Path(os.environ["TEMPO_CACHE"]))
+        data = self.tmp / "data"
+        shutil.move(str(self.repo / ".tempo"), str(data)) if (self.repo / ".tempo").exists() else data.mkdir()
+        (self.repo / ".tempo").symlink_to(data)
+        (data / "near").mkdir()
+        (data / "near" / "state.md").write_text("TASK STATE  T-900\n")
+        r = subprocess.run([sys.executable, str(SCRIPTS / "tempo_branches.py"), "sweep", "--repo", str(self.repo)],
+                           capture_output=True, text=True, env=self.env)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn(f"WARN {self.repo / '.tempo' / 'near'}: its .tempo/ is a link that leads outside", r.stderr)
+        self.assertTrue((data / "near" / "state.md").is_file())
+
     def wrap_git(self, body):
         """A git on PATH that runs `body` (sh) first, then the real git."""
         real = shutil.which("git")

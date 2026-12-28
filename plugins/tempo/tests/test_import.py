@@ -356,6 +356,120 @@ class Tasks(Case):
         self.assertEqual(sorted(r["folder"] for r in self.rows("tasks")),
                          [".tempo/T-002", ".tempo/archive/T-000-2"], lines)
 
+    def test_a_neighbour_with_no_state_json_is_left_where_tempo_links_outside(self):
+        clone = self.checkout("projects/clone")
+        os.symlink("..", clone / ".tempo")
+        near = clone.parent
+        self.write(near / "rendered" / "state.md", tempo_state.render(state("T-005")))
+        self.write(near / "early" / "state.md", "TASK STATE  T-006\nFLOW: BUG\n")
+        self.write(near / "early" / "events.jsonl", '{"a": 1}\n')
+        self.write(near / "early" / ".claim", {"claimed": "2026-12-01 09:00"})
+        self.write(near / "nameless" / "state.md", "TASK STATE\n")
+        self.write(near / "claimed" / ".claim", {"claimed": "2026-12-01 09:00", "pid": 1, "owner": 0})
+        self.write(near / "archive" / "old" / "state.md", tempo_state.render(state("T-007")))
+        left = [near / x for x in ("rendered", "early", "nameless", "claimed", "archive/old")]
+        fits = [near / "T-008", near / "archive" / "T-009-2"]
+        self.write(fits[0] / "state.md", tempo_state.render(state("T-008")))
+        self.write(fits[1] / "state.md", "TASK STATE  T-009\nFLOW: BUG\n")
+        before = self.files(*left)
+        os.chdir(clone)
+        lines, _ = tempo_import.start(clone / ".tempo" / "claimed", list(tempo_import.GROUPS))
+        lines += self.run_import()
+        self.assertEqual(self.files(*left), before, lines)
+        for folder in left:
+            spelt = clone / ".tempo" / folder.relative_to(near)
+            self.assertTrue(any(x.startswith(f"SKIPPED: {spelt}: ") and "leads outside" in x for x in lines),
+                            (spelt, lines))
+        self.assertEqual(sorted(r["folder"] for r in self.rows("tasks")), [".tempo/T-008", ".tempo/archive/T-009-2"])
+
+    def test_a_claim_alone_is_still_taken_where_tempo_links_inside(self):
+        (self.repo / "state").mkdir()
+        os.symlink("state", self.repo / ".tempo")
+        self.write(self.task / ".claim", {"claimed": "2026-12-01 09:00", "pid": 1, "owner": 0})
+        os.chdir(self.repo)
+        self.assertIn("IMPORTED: 1 claimed folder", self.run_import())
+
+    def test_what_is_not_tempos_is_in_no_list_of_unreadable_tasks(self):
+        self.old()
+        self.write(self.repo / ".tempo" / "cache" / "state.json", {"name": "not TEMPO's"})
+        os.chdir(self.repo)
+        self.run_import()
+        unreadable = []
+        self.assertEqual(len(tempo_state.tasks(self.repo, unreadable=unreadable)), 1)
+        self.assertEqual(unreadable, [])
+        with self.assertRaises(tempo_state.NotImported) as raised:  # asked for by its name it is still told
+            self.read(self.repo / ".tempo" / "cache")
+        self.assertIn("move it out of .tempo/", str(raised.exception))
+
+    def test_a_checkout_that_a_command_names_is_said_to_be_outside(self):
+        (self.repo / ".tempo").mkdir()
+        for name, runs_there in (("other", False), ("third", True)):
+            holder = self.checkout(name)
+            folders = [self.old(holder / ".tempo" / x, registered=False) for x in ("T-001", "T-002")]
+            os.chdir(holder if runs_there else self.repo)
+            lines, _ = tempo_import.start(folders[0], ["tasks"])
+            self.assertIn("IMPORTED: 2 tasks", lines)
+            self.assertEqual([x.split(": ")[1] for x in lines if x.startswith("IMPORTED OUTSIDE: ")],
+                             [] if runs_there else list(map(str, folders)), lines)
+
+    def linked(self):
+        """(the checkout only a link led to, the task the link brought in from it)."""
+        api = self.checkout("api")
+        child = self.old(api / ".tempo" / "T-002", registered=False)
+        self.old(children={"a": {"folder": str(child), "stage": "BUILD"}})
+        os.chdir(self.repo)
+        self.assertIn("IMPORTED: 2 tasks", self.run_import())
+        os.chdir(api)
+        return api, child
+
+    def later(self, folder, **more):
+        self.old(folder, registered=False, **more)
+        for path in folder.iterdir():
+            os.utime(path, (time.time() + 60,) * 2)
+        return folder
+
+    def test_later_old_files_in_a_checkout_a_link_led_to_are_only_warned_of(self):
+        api, child = self.linked()
+        for folder in (self.later(child, next="by the older one"), self.later(api / ".tempo" / "T-009")):
+            with self.subTest(folder.name):
+                before = self.files(folder)
+                for _ in range(2):
+                    lines, warning = tempo_import.start(child, ["tasks"])
+                    self.assertEqual(lines, [])
+                    self.assertIn("WARN: OLD FILES: ", warning or "")
+                self.assertEqual(self.files(folder), before)
+        self.assertEqual(len(self.rows("tasks")), 2)
+        self.assertIn("IMPORTED: 1 task", self.run_import())  # asked for, it is imported
+
+    def test_what_was_there_before_is_imported_without_the_later_files(self):
+        api, child = self.linked()
+        beside = self.old(api / ".tempo" / "T-003", registered=False)
+        later = self.later(api / ".tempo" / "T-009")
+        before = self.files(later)
+        lines, warning = tempo_import.start(child, ["tasks"])
+        self.assertIn("IMPORTED: 1 task", lines)
+        self.assertEqual(self.read(beside)["task"], "T-003")
+        self.assertIn("WARN: OLD FILES: ", warning or "")
+        lines, warning = tempo_import.start(child, ["tasks"])
+        self.assertEqual((lines, self.files(later)), ([], before))
+        self.assertIn(str(later), warning or "")
+
+    def test_a_second_link_does_not_make_later_files_old_ones(self):
+        api, child = self.linked()
+        later = self.later(api / ".tempo" / "T-009")
+        second = self.later(api / ".tempo" / "T-010")
+        third = self.checkout("third")
+        self.old(third / ".tempo" / "T-001", registered=False, parent=str(second))
+        real = time.time
+        with mock.patch.object(tempo_state.time, "time", lambda: real() + 3600):
+            os.chdir(third)
+            self.assertIn("IMPORTED: 2 tasks", self.run_import())
+        before = self.files(later)
+        os.chdir(api)
+        lines, warning = tempo_import.start(child, ["tasks"])
+        self.assertEqual((lines, self.files(later)), ([], before))
+        self.assertIn(str(later), warning or "")
+
     def test_no_run_takes_what_a_link_did_not_name_from_its_checkout(self):
         api = self.checkout("api")
         child = self.old(api / ".tempo" / "T-002", registered=False)

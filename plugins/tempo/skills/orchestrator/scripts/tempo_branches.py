@@ -87,7 +87,8 @@ Usage: tempo_branches.py <command> [args]
   sweep  --repo R [--wo-pattern P ...] [--repro-pattern P ...] [--dry-run]
          prune for every task in R/.tempo/ whose stage is DONE, with its slices' task branches (a split
          task); patterns take {branch} and {name} (defaults: the globs above); then shipped for the task
-         branch when the state has a pr
+         branch when the state has a pr. It ends before it deletes anything while a task's state cannot be read;
+         a folder with a state that is another program's or a neighbour's does not end it
   shipped --repo R --branch B [--pr URL|NUMBER] [--dry-run]
          delete the task branch B when its PR (default: the PR gh finds for B) merged with B's tip
   pushed --repo R
@@ -1037,9 +1038,14 @@ def _main():
             finish(repo, a.task, patterns, a.remote, a.cfg, a.dry_run, a.worktrees_only, a.extra, a.worktree_root)
         else:
             patterns = (a.wo_pattern or WO_PATTERNS) + (a.repro_pattern or REPRO_PATTERNS)
+            import tempo_import  # inside: only this command asks it
             root = Path(out(repo, "rev-parse", "--show-toplevel"))
             unread = []
             states = tempo_state.tasks(root, unreadable=unread)
+            for folder, e in list(unread):
+                if isinstance(e, tempo_state.NotImported) and tempo_import.never_taken(folder):  # no task of this repo
+                    print(f"WARN {e}", file=sys.stderr)
+                    unread.remove((folder, e))
             if unread:  # before anything is deleted
                 folder, e = unread[0]
                 if isinstance(e, tempo_state.NotImported):

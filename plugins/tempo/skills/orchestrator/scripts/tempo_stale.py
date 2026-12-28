@@ -44,7 +44,8 @@ Lines, one per line, in this order of kinds. <project> is the checkout's folder 
   NOT-ARCHIVED <project>/<id>: <reason>                a reason: status <S> | worktree still there <path> |
                                                        child <id> <S> | child <id> PR open #<n> |
                                                        child <id> PR state unknown #<n> | staged docs ... |
-                                                       fleet worker <K> <STATUS>
+                                                       fleet worker <K> <STATUS> | it is a link to <path> ... |
+                                                       it is not in <checkout>/.tempo ... | it is in the archive already
   FAILED <id>: <error>                                 printed by tempo_distill.archive_folder
   REVIVED <project>/<id>
 Evidence: pr merged #<n> | pr closed #<n> | branch gone <branch> | work in base <branch> (merged|landed) |
@@ -116,6 +117,13 @@ def refusal(r):
 
 def load(d):
     return tempo_state.read(d)
+
+
+def place(d):
+    """The task folder `d` in the checkout the store has it in, however `d` spells it: a `.tempo` that is a link does
+    not lead out of that checkout."""
+    p, row = tempo_state._locate(d)
+    return tempo_state._folder_of(row) if row else p
 
 
 def checkout(d):
@@ -540,7 +548,12 @@ def folder_problem(d, st, offline, own=True, seen=None):
     """Why folder d cannot be archived yet (steps of /tempo:stale archive), or None."""
     if own and st.get("status") != "DROPPED":
         return f"status {st.get('status')}"
+    if tempo_state.archived(d):
+        return "it is in the archive already"
     repo = checkout(d)
+    why = tempo_distill.unmovable(repo, d)
+    if why:
+        return why
     ids = task_ids(repo, {} if seen is None else seen) | {d.name}
     for w in tempo_distill.linked_worktrees(repo):
         if tempo_branches.owner(w.name, ids) == d.name:
@@ -552,7 +565,7 @@ def child_folders(st):
     for c in (st.get("children") or {}).values():
         if isinstance(c, dict) and c.get("folder") and Path(c["folder"]).exists() \
                 and not tempo_state.archived(c["folder"]):
-            yield Path(c["folder"]).resolve()
+            yield place(c["folder"])
 
 
 def fleet_block(d, st):
@@ -563,7 +576,7 @@ def fleet_block(d, st):
         keys = [st["fleet"]] if isinstance(st.get("fleet"), str) and st["fleet"] else []
         for rec in tempo_fleet.records(unreadable=[]):  # one of `keys` that cannot be read raises below
             try:
-                if rec.get("task_dir") and Path(rec["task_dir"]).resolve() == d and rec.get("key") not in keys:
+                if rec.get("task_dir") and Path(rec["task_dir"]).resolve() == d.resolve() and rec.get("key") not in keys:
                     keys.append(rec["key"])
             except (OSError, KeyError, TypeError):
                 continue
@@ -596,7 +609,6 @@ def child_pr_block(kids, offline):
 
 def archive_one(d, offline, seen=None):
     """(ok, printed) for one named folder: its checks, then the move of its children and itself."""
-    d = Path(d).resolve()
     st = load(d)
     pre = f"{pname(d)}/{d.name}"
     if st is None:
@@ -641,7 +653,7 @@ def archive_one(d, offline, seen=None):
 def cmd_archive(a):
     tempo_state.require_import("tasks", "fleet")  # before anything is listed, archived or moved
     seen = {}
-    named = list(dict.fromkeys(Path(x).resolve() for x in a.task))
+    named = list(dict.fromkeys(place(x) for x in a.task))
     for d in named:
         load(d)  # a folder that is not imported ends the command before anything changes
     ok = [archive_one(d, a.offline, seen) for d in named]
@@ -652,12 +664,12 @@ def cmd_archive(a):
 
 def cmd_revive(a):
     rc = 0
-    named = list(dict.fromkeys(Path(x).resolve() for x in a.task))
+    named = list(dict.fromkeys(place(x) for x in a.task))
     for d in named:
         st = load(d) or {}  # a folder that is not imported ends the command before anything changes
         if st.get("status") == "DROPPED":
             for k in (st.get("dropped") or {}).get("children") or []:
-                load(Path(k).resolve())
+                load(place(k))
     for d in named:
         st = load(d)
         pre = f"{pname(d)}/{d.name}"
@@ -665,7 +677,7 @@ def cmd_revive(a):
             print(f"REFUSED {pre}: status {(st or {}).get('status') or 'unreadable'}")
             rc = 1
             continue
-        kids = [Path(k).resolve() for k in (st.get("dropped") or {}).get("children") or []]
+        kids = [place(k) for k in (st.get("dropped") or {}).get("children") or []]
         res = call_state(["set", d, "--status", "RUNNING"])
         if res.returncode:
             print(f"REFUSED {pre}: {refusal(res)}")
