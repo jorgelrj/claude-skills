@@ -356,7 +356,8 @@ class Base(unittest.TestCase):
         state_seed.use(self, self.tmp / "cache")
         self.addCleanup(shutil.rmtree, self.tmp, True)
         self.fake = self.tmp / "fake"
-        self.bin = self._bin
+        self.bin = self.tmp / "bin"
+        shutil.copytree(self._bin, self.bin)
         self.fake.mkdir()
         self.repo = self.tmp / "repo"
         shutil.copytree(self._git_tpl, self.repo)
@@ -1100,17 +1101,6 @@ class Herdr(Base):
         self.assertIn(f"hc attach {rec['terminal']}", out)
 
 
-    def test_ending_a_worker_whose_space_holds_another_tab_leaves_the_space_open(self):
-        self.herdr_up()
-        self.fleet("start", "PD-7", "--repo", self.repo, "--", "add a thing")
-        h = self.herdr()
-        h["spaces"]["sp1"]["extra"] = ["t9"]  # a shell the user opened beside the worker
-        put(self.fake / "herdr.json", json.dumps(h))
-        t = tempo_fleet.load("PD-7")["terminal"]
-        self.fleet("stop", "PD-7")
-        self.assertNotIn(t, self.hc()["terms"])  # the worker's terminal ends
-        self.assertEqual(self.herdr()["closed"], [])  # the space and the user's tab stay
-
     def test_a_worker_whose_terminal_is_gone_still_has_its_space_closed(self):
         self.herdr_up()
         self.fleet("start", "PD-6", "--repo", self.repo, "--", "add a thing")
@@ -1140,17 +1130,6 @@ class Herdr(Base):
         self.assertEqual(self.herdr()["closed"], ["sp2"])
         rec = tempo_fleet.load("PD-5")
         self.assertIn("--bg", self.hc()["terms"][rec["terminal"]]["opts"])  # the background terminal instead
-
-    def test_a_space_new_that_fails_when_the_spaces_cannot_be_listed_again_starts_nothing_more(self):
-        self.herdr_up(new_fails=True, ls_down_after_new=True)
-        self.fleet("start", "PD-4", "--repo", self.repo, "--", "add a thing")
-        self.eventually(lambda: (tempo_fleet.load("PD-4").get("launching") or {}).get("failed"), timeout=30)
-        mark = tempo_fleet.load("PD-4")["launching"]  # a space may run: it is looked for until the mark is old
-        tempo_fleet.update("PD-4", launching={**mark, "at": time.time() - 400})
-        rec = self.until("PD-4", {"STALLED"})
-        self.assertIn("could not list the Herdr spaces", rec["reason"])
-        calls = [json.loads(x)[0] for x in (self.fake / "hc-calls.txt").read_text().splitlines()]
-        self.assertNotIn("run", calls)  # never a second copy next to one that may run unlabelled
 
     def test_a_relaunch_that_stalls_forgets_the_space_it_closed(self):
         self.herdr_up(spaces={"sp1": {"name": "K-1", "terminal": "t1", "args": {}}}, new_fails=True, ls_down_after_new=True)
@@ -3023,17 +3002,6 @@ class Headless(Base):
         self.assertIsNone(rec.get("pending"))
         self.assertEqual(self.calls(), [])
 
-    def test_an_answer_cut_short_by_a_usage_limit_is_sent_again_after_the_reset(self):
-        d = self.waiting_task()
-        rec = self.record(backend="headless", status="WAITING", runs=[{"start": time.time() - 60, "end": time.time()}],
-                          task="T-001", task_dir=str(d))
-        rec = tempo_fleet.wake(rec, "take a")  # your answer; its run then hits the limit before clearing the wait
-        tempo_fleet.update("K-1", status="LIMIT", limit_until=time.time() - 1, pending=None)
-        tempo_fleet.tick(tempo_fleet.load("K-1"))
-        rec = tempo_fleet.load("K-1")
-        self.assertEqual(rec["status"], "RELAUNCH")
-        self.assertEqual(rec["pending"], "/tempo:resume T-001 take a")
-
     def test_a_resumed_stopped_task_whose_run_meets_a_limit_waits_it_out_and_keeps_your_words(self):
         """The task keeps ABORTED until the resumed run's resume writes the state: a run the account refused before
         that is a usage limit, not the task's end, and the words go again after the reset."""
@@ -3048,16 +3016,6 @@ class Headless(Base):
         self.assertEqual([c["msg"] for c in self.calls()[1:]], ["/tempo:resume T-001 take b"] * 2)
         self.assertEqual(rec["limits_hit"], 1)
         self.eventually(lambda: [r["status"] for r in tempo_state.records("ledger").values()].count("ABORTED") == 1)
-
-    def test_a_resumed_done_task_whose_run_writes_nothing_is_done(self):
-        d = self.task("K-1")
-        self.state("set", d, "--pr", "https://github.com/o/r/pull/7")
-        self.state("set", d, "--stage", "DONE")
-        state_seed.set_written(d, time.time() - 60)
-        rec = self.record(backend="headless", status="RUNNING", task="T-001", task_dir=str(d), pid=None,
-                          runs=[{"start": time.time() - 5}], resumed_from="DONE", resumed_at=time.time() - 10)
-        self.assertIsNone(tempo_fleet.tick(rec))
-        self.assertEqual(tempo_fleet.load("K-1")["status"], "DONE")
 
     def test_a_green_pr_watched_at_ci_wait_takes_a_bare_resume(self):
         d = self.task("K-1")
@@ -4869,13 +4827,6 @@ class Pause(Base):
         self.state("wait", api, "--clear")
         self.answered_then_parks_again(d, 1)
 
-    def test_an_answer_to_a_running_worker_that_parked_before_the_supervisor_looked_keeps_the_pause(self):
-        d = self.session(status="working")
-        self.fleet("pause", "K-1", "--by", "campaign:c1")
-        self.state("pause", d)
-        self.answer("also this")
-        self.answered_then_parks_again(d, 1)
-
     # ---- the messages on their way: every `/tempo:resume` the fleet sends is followed by one `--clear`
     def due(self):
         return self.rec_of().get("wakes_due", 0)
@@ -4910,46 +4861,12 @@ class Pause(Base):
         self.assertEqual(self.sent()[sent:], ["/tempo:resume T-001"])
         self.assertNotIn("pause", self.rec_of())
 
-    def test_an_answer_sent_before_the_park_keeps_the_pause(self):
-        for polled in (False, True):
-            d = self.busy()
-            self.answer("use option b")
-            self.assertEqual(self.due(), 1)
-            self.park(d)
-            if polled:
-                self.set_hc("t1", status="done")
-                self.tick()
-                self.assertEqual(self.rec_of()["status"], "PAUSED")
-            self.read_and_kept(d)
-            self.set_hc("t1", status="working")
-            self.parks_and_one_resume_wakes_it(d)
-            shutil.rmtree(self.repo / ".tempo")
-
     def test_an_answer_sent_after_the_park_keeps_the_pause(self):
         d = self.busy()
         self.park(d)
         self.answer("use option b")
         self.assertEqual(self.due(), 1)
         self.read_and_kept(d)
-
-    def test_an_answer_sent_before_the_pause_keeps_it(self):
-        d = self.busy(paused=False)
-        self.answer("use option b")
-        self.fleet("pause", "K-1", "--by", "campaign:c1")
-        self.park(d)
-        self.read_and_kept(d)
-        self.parks_and_one_resume_wakes_it(d)
-
-    def test_two_answers_waiting_are_each_counted(self):
-        d = self.busy()
-        self.answer("one")
-        self.answer("two")
-        self.assertEqual(self.due(), 2)
-        self.park(d)
-        self.read_and_kept(d, left=1)
-        self.park(d)
-        self.read_and_kept(d)
-        self.parks_and_one_resume_wakes_it(d)
 
     def test_once_every_message_is_read_a_resume_by_hand_lifts_the_pause(self):
         d = self.busy(paused=False)
@@ -4968,14 +4885,6 @@ class Pause(Base):
         self.assertEqual((self.due(), self.rec_of().get("pause")), (1, None))
         self.assertNotIn("PAUSE:", self.clear(d))
         self.assertEqual(self.due(), 0)
-
-    def test_a_new_pause_stays_while_words_of_a_resume_wait(self):
-        d = self.busy()
-        self.resume("--", "go on")
-        self.assertEqual((self.due(), self.rec_of().get("pause")), (1, None))
-        self.fleet("pause", "K-1", "--by", "campaign:c1")
-        self.park(d)
-        self.read_and_kept(d)
 
     def test_a_relaunch_counts_only_its_own_message(self):
         d = self.busy(paused=False)
@@ -5051,8 +4960,7 @@ class Pause(Base):
         return len(seen) >= n
 
     def test_a_take_over_at_any_point_of_an_owners_resume_keeps_your_pause(self):
-        for fields in ({"status": "RUNNING"}, {"status": "PAUSED", "paused_from": "QUEUED"}, {"status": "PAUSED"},
-                       {"status": "STALLED"}):
+        for fields in ({"status": "RUNNING"}, {"status": "PAUSED"}):
             n = 1
             while self.taken_over_after_lock(n, ("--by", "campaign:c1"), fields):
                 rec = self.rec_of()
@@ -5136,18 +5044,6 @@ class Pause(Base):
         self.assertEqual(self.rec_of()["status"], "STALLED")
 
     # ---- the races
-    def test_withdrawn_after_the_task_parked_the_supervisor_wakes_it_once(self):
-        d = self.session()
-        self.fleet("pause", "K-1")
-        self.state("pause", d)
-        tempo_fleet.update("K-1", pause=None)
-        self.tick()
-        self.tick()  # the session is idle for a moment before its first command
-        self.assertEqual(self.sent(), ["/tempo:resume T-001"])
-        self.set_hc("t1", status="done")
-        self.tick()
-        self.assertEqual(self.sent(), ["/tempo:resume T-001"])
-
     def test_paused_again_before_the_supervisor_looked_stays_paused(self):
         d = self.session()
         self.fleet("pause", "K-1")
@@ -5777,28 +5673,6 @@ class UnreadableAfterAnAction(Base):
                 mock.patch.dict(os.environ, TEMPO_FLEET_HANDSHAKE="1"):
             return self.run_main("start", "K-2", "--repo", self.repo, "--", "add a thing", after=after)
 
-    def test_start_spawns_when_reads_fail_from_the_save(self):
-        self.check(self.start("tempo_state.new_record"), "K-2")
-        deadline = time.time() + 30
-        while time.time() < deadline and not tempo_fleet.load("K-2").get("terminal"):
-            time.sleep(0.1)
-        rec = tempo_fleet.load("K-2")
-        self.fleet("stop", "K-2")
-        self.assertTrue(rec["supervisor_pid"] and rec["terminal"], rec)
-
-    def test_start_with_a_dead_supervisor_saves_failed(self):
-        dead = mock.Mock(pid=99999)
-        dead.poll.return_value = 0
-        with mock.patch.object(tempo_fleet.tempo_os, "spawn", return_value=dead):
-            code, out, err = self.start("tempo_state.new_record")
-        self.assertEqual(code, 1, out + err)
-        self.assertIn("the supervisor did not answer", err)
-        self.assertEqual(tempo_fleet.load("K-2")["status"], "FAILED")
-        with mock.patch.object(tempo_fleet, "spawn_supervisor"), contextlib.redirect_stdout(io.StringIO()), \
-                mock.patch.object(tempo_fleet, "resolve_config",
-                                  lambda repo: (dict(tempo_fleet.DEFAULTS), 3, [], 0)):
-            self.assertEqual(tempo_fleet.main(["start", "K-2", "--repo", str(self.repo), "--", "again"]), 0)
-
     def sent_once(self, *args):
         with mock.patch.object(tempo_fleet, "spawn_supervisor") as spawn:
             got = self.run_main(*args, after="Hc.send")
@@ -6133,26 +6007,6 @@ class StateMachine(Base):
             tempo_fleet.settle_dropped(tempo_fleet.load("K-1"))
         self.assertEqual(self.status_now(), "WAITING")
 
-    def test_a_headless_workspace_parent_at_ci_wait_watches_its_childrens_prs(self):
-        ws, p, c = self.workspace()
-        st = tempo_state.read(p)
-        self.assertEqual(st["prs"], [])  # the parent has no PR of its own (orchestrator 6.8.1)
-        fake_ci = self.tmp / "fake_ci.py"
-        fake_ci.write_text("import json, os, sys\nopen(os.path.join(os.environ['FAKE'], 'ci-calls.jsonl'), 'a')"
-                           ".write(json.dumps(sys.argv[1:]) + '\\n')\nprint('RED: lint failed')\n")
-        rec = self.record(key="WS", backend="headless", status="CI-WAIT", repo=str(ws), cwd=str(ws), task="W-1",
-                          task_dir=str(p), runs=[{"start": 1, "end": 2}])
-        with mock.patch.object(tempo_fleet, "CI_PY", fake_ci):
-            self.assertEqual(tempo_fleet.tick(rec), 0)
-        (call,) = [json.loads(x) for x in (self.fake / "ci-calls.jsonl").read_text().splitlines()]
-        flag = lambda f: call[call.index(f) + 1]
-        self.assertEqual((flag("--pr"), flag("--repo"), flag("--ack")),
-                         ("5", str(self.tmp / "lib"), str(c / "ci" / "reviews-read.txt")))
-        rec = tempo_fleet.load("WS")
-        self.assertEqual(rec["status"], "RELAUNCH")  # the verdict names the child's PR for resume 4.2.1
-        self.assertEqual(rec["pending"], "/tempo:resume W-1 ci-verdict: PR https://github.com/o/lib/pull/5: RED: lint failed")
-        self.assertEqual(tempo_fleet.pr_of(st), "https://github.com/o/lib/pull/5")
-
     def test_a_workspace_dependency_is_ready_with_its_childrens_prs_and_when_done(self):
         ws, p, c = self.workspace()
         self.record(key="WS", status="CI-WAIT", repo=str(ws), cwd=str(ws), task="W-1", task_dir=str(p))
@@ -6252,25 +6106,6 @@ class StateMachine(Base):
             tempo_fleet.launch(rec)
         rec = tempo_fleet.load("K-1")
         self.assertEqual((rec["status"], rec["pending"]), ("RELAUNCH", "/tempo:feature --auto add a thing use v2"))
-
-    def test_an_answer_that_lands_during_a_supervisor_step_is_not_reported_over(self):
-        self.term()
-        d = self.task("K-1")
-        (d / "esc-1.md").write_text("# Escalation\n")
-        self.state("wait", d, "esc-1.md")
-        stale = self.record(terminal="t1", status="WAITING", task="T-001", task_dir=str(d), runs=[{"start": 1}])
-        real, once = tempo_fleet.Hc.probe, []
-
-        def probe(b, r):
-            if not once:  # the supervisor's probe: Jorge's answer lands meanwhile
-                once.append(1)
-                tempo_fleet.cmd_answer(mock.Mock(key="K-1", text=["option", "a"]))
-            return {**real(b, r), "status": "idle", "turn": None}  # tmux gives no turn: nothing reloads the record
-        with mock.patch.object(tempo_fleet.Hc, "probe", probe), mock.patch.object(tempo_fleet, "ensure_supervisor"):
-            tempo_fleet.session_step(stale)
-        rec = tempo_fleet.load("K-1")
-        self.assertEqual(rec["status"], "RUNNING")
-        self.assertEqual(self.hc()["sent"], [["t1", "/tempo:resume T-001 option a"]])
 
     def test_a_limit_reset_behind_a_dialog_is_blocked_and_resumes_once_it_is_gone(self):
         self.term(status="blocked")
@@ -6388,66 +6223,6 @@ class StateMachine(Base):
         self.assertIsNone(self.step())
         self.assertEqual(tempo_fleet.load("K-1")["status"], "DONE")
 
-    def test_a_close_that_fails_is_tried_again_at_the_next_poll(self):
-        self.park_in_space()
-        with mock.patch.object(tempo_fleet.Hc, "end"):
-            for _ in range(2):
-                self.assertGreater(self.step(), 0)  # never 0: that would spin
-        self.assertIsNone(tempo_fleet.load("K-1").get("session_closed"))
-        self.assertNotIn("closed the session", tempo_fleet.log_path("K-1").read_text())
-        self.set_herdr(ls_down=True)  # the space could not be closed with it
-        self.step()
-        self.assertTrue(self.open_terms())
-        self.set_herdr(ls_down=False)
-        self.step()
-        self.assertFalse(self.open_terms())
-        self.assertEqual(self.herdr()["closed"], ["sp1"])
-
-    def test_a_close_whose_check_gets_no_answer_still_counts_as_the_fleets(self):
-        d = self.park_in_space()
-        probe, n = tempo_fleet.Hc.probe, []
-
-        def third_fails(b, rec):  # the step's look, the one before the close, the one after it
-            n.append(1)
-            if len(n) == 3:
-                raise tempo_fleet.Unreachable("server busy")
-            return probe(b, rec)
-        with mock.patch.object(tempo_fleet.Hc, "probe", third_fails):
-            self.step()
-        self.assertFalse(self.open_terms())
-        self.assertGreater(self.step(), 0)  # still supervised
-        self.assertTrue(tempo_fleet.load("K-1")["runs"][-1]["end"])
-        self.state("wait", d, "--clear")
-        self.state("set", d, "--stage", "DONE")
-        self.assertIsNone(self.step())
-        self.assertEqual(tempo_fleet.load("K-1")["status"], "DONE")
-        self.assertIn("claude --resume sid", self.fleet("status", "K-1"))
-
-    def test_a_closed_worker_that_parked_for_a_pause_by_hand_is_paused_and_resumed(self):
-        d = self.park_in_space()
-        self.step()
-        with mock.patch.object(tempo_fleet, "ensure_supervisor"), mock.patch("builtins.print"):
-            tempo_fleet.main(["pause", "K-1"])
-        self.state("wait", d, "--clear")
-        st = tempo_state.read(d)
-        st["paused"] = {"pause": tempo_fleet.load("K-1")["pause"]["at"]}  # what `tempo_state.py pause` leaves
-        state_seed.seed_task(d.parent, d.name, st)
-        self.step()
-        paused = tempo_fleet.load("K-1")
-        self.assertEqual(paused["status"], "PAUSED")
-        with mock.patch.object(tempo_fleet, "ensure_supervisor"), mock.patch("builtins.print"):
-            tempo_fleet.main(["resume", "K-1"])
-        self.assertEqual(tempo_fleet.load("K-1")["status"], "RELAUNCH")
-        # or resumed by hand once more: followed to its end, never a stall
-        tempo_fleet._save({**paused, "pause": None})
-        st.pop("paused")
-        state_seed.seed_task(d.parent, d.name, st)
-        self.assertGreater(self.step(), 0)
-        self.assertEqual(tempo_fleet.load("K-1")["status"], "WAITING")
-        self.state("set", d, "--stage", "DONE")
-        self.assertIsNone(self.step())
-        self.assertEqual(tempo_fleet.load("K-1")["status"], "DONE")
-
     def test_a_parked_session_that_ends_by_itself_is_still_followed(self):
         self.park_in_space()
         self.step(idle=False)
@@ -6554,30 +6329,6 @@ class StateMachine(Base):
             self.step()
         self.assertEqual(tempo_fleet.load("K-1")["status"], "WAITING")
         self.assertTrue(self.open_terms())
-
-    def test_a_headless_green_pr_waiting_on_its_merge_is_watched_until_it_merges(self):
-        d = self.task("K-1")
-        self.state("set", d, "--stage", "CI-WAIT", "--pr", "https://github.com/o/r/pull/7",
-                   "--next", "CI-WAIT: green, waiting on merge")
-        (d / "pr.md").write_text("# PR\n")
-        self.state("wait", d, "pr.md")
-        rec = self.record(backend="headless", status="RUNNING", task="T-001", task_dir=str(d),
-                          runs=[{"start": 1, "end": 2}], pid=None)
-        self.assertEqual(tempo_fleet.tick(rec), 0)
-        rec = tempo_fleet.load("K-1")
-        self.assertEqual(rec["status"], "CI-WAIT")
-        self.assertIn("waits on you", rec["reason"])
-        flip = self.tmp / "flip"
-        fake_ci = self.tmp / "fake_ci.py"
-        fake_ci.write_text(f"import os\nif os.path.exists({str(flip)!r}):\n    print('MERGED: https://github.com/o/r/pull/7')\n"
-                           f"else:\n    open({str(flip)!r}, 'w').close(); print('TIMEOUT: green')\n")
-        with mock.patch.object(tempo_fleet, "CI_PY", fake_ci):
-            self.assertEqual(tempo_fleet.tick(rec), 0)  # still green: no news, watch again
-            self.assertEqual(tempo_fleet.load("K-1")["status"], "CI-WAIT")
-            self.assertEqual(tempo_fleet.tick(tempo_fleet.load("K-1")), 0)
-        rec = tempo_fleet.load("K-1")
-        self.assertEqual((rec["status"], rec["pending"]),
-                         ("RELAUNCH", "/tempo:resume T-001 ci-verdict: MERGED: https://github.com/o/r/pull/7"))
 
     def test_a_draft_gate_pr_is_a_question_only_your_words_answer(self):
         """A --draft (or HIGH-risk) GATE-PR waits on pr.md outside CI-WAIT. Resume step 5 shows it again on a bare

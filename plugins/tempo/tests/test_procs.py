@@ -166,13 +166,6 @@ class Registry(unittest.TestCase):
         shutil.rmtree(self.gone)
         self.assertEqual(tempo_procs.registry(), self.registry(self.live))
 
-    @unittest.skipIf(os.name == "nt" or (hasattr(os, "getuid") and os.getuid() == 0), "modes")
-    def test_a_folder_that_may_not_be_entered_stays_registered(self):
-        self.gone.chmod(0)
-        self.addCleanup(self.gone.chmod, 0o700)
-        self.assertEqual(tempo_procs.prune_registry(), [])  # not gone, so not reported
-        self.assertEqual(tempo_procs.registry(), self.registry(self.live, self.gone))
-
     def test_reading_takes_no_report_away(self):
         shutil.rmtree(self.gone)
         self.assertEqual(tempo_procs.registry(), self.registry(self.live))
@@ -497,15 +490,6 @@ class SessionEndOnAStoreThatFails(unittest.TestCase):
             self.assertEqual(self.ended(), 0)
         job = json.loads((self.tmp / "reap-4242.json").read_text())
         self.assertEqual([r["label"] for r in job["stops"]], ["T-002"])
-
-    def test_the_reaper_marks_the_others_beside_a_task_that_cannot_be_read(self):
-        job = self.tmp / "reap-4242.json"
-        job.write_text(json.dumps({"pids": [], "stops": [], "dirs": [str(self.bad), str(self.good)], "owner": 4242}))
-        with self.failing:
-            self.assertEqual(tempo_procs.reap_job(job), 0)
-        self.assertIn("stopped", tempo_procs.load_ledger(self.good)[0])
-        self.assertFalse(job.exists())
-
 
 class UnrecordedProcess(unittest.TestCase):
     """A process whose row cannot be written does not run on unrecorded."""

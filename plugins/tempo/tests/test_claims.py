@@ -74,7 +74,13 @@ def fake_atl(home, db):
 @unittest.skipIf(tconf.SKIP, tconf.SKIP)
 class ConfigClaims(unittest.TestCase):
     write = tconf.Config.write
-    cfg = tconf.Config.cfg
+
+    def cfg(self, *args, code=0):
+        r = subprocess.run([*tconf.RUN, str(tconf.CONFIG / "scripts" / "tempo_config.py"),
+                            "--repo", str(self.repo), *map(str, args)],
+                           capture_output=True, text=True, env=self.env)
+        self.assertEqual(r.returncode, code, r.stdout + r.stderr)
+        return r.stdout
 
     def setUp(self):
         tconf.Config.setUp(self)

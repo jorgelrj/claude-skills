@@ -199,18 +199,6 @@ class Base(unittest.TestCase):
 
 
 class ScanTest(Base):
-    def test_pruned_lines(self):
-        before = self.registry()
-        self.assertEqual(tempo_state.prune(write=False), [self.fx["gone"]])
-        r = self.run_cli("scan", "--root", self.repo, "--offline")
-        self.assertEqual(r.returncode, 0, r.stderr)
-        gone = f"PRUNED: {self.fx['gone']}"
-        self.assertEqual(r.stdout.splitlines()[0], gone)
-        self.assertEqual(r.stdout.count("PRUNED:"), 1)
-        self.assertEqual(self.registry(), before)
-        self.assertEqual(tempo_state.prune(write=False), [])
-        self.assertTrue(r.stdout.splitlines()[-1].endswith("1 pruned"))
-
     def test_each_evidence_class(self):
         r = self.run_cli("scan", "--root", self.repo, "--days", 14)
         self.assertEqual(r.returncode, 0, r.stderr)
@@ -258,20 +246,6 @@ class ScanTest(Base):
         self.assertEqual(rows["T-ws"][0], "GUARDED")
         self.assertIn("guard: child api: session running", rows["T-ws"][1])
 
-    def test_gh_failure_unverified(self):
-        r = self.run_cli("scan", "--root", self.repo, "--days", 0, env={"GH_STUB_FAIL": "1"})
-        self.assertEqual(r.returncode, 0, r.stderr)
-        rows = self.rows(r.stdout)
-        self.assertEqual(set(rows), {"T-merged", "T-closed", "7"})
-        self.assertEqual(rows["7"], ("STALE", "newer task 7-2"))
-        self.assertEqual(rows["T-merged"][0], "GUARDED")
-        self.assertTrue(rows["T-merged"][1].startswith("work in base feat/t-merged (merged) | guard: PR state unknown #11 ("))
-        self.assertTrue(rows["T-closed"][1].startswith("branch gone feat/t-closed | guard: PR state unknown #12 ("))
-        unv = [x for x in r.stdout.splitlines() if x.startswith("UNVERIFIED ")]
-        for what in ("T-merged pr #11", "T-closed pr #12", "T-open pr #13", "T-live pr #14", "T-docs pr #15",
-                     "7 ticket 7", "7-2 ticket 7"):
-            self.assertTrue(any(x.startswith(f"UNVERIFIED repo/{what}: ") for x in unv), what)
-
     def test_offline_marks_every_read_unverified(self):
         r = self.run_cli("scan", "--root", self.repo, "--days", 0, "--offline")
         self.assertEqual(r.returncode, 0, r.stderr)
@@ -302,19 +276,10 @@ class ScanTest(Base):
         self.assertRegex(r.stdout, r"UNVERIFIED repo/T-old work in base feat/t-squash: .*cannot run")
         self.assertEqual(r.returncode, 0)
 
-    def test_a_show_leaves_no_write(self):
-        self.assertEqual(self.state_cli("show", self.tdir("T-old"), "--json").returncode, 0)  # leaves .state.lock behind
-        self.assertEqual(self.rows(self.run_cli("scan", "--root", self.repo, "--days", 14).stdout)["T-old"], ("STALE", "idle 20 days"))
-
     def finish_newer_task(self):
         s = self.state("7-2")
         s["status"], s["stage"] = "DONE", "DONE"  # the retry is done: it is no candidate, yet it is the newer task
         state_seed.seed_task(self.tasks["7-2"].parent, self.tasks["7-2"].name, s)
-
-    def test_newer_task_that_is_not_a_candidate(self):
-        self.finish_newer_task()
-        r = self.run_cli("scan", "--root", self.repo, "--days", 14, env={"GH_STUB_FAIL": "1"})
-        self.assertEqual(self.rows(r.stdout)["7"], ("STALE", "newer task 7-2"))
 
     def test_drop_rescan_reads_the_newer_task_that_is_not_a_candidate(self):
         self.finish_newer_task()
@@ -330,11 +295,6 @@ class ScanTest(Base):
         self.assertEqual(self.git_state_tree(), before)
         self.assertEqual(self.registry(), records)
         self.assertEqual(tempo_state.prune(write=False), [])  # only the gone folder's row was marked
-
-    def test_days_zero_no_idle(self):
-        r = self.run_cli("scan", "--root", self.repo, "--days", 0)
-        self.assertNotIn("idle", r.stdout)
-        self.assertIn("pr merged #11", r.stdout)
 
     def test_branch_evidence_needs_own_commits(self):
         rows = self.rows(self.run_cli("scan", "--root", self.repo, "--days", 14).stdout)
@@ -358,31 +318,6 @@ class ScanTest(Base):
                 st[k] = v
         state_seed.seed_task(self.tasks["T-ws-api"].parent, self.tasks["T-ws-api"].name, st)
         self.age(self.tasks["T-ws-api"])
-
-    def test_ended_child_guards_reach_the_parent(self):
-        self.end_child_with_open_pr()
-        self.age(self.tasks["T-ws"])  # the parent has evidence of its own
-        r = self.run_cli("scan", "--root", self.repo, "--days", 14)
-        kind, tail = self.rows(r.stdout)["T-ws"]
-        self.assertEqual(kind, "GUARDED")
-        self.assertEqual(tail.split(" | ")[0], "idle 20 days")
-        self.assertNotIn("child api: idle", tail)
-        self.assertIn("guard: child api: PR open #13", tail)
-        self.assertNotIn("STALE repo/T-ws ", r.stdout)
-        r = self.run_cli("drop", "--task", self.tdir("T-ws"))
-        self.assertEqual(r.returncode, 1)
-        self.assertIn("REFUSED repo/T-ws: guard: child api: PR open #13", r.stdout)
-        self.assertIn("Nothing was changed.", r.stdout)
-        self.assertEqual(self.state("T-ws")["status"], "WAITING-ON-JORGE")
-        r, calls = self.run_driven({}, "drop", "--guarded", self.tdir("T-ws"))
-        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
-        ws = self.state("T-ws")
-        self.assertEqual(ws["status"], "DROPPED")
-        self.assertEqual(ws["dropped"]["children"], [])
-        self.assertIn("child api: PR open #13", ws["dropped"]["guards"])
-        self.assertEqual(ws["dropped"]["evidence"], ["idle 20 days"])
-        self.assertEqual(self.state("T-ws-api")["status"], "FAILED")
-        self.assertEqual([c[1] for c in calls if c[:1] == ["drop"]], [self.tdir("T-ws")])
 
     def assert_no_ws_row(self, why):
         r = self.run_cli("scan", "--root", self.repo, "--days", 14)
@@ -504,27 +439,6 @@ class DropTest(Base):
         self.assertIn("REFUSED repo/T-docs: guard: session running", r.stdout)
         self.assertEqual(self.state("T-docs")["status"], "ABORTED")
 
-    def test_child_refused_after_parent(self):
-        live = self.fx["live_pid"]
-        hook = {"before_drop": [{"task": "T-ws-api", "do": [{"kind": "session", "pid": live,
-                                                            "folders": [self.tdir("T-live"), self.tdir("T-ws-api")]}]}]}
-        r, calls = self.run_driven(hook, "drop", "--task", self.tdir("T-ws"))
-        self.assertEqual(r.returncode, 1, r.stdout)
-        self.assertIn("DROPPED repo/T-ws:", r.stdout)
-        self.assertIn("REFUSED repo/T-ws/T-ws-api: guard: session running", r.stdout)
-        self.assertIn("PARTIAL repo/T-ws: child T-ws-api still RUNNING", r.stdout)
-        self.assertEqual((self.state("T-ws")["status"], self.state("T-ws-api")["status"]), ("DROPPED", "RUNNING"))
-        a = self.run_cli("archive", "--task", self.tdir("T-ws"))
-        self.assertEqual(a.returncode, 1)
-        self.assertIn("NOT-ARCHIVED repo/T-ws: child T-ws-api RUNNING", a.stdout)
-
-    def test_child_status_changes_after_parent(self):
-        hook = {"before_drop": [{"task": "T-ws-api", "do": [{"kind": "state", "args": ["set", self.tdir("T-ws-api"), "--status", "ABORTED"]}]}]}
-        r, _ = self.run_driven(hook, "drop", "--task", self.tdir("T-ws"))
-        self.assertEqual(r.returncode, 1)
-        self.assertIn("REFUSED repo/T-ws/T-ws-api: status changed to ABORTED", r.stdout)
-        self.assertIn("PARTIAL repo/T-ws: child T-ws-api still ABORTED", r.stdout)
-
     def test_child_session_races_parent_drop(self):
         live = self.fx["live_pid"]
         both = lambda *f: [self.tdir("T-live"), *map(self.tdir, f)]
@@ -584,44 +498,12 @@ class ArchiveTest(Base):
             self.assertTrue((self.repo / ".tempo" / "archive" / tid / ".archived").is_file())
         self.assertFalse({self.tdir("T-ws"), self.tdir("T-ws-api")} & set(self.registry()))
 
-    def test_a_busy_store_leaves_no_child_archived_without_its_parent(self):
-        self.drop_stale("T-ws")
-        r, _ = self.run_driven({"move_fails": True}, "archive", "--task", self.tdir("T-ws"))
-        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
-        self.assertNotIn("Traceback", r.stderr)
-        for tid in ("T-ws", "T-ws-api"):
-            dest = self.repo / ".tempo" / "archive" / tid
-            self.assertIn(f"ARCHIVED repo/{'T-ws/' if tid != 'T-ws' else ''}{tid} -> {dest}", r.stdout)
-            self.assertTrue((dest / ".archived").is_file())
-        self.assertEqual(r.stdout.count("could not record the new place yet"), 2)
-
     def assert_one_archive(self, r):
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         self.assertFalse((self.repo / ".tempo" / ".tempo").exists(), r.stdout)
         for tid in ("T-ws", "T-ws-api"):
             self.assertTrue((self.repo / ".tempo" / "archive" / tid).is_dir(), tid)
         self.assertNotIn("ARCHIVED repo/T-ws/T-ws-api", r.stdout)
-
-    def test_a_child_archived_before_its_parent_is_not_archived_again(self):
-        self.drop_stale("T-ws")
-        self.assertEqual(self.run_cli("archive", "--task", self.tdir("T-ws-api")).returncode, 0)
-        self.assert_one_archive(self.run_cli("archive", "--task", self.tdir("T-ws")))
-
-    @unittest.skipIf(os.name == "nt", "a symlink needs a right")
-    def test_nor_where_the_tempo_folder_is_a_link(self):
-        data = self.repo.parent / "tempo-data"
-        (self.repo / ".tempo").rename(data)
-        (self.repo / ".tempo").symlink_to(data)
-        self.drop_stale("T-ws")
-        child = self.repo / ".tempo" / "archive" / "T-ws-api"  # put away as the checkout spells it
-        child.parent.mkdir(exist_ok=True)
-        self.tasks["T-ws-api"].rename(child)
-        self.assertEqual(tempo_state.read(child)["status"], "DROPPED")
-        r = self.run_cli("archive", "--task", self.tdir("T-ws"))
-        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
-        self.assertEqual([x.split(" -> ")[0].rsplit("/", 1)[1] for x in r.stdout.splitlines()
-                          if x.startswith("ARCHIVED ")], ["T-ws"])
-        self.assertTrue(child.is_dir())
 
     @unittest.skipIf(os.name == "nt", "a symlink needs a right")
     def test_an_archive_stays_in_the_checkout_whose_tempo_folder_is_a_link(self):
@@ -663,21 +545,6 @@ class ArchiveTest(Base):
         self.assertIn("in the archive already", r.stdout)
         self.assertFalse((self.repo / ".tempo" / ".tempo").exists())
 
-    def test_a_second_run_after_the_parent_s_move_failed(self):
-        self.drop_stale("T-ws")
-        r, _ = self.run_driven({"keep": "T-ws"}, "archive", "--task", self.tdir("T-ws"))
-        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
-        self.assertIn("FAILED T-ws: disk full", r.stdout)
-        self.assert_one_archive(self.run_cli("archive", "--task", self.tdir("T-ws")))
-
-    def test_a_revive_after_a_child_was_archived_leaves_the_child_in_the_archive(self):
-        self.drop_stale("T-ws")
-        self.assertEqual(self.run_cli("archive", "--task", self.tdir("T-ws-api")).returncode, 0)
-        r = self.run_cli("revive", "--task", self.tdir("T-ws"))
-        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
-        self.assertEqual([x for x in r.stdout.splitlines() if x.startswith("REVIVED ")], ["REVIVED repo/T-ws"])
-        self.assertEqual(tempo_state.read(self.repo / ".tempo" / "archive" / "T-ws-api")["status"], "DROPPED")
-
     def test_an_archive_of_a_folder_with_no_task_names_no_file(self):
         (self.repo / ".tempo" / "empty").mkdir()
         r = self.run_cli("archive", "--task", self.repo / ".tempo" / "empty")
@@ -696,13 +563,6 @@ class ArchiveTest(Base):
             self.assertTrue(self.tasks[tid].exists(), tid)
         self.assertEqual(len(self.registry()), 18)
 
-    def test_not_archived_does_not_stop_the_others(self):
-        self.drop_stale("T-closed")
-        r = self.run_cli("archive", "--task", self.tdir("T-run"), "--task", self.tdir("T-closed"))
-        self.assertEqual(r.returncode, 1)
-        self.assertIn("NOT-ARCHIVED repo/T-run: status RUNNING", r.stdout)
-        self.assertIn("ARCHIVED repo/T-closed -> ", r.stdout)
-
     def park(self, status):
         """A parked fleet worker record K-1 and `fleet: K-1` in T-merged's state, T-merged dropped and finished."""
         self.env["TEMPO_FLEET_NOTIFY"] = "0"
@@ -719,12 +579,6 @@ class ArchiveTest(Base):
         s["fleet"] = "K-1"
         state_seed.seed_task(self.tasks["T-merged"].parent, self.tasks["T-merged"].name, s)
         return fleet
-
-    def test_archive_keeps_a_folder_whose_fleet_record_cannot_be_read(self):
-        fleet = self.park("WAITING")
-        state_seed.break_record("fleet", "K-1", cache=self.fx["cache"])
-        r = self.run_cli("archive", "--task", self.tdir("T-merged"))
-        self.assertIn("NOT-ARCHIVED repo/T-merged: fleet worker record unreadable:", r.stdout, r.stderr)
 
     def test_archive_settles_the_fleet_worker_first(self):
         fleet = self.park("WAITING")

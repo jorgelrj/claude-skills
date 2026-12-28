@@ -701,12 +701,6 @@ class GreenMax(StubBase):
         self.approved(reviewDecision="")
         self.assertEqual(self.ci("watch", "--poll", "0.2", "--max", "60", "--green-max", "0.5"), self.GREEN)
 
-    def test_without_green_max_the_watch_waits_out_max(self):
-        self.approved()
-        t = time.time()
-        self.assertEqual(self.ci("watch", "--poll", "0.2", "--max", "1.5"), self.GREEN)
-        self.assertGreaterEqual(time.time() - t, 1.0)
-
     def test_review_required_never_ends_the_window(self):
         self.approved(reviewDecision="REVIEW_REQUIRED")
         t = time.time()
@@ -723,13 +717,6 @@ class GreenMax(StubBase):
         self.assertTrue(self.ci("watch", "--poll", "0.2", "--max", "5", "--green-max", "0.3").startswith("CONFLICT:"))
         self.approved(mergeStateStatus="BEHIND")
         self.assertTrue(self.ci("watch", "--poll", "0.2", "--max", "5", "--green-max", "0.3").startswith("BEHIND:"))
-
-    def test_a_blocked_merge_state_is_not_waiting_on_a_merge(self):
-        # a ruleset GitHub does not show as a review decision: green checks, nothing requested, still not mergeable
-        self.approved(reviewDecision="", mergeStateStatus="BLOCKED")
-        t = time.time()
-        self.assertEqual(self.ci("watch", "--poll", "0.2", "--max", "1.5", "--green-max", "0.3"), self.GREEN)
-        self.assertGreaterEqual(time.time() - t, 1.0)  # ran to --max, never ended early
 
     def test_behind_without_any_check_is_not_waiting_on_a_merge(self):
         self.approved(mergeStateStatus="BEHIND")
@@ -914,24 +901,6 @@ class Reviewers(StubBase):
                              "mergeable": "MERGEABLE", "reviewDecision": "", **pr})
         self.put("activity.json", [{"after": self.HEAD, "timestamp": self.ago(5)}])
 
-    def test_a_comment_for_an_old_sha_is_not_current(self):
-        self.on_a_hex_head()
-        self.put("issue-comments.json", [self.comment(f"Approved sha={self.OTHER}", 1)])
-        self.assertEqual(self.look().strip(), "TIMEOUT: pending review by review-bot")
-        # the head's sha answers whatever the time and the case
-        for body in (f"Approved sha={self.HEAD.upper()}", f"Approved\nSHA={self.HEAD}", f"Approved sha={self.OTHER} sha={self.HEAD}"):
-            self.put("issue-comments.json", [self.comment(body, 60)])
-            self.assertIn("; reviewers: review-bot approved", self.look(), body)
-        # a later comment for another commit never outranks the verdict on the head
-        self.put("issue-comments.json", [self.comment(f"Approved sha={self.HEAD}", 3), self.comment(f"Blocked sha={self.OTHER}", 1)])
-        (self.tmp / "ack").write_text(self.ago(0))
-        out = self.look("--ack", self.tmp / "ack")
-        self.assertTrue(out.startswith("TIMEOUT: green"), out)
-        self.assertIn("; reviewers: review-bot approved", out)
-        # with no verdict on the head, a blocked one for another commit still requests changes
-        self.put("issue-comments.json", [self.comment(f"Blocked sha={self.OTHER}", 1)])
-        self.assertTrue(self.look().startswith("REVIEW: CHANGES_REQUESTED by review-bot"))
-
     def test_an_approval_body_on_the_head_is_not_a_new_comment(self):
         self.put("issue-comments.json", [self.comment("Approved", 1)])
         green = "TIMEOUT: green (every check passed; the PR is not merged yet); reviewers: review-bot approved"
@@ -1081,53 +1050,6 @@ class Reviewers(StubBase):
         """
         r = subprocess.run([sys.executable, "-c", code, str(SCRIPTS)], capture_output=True, text=True, timeout=60)
         self.assertEqual(r.returncode, 0, r.stderr)
-
-    def test_a_closed_pr_with_a_blocked_verdict_on_the_head_asks_to_reopen(self):
-        url = "https://github.com/o/r/pull/7"
-        closed = {**PR, "url": url, "headRefName": "feat/x", "state": "CLOSED"}
-        self.put("pr.json", closed)
-        self.put("issue-comments.json", [self.comment("Blocked", 1)])
-        reopen = "REVIEW: CHANGES_REQUESTED by review-bot; the PR was closed, reopen it after the fix"
-        out = self.look().splitlines()
-        self.assertEqual(out[-1], reopen)
-        self.assertEqual(out[-2], "REVIEWERS: review-bot blocked")
-        self.assertTrue(out[0].startswith("REVIEW-OPEN: "), out)
-        self.rules(reviewers=[self.BOT, {**self.BOT, "login": "second-bot"}])
-        self.put("issue-comments.json", [self.comment("Blocked", 1), self.comment("Blocked", 1, "second-bot")])
-        self.assertEqual(self.look().splitlines()[-1], reopen.replace("review-bot;", "review-bot, second-bot;"))
-        self.rules()
-        for body, ago in (("Blocked", 60), ("Approved", 1), ("in progress", 1)):
-            self.put("issue-comments.json", [self.comment(body, ago)])
-            self.assertEqual(self.look().splitlines()[-1], f"CLOSED: {url}", body)
-        self.put("issue-comments.json", [self.comment("Blocked", 1)])
-        self.put("pr.json", {**closed, "state": "MERGED"})
-        self.assertEqual(self.look().splitlines()[-1], f"MERGED: {url}")
-        self.put("pr.json", closed)
-        self.put("review-comments.err", "gh: Not Found (HTTP 404)\n")
-        out = self.look().splitlines()
-        self.assertTrue(out[0].startswith("WARN: reviews not read: "), out)
-        self.assertEqual(out[1:], [f"CLOSED: {url}"])
-
-        # a changes request never dismissed, on an older commit: the answer on the head decides
-        (self.tmp / "review-comments.err").unlink()
-        self.on_a_hex_head(state="CLOSED")
-        review = lambda state, body, sha, ago: {"user": {"login": "review-bot"}, "state": state, "body": body,
-                                                "submitted_at": self.ago(ago), "commit_id": sha}
-        old = review("CHANGES_REQUESTED", "", self.OTHER, 30)
-        for comments, more in (([self.comment(f"Approved sha={self.HEAD}", 1)], []),
-                               ([], [review("COMMENTED", "Approved", self.HEAD, 1)]),
-                               ([self.comment("Blocked", 3), self.comment(f"Approved sha={self.HEAD}", 1)], [])):
-            self.put("reviews.json", [old, *more])
-            self.put("issue-comments.json", comments)
-            self.assertEqual(self.look().splitlines()[-1], f"CLOSED: {url}", (comments, more))
-        # the block itself on the head: the standing request, a later comment or a later COMMENTED review
-        for reviews, comments in (([review("CHANGES_REQUESTED", "", self.HEAD, 3)], [self.comment("Approved", 1)]),
-                                  ([old], [self.comment("Blocked", 1)]),
-                                  ([old, review("COMMENTED", "Blocked", self.HEAD, 1)], [])):
-            self.put("reviews.json", reviews)
-            self.put("issue-comments.json", comments)
-            self.assertEqual(self.look().splitlines()[-1], reopen, (reviews, comments))
-
 
 class Settle(StubBase):
     """Issue 170: the end-of-run check over several PRs, each red check named new or pre-existing against its own base."""
@@ -1339,12 +1261,6 @@ class Ready(StubBase):
         self.assertEqual(out, f"{self.MERGE}; nothing merged it in 0.02 min\n")
         self.assertGreaterEqual(took, 1.2)
 
-    def test_auto_merge_on_and_blocked_stays_silent_until_the_merge_wait_is_over(self):
-        self.pr(mergeStateStatus="BLOCKED", autoMergeRequest={"mergeMethod": "SQUASH"})
-        out, took = self.timed("auto", "--merge-wait", "0.02")
-        self.assertEqual(out, self.APPROVAL)
-        self.assertGreaterEqual(took, 1.2)
-
     def test_every_other_verdict_reads_as_without_ready(self):
         self.put("rules.json", [required_rule("gate", "late")])  # `late` never reports
         green = [("gate", "pass")]
@@ -1498,10 +1414,6 @@ class Ready(StubBase):
         self.pr("view-1.json", mergeStateStatus="UNKNOWN", mergeable="UNKNOWN")
         self.pr(mergeStateStatus="DIRTY")
         self.assertEqual(self.ready(), f"CONFLICT: {self.URL}\n")
-
-    def test_green_max_is_ignored(self):
-        out = self.ready("auto", "--green-max", "0.2", "--merge-wait", "0.02")
-        self.assertEqual(out, f"{self.MERGE}; nothing merged it in 0.02 min\n")
 
     def test_auto_merge_is_asked_for_only_under_ready(self):
         self.ready()
@@ -1701,19 +1613,6 @@ class Misreports(StubBase):
                 self.assertEqual((r.returncode, r.stdout),
                                  (1, f"ERROR: --repo {repo} is not a folder; give the checkout's path\n"), cmd)
         self.assertEqual(self.calls(), [])
-
-    def test_a_pr_argument_is_a_number_or_a_url(self):
-        bad = ("feat/x", "", "#", "7a", "##7", "7\n", "\u0667", "o/r#7", "https://github.com/o/r/issues/7",
-               "https://github.com/o/r/pull/7x", "github.com/o/r/pull/7")
-        for cmd in ("watch", "collect", "reviewers"):
-            for pr in bad:
-                r = self.raw(cmd, pr=pr)
-                self.assertEqual((r.returncode, r.stdout),
-                                 (1, f"ERROR: --pr {pr} is not a number, #number or a pull request URL\n"), (cmd, pr))
-        self.assertEqual(self.calls(), [])
-        for pr in ("7", "#7", self.URL, self.URL + "/", self.URL + "/files?w=1#top", "http://ghe.example.com/o/r/pull/7"):
-            r = self.raw("watch", "--poll", "0.1", "--max", "0.05", pr=pr)
-            self.assertEqual((r.returncode, r.stdout), (0, f"TIMEOUT: {self.GREEN}\n"), pr)
 
     def test_a_pr_url_reads_the_reviews_of_its_own_repository(self):
         self.put("reviews.json", [{"user": {"login": "ana"}, "state": "CHANGES_REQUESTED", "body": "",

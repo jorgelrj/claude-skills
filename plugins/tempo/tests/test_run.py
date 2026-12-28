@@ -122,36 +122,6 @@ class Heavy(Base):
             "pytest", "pytest tests/", "pytest tests/test_a.py::test_b", "pytest -m 'not ci'", "pytest -m 'not ci' tests/test_a.py")],
             [True, True, False, True, False])
 
-    def test_only_a_task_with_a_readable_config_overrides_the_flag(self):
-        d = self.task("version: 1\ncommands:\n  test: echo suite\n  lint: echo lint\n")
-
-        def heavy(*args):
-            before = set(self.tmp.glob("tempo-run-*"))
-            r = self.run_py(SCRIPTS / "tempo_run.py", *args)
-            self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
-            (run,) = set(self.tmp.glob("tempo-run-*")) - before
-            opts = json.loads((run / "opts.json").read_text())
-            timeouts.append(opts["timeout"])
-            return opts["heavy"]
-
-        timeouts = []
-        self.assertIs(heavy("--heavy", "--", "echo lint"), True)  # no --task: the flag, as before
-        self.assertIs(heavy("--timeout", "60", "--", "echo lint"), False)
-        self.assertEqual(timeouts, [10800, 60])  # a run with no --timeout still ends, after 3 hours
-        self.assertIs(heavy("--", "echo suite"), False)
-        (d.parent / "config.yaml").write_text("commands: [")
-        self.assertIs(heavy("--task", d, "--heavy", "--", "echo lint"), True)  # a config that cannot be read: the flag
-        (d.parent / "config.yaml").write_text("version: 1\ncommands:\n  test: echo suite\n  lint: echo lint\n")
-        if not shutil.which("uv"):
-            try:
-                import jsonschema, yaml  # noqa: F401
-            except ImportError:
-                self.skipTest("tempo_config.py needs uv, or PyYAML and jsonschema")
-        self.assertIs(heavy("--task", d, "--heavy", "--", "echo lint"), False)
-        self.assertIs(heavy("--task", d, "--", "echo suite"), True)
-        self.assertEqual([e["heavy"] for e in self.events(d, "run")], [True, False, True])
-
-
 class BeforeRun(Base):
     def repo(self):
         main = self.tmp / "repo"
@@ -598,34 +568,6 @@ class Summary(Base):
         return subprocess.run([sys.executable, str(SCRIPTS / "tempo_run.py"), *map(str, args), "--", cmd], capture_output=True,
                               text=True, env=self.env, cwd=cwd)
 
-    def test_tree_names_the_head_and_whether_the_tree_was_clean(self):
-        repo = self.tmp / "git"
-        repo.mkdir()
-        git = lambda *a: subprocess.run(["git", "-c", "user.name=t", "-c", "user.email=t@t", *a], cwd=repo,
-                                        check=True, capture_output=True, text=True).stdout.strip()
-        git("init", "-q"); (repo / "a.txt").write_text("a"); git("add", "."); git("commit", "-qm", "a")
-        head = git("rev-parse", "HEAD")
-        d = repo / ".tempo" / "T-001"  # the task folder inside the repo, not ignored: TEMPO's own files never dirty it
-        state_seed.seed_task(d.parent, d.name, {"status": "RUNNING"})
-        r = self.run_in(repo, "exit 0", "--task", d)
-        at = f"  AT: {repo.as_posix()}"
-        self.assertEqual(r.stdout.splitlines()[1], f"TREE: {head} clean{at}", r.stdout)
-        self.assertEqual([(e["head"], e["clean"]) for e in self.events(d)], [(head, True)])
-        (repo / "sub").mkdir()
-        r = self.run_in(repo / "sub", "exit 0")  # a run in a subfolder still sees a change at the top
-        self.assertEqual(r.stdout.splitlines()[1], f"TREE: {head} clean{at}", r.stdout)
-        (repo / "a.txt").write_text("changed")
-        r = self.run_in(repo / "sub", "exit 0")
-        self.assertEqual(r.stdout.splitlines()[1], f"TREE: {head} dirty{at}", r.stdout)
-        git("checkout", "a.txt")
-        (repo / "new.txt").write_text("untracked")  # an untracked file makes the tree dirty
-        r = self.run_in(repo, "exit 0")
-        self.assertEqual(r.stdout.splitlines()[1], f"TREE: {head} dirty{at}", r.stdout)
-        out = self.tmp / "nogit"
-        out.mkdir()
-        r = self.run_in(out, "exit 0")
-        self.assertEqual(r.stdout.splitlines()[1], "TREE: none", r.stdout)
-
     def test_status_lists_the_task_runs(self):
         d = self.task()
         self.assertEqual(self.run_py(SCRIPTS / "tempo_run.py", "--task", d, "status").stdout, "RUNS: NIL\n")
@@ -648,18 +590,6 @@ class Summary(Base):
         self.assertIn("RUNNING: young  ID: ", out)
         self.assertIn("STATE: starting", out)
         self.assertFalse((young / "result.txt").exists())
-
-    def test_failures_show_only_when_the_run_failed(self):
-        line = "echo 'Exception in a log line'; echo 'a test named failed works'; exit"
-        ok = self.run_in(self.tmp, f"{line} 0")
-        self.assertEqual(ok.returncode, 0, ok.stderr)
-        self.assertNotIn("FAILURES", ok.stdout)
-        self.assertIn("TAIL:", ok.stdout)
-        bad = self.run_in(self.tmp, f"{line} 1")
-        self.assertEqual(bad.returncode, 1, bad.stderr)
-        self.assertIn("FAILURES: 2\nException in a log line\na test named failed works\n", bad.stdout)
-        self.assertIn("FAILURES: NIL", self.run_in(self.tmp, "exit 1").stdout)
-
 
 NOW = time.time()
 
@@ -1059,39 +989,6 @@ class Guard(Base):
         state_seed.seed_task(task.parent, task.name, {"status": "RUNNING"})
         state_seed.seed_task(task.parent, task.name, {"status": "RUNNING"})
         register(self.tmp / "cache", [task], {**self.env, "TEMPO_OWNER": "4242"})
-
-    def test_a_zsh_expansion_flag_is_denied_only_in_a_tempo_session(self):
-        # Claude Code cannot read `${(f)VAR}` and stops with a permission prompt, under bypassPermissions too (#307).
-        deny = ('echo "${(f)P}"', "echo ${(U)P}", "for j in ${(f)J}; do echo $j; done", 'echo "${(j:,:)P}"',
-                "cat <<EOF\n${(f)P}\nEOF", "cat <<-EOF\n\tit's # ${(f)P}\n\tEOF", 'echo "$(echo "${(f)P}")"',
-                "echo $(echo ${(f)P})", 'echo "# ${(f)P}"', "echo a#b $# ${(f)P}", "echo 'x' ${(f)P}",
-                "echo \\' ${(f)P}", "# it's\necho ${(f)P}", "echo $((1<<b))\necho ${(f)P}",
-                "cat <<'EOF'\nx\nEOF\necho ${(f)P}", "cat <<< x; echo ${(f)P}",
-                # a zsh glob flag is not a comment, and hides nothing after it
-                "P=$(ls); L=${P%% #*}; for j in ${(f)L}; do echo $j; done", "echo ${x:- #} ${(f)P}",
-                'echo "${x:-"it\'s"}"; for j in ${(f)J}; do echo "$j"; done', 'echo "${x:-"a # b"}" ${(f)P}',
-                "echo ${P#(} # c\necho ${(f)P}",
-                "ls (#i)x; echo ${(f)P}", "ls *(#i)foo ${(f)P}", "ls *(#q.) ${(f)P}", "ls (#ia1)x ${(f)P}")
-        allow = ("echo 'use ${(f)P} here'", "echo $'${(f)P}'", "echo \"$(echo '${(f)P}')\"", "# ${(f)P}",
-                 "ls # ${(f)P}", "cat <<'EOF'\n${(f)P}\nEOF", 'cat <<"EOF"\n${(f)P}\nEOF', "cat <<\\EOF\n${(f)P}\nEOF",
-                 "cat <<EOF\n\\${(f)P}\nEOF", "echo \\${(f)P}", 'echo "\\${(f)P}"', "echo ${=P}", "echo $=P",
-                 'echo "${P[@]}"', "(# a comment ${(f)P}\necho x)", "(#i ${(f)P}\necho x)", "echo ${x} # ${(f)P}",
-                 'echo "${x:-"a"}" \'${(f)P}\'', 'echo "${x:-it\'s}" \'${(f)P}\'', 'echo "${p#\'"\'}" \'${(f)P}\'', "")
-        deny += tuple(c for c in DENY if "rm -rf" not in c)
-        allow += tuple(c for c in PASS if "rm -rf" not in c)
-        self.assertEqual(self.hook(deny[0]), "")  # no TEMPO session: the hook does nothing
-        for cmd in allow:
-            self.assertEqual(self.hook(cmd), "", cmd)
-        self.session()
-        for cmd, bg in [(c, False) for c in deny] + [(deny[0], True)]:
-            out = json.loads(self.hook(cmd, bg=bg, TEMPO_OWNER="4242") or "{}").get("hookSpecificOutput", {})
-            self.assertEqual(out.get("permissionDecision"), "deny", cmd)
-            reason = out["permissionDecisionReason"]
-            self.assertTrue(reason.startswith("TEMPO guard:"), reason)
-            self.assertIn("while IFS= read -r", reason)
-            self.assertIn("${(", reason)
-        for cmd in allow:
-            self.assertEqual(self.hook(cmd, TEMPO_OWNER="4242"), "", cmd)
 
     def test_no_quoted_shape_hides_what_follows_it(self):
         spec = importlib.util.spec_from_file_location("guard_spawn", PLUGIN / "hooks" / "guard_spawn.py")

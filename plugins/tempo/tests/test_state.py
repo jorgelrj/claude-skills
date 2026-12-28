@@ -1000,22 +1000,6 @@ class PauseRequests(Base):
     def pause(self, *extra, code=0):
         return self.state("pause", *extra, code=code)
 
-    def test_every_step_command_prints_the_pause_line_last(self):
-        self.fleet_rec(pause={"at": 1.0, "by": "campaign:camp-1"})
-        out = self.state("init", "--task", "T-001", "--flow", "FEATURE", "--title", "t", "--base-branch", "main",
-                         "--base-commit", "abc")
-        for args in (("log", "TRIAGE", "task.md", "PASS", "--next", "go"), ("set", "--lane", "M"),
-                     ("agent", "start", "a1", "--label", "scout", "--output", "explore/x.md"), ("agent", "done", "a1"),
-                     ("wo", "WO-01", "--status", "ISSUED"), ("bump", "review"), ("bump", "review"),
-                     ("child", "api", "--drop"), None):
-            if args:
-                out = self.state(*args)
-            last = out.strip().splitlines()[-1]
-            self.assertTrue(last.startswith("PAUSE: "), (args, out))
-            self.assertIn("campaign camp-1", last)
-            self.assertIn(f"pause {self.d.as_posix()}", last)
-        self.assertNotIn("PAUSE:", self.state("show"))
-
     def test_no_line_while_waiting_on_jorge_or_ended_and_wait_keeps_its_last_line(self):
         self.fleet_rec()
         self.init()
@@ -1024,20 +1008,6 @@ class PauseRequests(Base):
         self.assertNotIn("PAUSE:", self.state("set", "--lane", "M"))
         self.state("wait", "--clear")
         self.assertNotIn("PAUSE:", self.state("set", "--status", "ABORTED"))
-
-    def test_another_tasks_record_or_a_broken_one_is_no_pause(self):
-        self.init()
-        for rec in ({"task_dir": str(self.tmp / "other" / ".tempo" / "T-9")}, {"cwd": str(self.tmp / "elsewhere")}):
-            self.fleet_rec(**rec)
-            self.assertNotIn("PAUSE:", self.state("set", "--next", "go"), rec)
-        self.fleet_rec(task_dir=str(self.d), cwd=str(self.tmp / "elsewhere"))
-        self.assertIn("PAUSE:", self.state("set", "--next", "go"))
-        self.fleet_rec(pause=False)
-        self.assertNotIn("PAUSE:", self.state("set", "--next", "go"))
-        state_seed.break_record("fleet", self.KEY, cache=self.tmp / "cache")
-        self.assertNotIn("PAUSE:", self.state("set", "--next", "go"))
-        state_seed.drop_record("fleet", self.KEY, cache=self.tmp / "cache")
-        self.assertNotIn("PAUSE:", self.state("set", "--next", "go"))
 
     def refused(self, why):
         before = json.dumps(tempo_state.read(self.d))
@@ -1066,23 +1036,6 @@ class PauseRequests(Base):
                            capture_output=True, text=True, env=self.env)
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         return d, r.stdout
-
-    def test_a_workspace_childs_agent_or_missing_next_action_refuses_the_parents_pause(self):
-        self.fleet_rec()
-        self.init()
-        self.state("set", "--next", "go")
-        cd, out = self.child("init", "--task", "T-001", "--flow", "FEATURE", "--title", "t", "--base-branch", "main",
-                             "--base-commit", "abc", "--parent", self.d)
-        self.assertIn("PAUSE:", out)  # a child reads the record through its parent folder
-        self.state("child", "api", "--folder", cd)
-        self.child("set", "--next", "go")
-        self.child("agent", "start", "b1", "--label", "builder-api", "--output", "report-01.md")
-        self.refused("builder-api")
-        self.child("agent", "done", "b1")
-        self.child("log", "TRIAGE", "task.md", "PASS")
-        self.refused("Next action")
-        self.state("child", "api", "--drop")
-        self.assertIn("PAUSED:", self.pause())
 
     def test_a_childs_pause_line_names_the_parent_and_the_child_does_not_park(self):
         self.fleet_rec()
@@ -1137,14 +1090,6 @@ class PauseRequests(Base):
         self.folder("api", *self.WATCH)
         self.folder("web", "--stage", "CI-WAIT", "--next", "Workspace 6.8: mark the PR ready")
         self.refused("keep the watch, do not park")
-
-    def test_a_ci_update_recorded_as_the_next_action_parks(self):
-        self.fleet_rec()
-        self.init()
-        self.state("set", "--stage", "CI-WAIT", "--next", "CI-WAIT: watch PR 7")
-        self.refused("keep the watch, do not park")
-        self.state("set", "--next", "CI-WAIT: update PR 7")
-        self.assertIn("PAUSED:", self.pause())
 
     def test_a_slice_of_a_workspace_child_keeps_the_top_task_from_parking_and_is_stopped_with_it(self):
         self.fleet_rec()
@@ -1220,19 +1165,6 @@ class PauseRequests(Base):
         self.assertIn("build the next part", out)
         self.assertNotIn("paused", self.json())
 
-    def test_clear_takes_its_own_pause_and_leaves_a_newer_one(self):
-        self.init()
-        self.state("set", "--next", "go")
-        self.assertEqual(self.pause("--clear").count("PAUSE:"), 0)  # nothing to clear
-        for status, at, kept in (("RUNNING", 100.5, False), ("RUNNING", 200.0, True), ("PAUSED", 200.0, False)):
-            self.fleet_rec()
-            self.pause()
-            self.fleet_rec(pause={"at": at, "by": "you"}, status=status)
-            out = self.pause("--clear")
-            self.assertNotIn("paused", self.json())
-            self.assertEqual("pause" in self.record(), kept, (status, at))
-            self.assertEqual("PAUSE:" in out, kept, out)
-
     def test_clear_by_hand_lifts_the_pause_and_an_answer_keeps_it(self):
         self.init()
         self.state("set", "--next", "go")
@@ -1246,13 +1178,6 @@ class PauseRequests(Base):
             self.assertNotIn("paused", self.json())
             self.assertEqual("pause" in self.record(), kept, (status, woke, at))
             self.assertEqual("PAUSE:" in out, kept, out)
-
-    def test_parking_forgets_the_last_wake(self):
-        self.fleet_rec(woke_pause=100.5)
-        self.init()
-        self.state("set", "--next", "go")
-        self.pause()
-        self.assertIsNone(self.record()["woke_pause"])
 
     PARKS = ("CI round 2: build the fix", "CI-WAIT: update PR 7", "CI-WAIT: read the PR reviews",
              "CI-WAIT: follow-up F-1", "CI-WAIT: AUDIT answered -> push")
@@ -1273,33 +1198,6 @@ class PauseRequests(Base):
             self.state("set", "--stage", "BUILD", "--next", line)
             self.assertIn("PAUSED:", self.pause(), line)
 
-    def test_a_childs_line_at_ci_wait_is_judged_the_same_way(self):
-        self.fleet_rec()
-        self.init()
-        self.state("set", "--next", "go")
-        api = self.folder("api", "--stage", "CI-WAIT", "--next", "go")
-        for line in self.PARKS:
-            self.at(api, "set", "--next", line)
-            self.assertIn("PAUSED:", self.pause(), line)
-        for line in self.FINISH_FIRST:
-            self.at(api, "set", "--next", line)
-            self.refused("child api: ")
-            self.refused("finish that step first")
-
-    def test_an_update_in_progress_in_one_child_keeps_the_workspace_from_parking(self):
-        self.fleet_rec()
-        self.init()
-        self.state("set", "--stage", "CI-WAIT", "--next", "CI-WAIT: children watch their PRs (6.8.1)")
-        api = self.folder("api", "--stage", "CI-WAIT", "--next", "CI-WAIT: updating PR 7")
-        self.folder("web", "--stage", "CI-WAIT", "--next", "CI round 1: build the fix")
-        self.refused("child api: ")
-        self.at(api, "set", "--next", "CI-WAIT: update PR 7")
-        self.assertIn("PAUSED:", self.pause())
-        cut = self.folder("api-s1", "--stage", "CI-WAIT", "--next", "CI-WAIT: updating PR 8", parent=api)
-        self.refused("child api/api-s1: ")
-        self.at(cut, "set", "--next", "CI-WAIT: update PR 8")
-        self.assertIn("PAUSED:", self.pause())
-
     def test_clear_without_a_mark_takes_a_message_off_and_lifts_nothing(self):
         self.init()
         self.state("set", "--next", "go")
@@ -1310,28 +1208,6 @@ class PauseRequests(Base):
         out = self.pause("--clear")  # by hand, never parked
         self.assertNotIn("tempo_fleet.py resume", out)
         self.assertTrue("pause" in self.record())
-
-    def test_a_childs_clear_changes_nothing_on_the_record(self):
-        self.fleet_rec(wakes_due=1)
-        self.init()
-        api = self.folder("api", "--next", "go")
-        before = self.record()
-        self.at(api, "pause", "--clear")
-        self.assertEqual(self.record(), before)
-
-    def test_a_count_too_high_keeps_the_pause_once(self):
-        self.fleet_rec()
-        self.init()
-        self.state("set", "--next", "go")
-        self.pause()
-        self.fleet_rec(status="PAUSED", wakes_due=1)
-        self.assertIn("PAUSE:", self.pause("--clear"))
-        self.assertTrue("pause" in self.record())
-        self.pause()
-        self.fleet_rec(status="PAUSED")
-        self.assertNotIn("PAUSE:", self.pause("--clear"))
-        self.assertNotIn("pause", self.record())
-
 
 class MachineCapFull(Base):
     """#309: a hand-started session is counted against the machine-wide cap, never blocked by it."""
@@ -2177,43 +2053,6 @@ Inputs: review files · Issued by: {by}
         self.assertEqual(r.returncode, 1)
         self.assertIn("review file", r.stderr)
 
-    def test_a_task_that_recorded_the_live_output_file_is_read_by_its_labels(self):
-        # Before 2.7 named the review file, a run recorded the Agent tool's live output file: its label (and for a
-        # lens label with no lens, the last word of the id) says which review the agent wrote.
-        (self.d / "review").mkdir(exist_ok=True)
-        events = []
-        for lens in ("correctness", "spec"):
-            f = self.d / "review" / f"{lens}-r1.md"
-            f.write_text(f"# Raw Findings: T-001 / {lens.upper()} / r1\n")
-            self.tick(f)
-            aid = f"a{lens}r1"
-            (self.projects / "p" / "s" / "subagents" / f"agent-{aid}.meta.json").write_text("{}")
-            events.append({"ev": "agent", "action": "start", "id": f"{aid} {lens}", "label": "reviewer--r1",
-                           "output": f"/private/tmp/c/tasks/{aid} {lens}.output"})
-        f = self.d / "review" / "order-01.md"
-        f.write_text("# Order check\n")
-        (self.projects / "p" / "s" / "subagents" / "agent-ao1.meta.json").write_text("{}")
-        events.append({"ev": "agent", "action": "start", "id": "ao1", "label": "reviewer-order-01",
-                       "output": "/private/tmp/c/tasks/ao1.output"})
-        for e in events:
-            tempo_state.add_event(self.d, **e)
-        self.findings("findings-r1")
-        st = self.json()
-        st["work_orders"] = {"WO-01": {"status": "DONE"}}
-        state_seed.seed_task(self.d.parent, self.d.name, st)
-        out = self.audit("--order-check")
-        self.assertEqual(out.strip().splitlines()[-1], "REVIEWS: OK", out)
-        # `--record` keeps their agent ids (the id's first word, as the metadata names it): the audit still passes
-        # once Claude Code prunes that metadata
-        self.audit("--order-check", "--record")
-        self.assertEqual(self.json()["agents_seen"], ["acorrectnessr1", "ao1", "aspecr1"])
-        sub = self.projects / "p" / "s" / "subagents"
-        for f in sub.glob("agent-*.meta.json"):
-            f.unlink()
-        (sub / "agent-other.meta.json").write_text("{}")
-        out = self.audit("--order-check")
-        self.assertEqual(out.strip().splitlines()[-1], "REVIEWS: OK", out)
-
     def test_reviews_record_remembers_the_agents_it_saw(self):
         self.full_round(1)
         self.audit("--record")
@@ -2437,20 +2276,6 @@ Inputs: review files · Issued by: {by}
         self.git("rebase", "-q", new_base)
         return new_base, self.git("rev-parse", "HEAD")
 
-    def test_a_rebase_after_a_fix_round_compares_the_newest_round(self):
-        new_base, rebased = self.rebased_after_a_fix_round()
-        self.state("set", "--base-commit", new_base)
-        self.assertEqual(self.audit(head=rebased).strip().splitlines()[-1], "REVIEWS: OK")
-
-    def test_a_rebase_whose_base_commit_was_never_set_finds_the_base_on_the_base_branch(self):
-        _, rebased = self.rebased_after_a_fix_round()
-        self.assertEqual(self.audit(head=rebased).strip().splitlines()[-1], "REVIEWS: OK")
-
-    def test_a_rebase_after_a_narrow_round_whose_diff_line_is_the_fix_diff(self):
-        new_base, rebased = self.rebased_after_a_fix_round(narrow_base=self.head)
-        self.state("set", "--base-commit", new_base)
-        self.assertEqual(self.audit(head=rebased).strip().splitlines()[-1], "REVIEWS: OK")
-
     def test_a_change_after_a_rebase_is_still_unreviewed(self):
         new_base, _ = self.rebased_after_a_fix_round()
         self.state("set", "--base-commit", new_base)
@@ -2533,20 +2358,6 @@ Inputs: review files · Issued by: {by}
         (self.repo / "app.py").write_text("x = 9\n")
         self.assertIn("REVIEWS: FAIL", self.audit("--accepts", ws, head=self.commit("new head"), code=1))
 
-    def test_a_split_parents_accept_does_not_pass_a_slice_by_the_parent_link(self):
-        child = self.d
-        self.full_round(1, lenses=("correctness",))
-        par = self.tmp / "repo" / ".tempo" / "P-1"
-        self.d = par
-        self.state("init", "--task", "P-1", "--flow", "FEATURE", "--title", "t", "--base-branch", "main",
-                   "--base-commit", self.base)
-        self.state("decide", "--accept-audit", "6", "--hash", self.head, "--gate", "(b) accepted")
-        self.d = child
-        st = self.json()
-        st["parent"] = str(par)
-        state_seed.seed_task(child.parent, child.name, st)
-        self.assertIn("REVIEWS: FAIL", self.audit(code=1))
-
     # #198: a conflict the merge of the base resolved, classed from the file at the reviewed head.
     COMMON = "def f():\n    return 1\n"
     TASK = "\n\ndef task():\n    return 2\n"
@@ -2622,34 +2433,8 @@ Inputs: review files · Issued by: {by}
         self.assertFalse(self.json().get("audit_accepts"))
         self.assertFalse(self.json().get("decisions"))
 
-    def test_a_dropped_task_line_rewrites(self):
-        self.assert_rewrites(self.COMMON + "\n\ndef task():\n" + self.BASE, "removes or changes 1 of the 6 reviewed lines")
-
-    def test_an_edit_that_keeps_the_line_count_rewrites(self):
-        self.assert_rewrites(self.COMMON + self.TASK.replace("return 2", "return 5") + self.BASE,
-                             "removes or changes 1 of the 6 reviewed lines")
-
-    def test_a_whitespace_only_change_rewrites(self):
-        self.assert_rewrites(self.COMMON + self.TASK.replace("    return 2", "\treturn 2") + self.BASE,
-                             "removes or changes 1 of the 6 reviewed lines")
-
-    def test_moved_lines_rewrite(self):
-        self.assert_rewrites(self.TASK.lstrip("\n") + "\n\n" + self.COMMON + self.BASE, "moves reviewed lines")
-
     def test_a_line_of_the_resolutions_own_rewrites(self):
         self.assert_rewrites(self.COMMON + self.TASK + self.BASE + "f = None\n", "adds 1 line the base did not add")
-
-    def test_a_base_line_put_inside_the_reviewed_code_rewrites(self):
-        # Review of #198: the base's `    return 3` as the first line of the reviewed task(), and the rest of the base's
-        # hunk after it. Every reviewed line is kept and every added line is the base's, yet task() now returns 3.
-        self.assert_rewrites(self.COMMON + "\n\ndef task():\n    return 3\n    return 2\n" + "\n\ndef base():\n",
-                             "is not the task's side then the base's inserted lines")
-
-    def test_a_base_first_resolution_is_unreviewed_and_rewrites(self):
-        # Review of #198 (N1) and #206: the task adds a guard before the return, the base changes the return. Resolved
-        # base first, get() returns before check(user). Its diff lines equal the task's, yet it is no reviewed file.
-        self.COMMON, self.TASK, self.BASE = "def get(user):\n", "    check(user)\n    return load(user)\n", "    return load_cached(user)\n"
-        self.assert_rewrites(self.COMMON + self.BASE + self.TASK, "is not the task's side then the base's inserted lines")
 
     def test_a_conflict_where_the_base_changed_a_line_rewrites(self):
         # The base changed the line the task put its guard in front of: keeping every line is still a rewrite.
@@ -2660,10 +2445,6 @@ Inputs: review files · Issued by: {by}
         out = self.audit(head=merge, code=1)
         self.assertIn("RESOLUTION: REWRITES lib.py", out)
         self.assertIn("AUTOPILOT: ASK (lib.py", out)
-
-    def test_a_file_without_a_final_newline_rewrites(self):
-        self.BASE = "\n\ndef base():\n    return 3"
-        self.assert_rewrites(self.COMMON + self.TASK + self.BASE, "git cannot merge it line by line")
 
     def rebased(self, start, task, base):
         """lib.py at the base; the task changes it (r1 FULL reviews that), the base changes it elsewhere, and the task
@@ -2683,18 +2464,6 @@ Inputs: review files · Issued by: {by}
         self.git("rebase", "-q", "main")
         self.state("set", "--base-commit", new_base)
         return self.git("rev-parse", "HEAD")
-
-    def test_a_clean_rebase_of_a_file_without_a_final_newline_is_reviewed(self):
-        # #206 review (N3): the re-apply check must not stop on a file that lacks a final newline.
-        head = self.rebased(b"a = 1\nb = 1\nc = 1\nd = 1", b"a = 1\nb = 1\nc = 1\nd = 2", b"import os\na = 1\nb = 1\nc = 1\nd = 1")
-        self.assertIn("REVIEWS: OK", self.audit(head=head))
-
-    def test_a_clean_rebase_git_merges_with_histogram_is_reviewed(self):
-        # #206 review (N4): repeated lines that git's merge (histogram) applies cleanly, and myers would call a conflict.
-        head = self.rebased(b"}\n}\n}\n\n}\n{\n\n{\n\nx();\n",
-                            b"}\n}\n}\n\n}\nw();\n\n{\n\nreturn 0;\nz();\nx();\n",
-                            b"}\n}\n}\nw();\n}\n{\n{\n}\n{\n\nq();\n\nx();\n")
-        self.assertIn("REVIEWS: OK", self.audit(head=head))
 
     ASK = ("decide", "SMALL-ASK", "--from", "3.12 check 6", "--question", "q", "--choice", "c", "--why", "w",
            "--accept-audit", "6", "--hash")

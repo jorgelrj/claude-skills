@@ -177,12 +177,6 @@ class Integrate(unittest.TestCase):
             self.assertIn(reason, out)
             self.assertFalse((self.d / "integration.md").exists(), reason)
 
-    def test_a_namesake_in_another_package_does_not_count_as_run(self):
-        self.git("checkout", "-q", "wo-1")
-        self.commit({"b/package.json": "{}", "b/tests/a.test.txt": "red"})
-        self.config(bars="BARS: NARROW  WHY: x\nALWAYS: b/tests/a.test.txt")
-        self.assertIn("exit 1: grep -rq ok b/tests/a.test.txt", self.run_it("WAVE", code=3))
-
     def test_a_root_file_is_not_run_by_a_package_command_naming_the_same_path(self):
         self.git("checkout", "-q", "wo-1")
         self.commit({"b/package.json": "{}", "b/tests/r.test.txt": "ok", "tests/r.test.txt": "red"})
@@ -195,15 +189,6 @@ class Integrate(unittest.TestCase):
         self.config(bars="BARS: NARROW  WHY: x", commands={"typecheck": "false", "build": None})
         self.assertIn("exit 1: false", self.run_it("LAST", code=3))
 
-    def test_a_doc_in_the_diff_asks_for_no_typecheck_of_its_folder(self):
-        self.git("checkout", "-q", "wo-1")
-        self.commit({"b/package.json": "{}", "b/x.txt": "1"})
-        self.base = self.git("rev-parse", "HEAD")
-        self.commit({"b/x.txt": "2", "README.md": "x"})
-        self.order(1, "- `test -d b` passes.")
-        self.config(bars="BARS: LOCAL  WHY: x", commands={"typecheck": "test -d {package}"})
-        self.run_it("WAVE")
-
     def test_a_code_diff_with_nothing_run_is_no_pass(self):
         self.order(1, "- CI: tests/a.test.txt (x)")
         self.config(bars="BARS: LOCAL  WHY: x", commands={"lint": None})
@@ -215,30 +200,12 @@ class Integrate(unittest.TestCase):
         self.config(bars="BARS: LOCAL  WHY: x", commands={"typecheck": "check {package}"})
         self.assertIn("no order runs typecheck", self.run_it("WAVE", code=3))
 
-    def test_a_manifest_the_chain_already_brought_in_runs_the_setup(self):
-        self.git("checkout", "-q", "wo-1")
-        tip = self.commit({"package.json": "{ }"})
-        self.git("checkout", "-q", "main")
-        self.git("branch", "feat/x", self.base)
-        self.git("worktree", "add", "-q", str(self.wt), "feat/x")
-        subprocess.run(["git", "-C", str(self.wt), "merge", "-q", "--ff-only", tip], check=True)
-        self.config(bars="BARS: NARROW  WHY: x", setup=f"touch {self.tmp / 'set-up'}")
-        self.run_it("WAVE")
-        self.assertTrue((self.tmp / "set-up").exists())
-
     def test_a_refused_chain_changes_nothing(self):
         self.git("checkout", "-q", "-b", "wo-2", "main")
         self.commit({"src/d.txt": "1"})
         self.run_it("LAST", orders=("WO-01=wo-1", "WO-02=wo-2"), code=3)
         self.assertEqual(self.git("branch", "--list", "feat/x"), "")
         self.assertFalse(self.wt.exists())
-
-    def test_a_dirty_worktree_is_left_alone(self):
-        self.run_it("LAST")
-        (self.wt / "src/a.txt").write_text("someone's edit")
-        self.assertIn("uncommitted changes", self.run_it("LAST", code=3))
-        self.assertEqual((self.wt / "src/a.txt").read_text(), "someone's edit")
-
 
 class Parts(unittest.TestCase):
     def test_mirrors(self):

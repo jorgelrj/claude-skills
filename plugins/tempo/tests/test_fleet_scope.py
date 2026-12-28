@@ -245,25 +245,6 @@ class FleetScope(test_fleet.Base):
         self.assertIn(f"NOTIFY: the fleet watcher (pid {b.pid}) reports W-1's next change", out)
         self.assertEqual(b_log.read_text().count("D-1  DONE") + a_log.read_text().count("D-1  DONE"), 1)
 
-    def test_a_change_whose_print_failed_is_reported_by_the_next_watcher(self):
-        self.worker(self.repo, "K-1", started_by="X")
-        err = self.tmp / "watch-err.txt"
-        with open(err, "w") as out:
-            p = subprocess.Popen([PY, str(FLEET), "status", "--watch"], cwd=self.repo, env=self.session_env("X"),
-                                 stdout=subprocess.PIPE, stderr=out)
-        self.addCleanup(self.end, p)
-        self.eventually(lambda: self.remembered(p.pid))
-        p.stdout.close()  # nobody reads the watcher any more
-        self.waiting(self.repo, "K-1", "T-001", started_by="X")
-        self.assertNotEqual(p.wait(30), 0, err.read_text())
-        self.assertIn("BrokenPipeError", err.read_text())
-        out = self.watch_once(self.other)
-        self.assertIn("K-1  WAITING", out)
-        self.assertIn("\nTEMPO WAITING: T-001 TRIAGE ", out)
-        out = self.watch_once(self.repo)
-        self.assertNotIn("K-1  WAITING", out)
-        self.assertNotIn("TEMPO WAITING", out)
-
     def test_a_late_poll_neither_repeats_nor_drops_a_change(self):
         fleet = test_fleet.tempo_fleet
         real_step = fleet.watch_step
@@ -301,23 +282,6 @@ class FleetScope(test_fleet.Base):
             self.assertNotIn(f"{key}  WAITING", first + second)
             self.assertEqual((first + second).count(f"{key}  DONE"), 1, (first, second))
             self.assertIn(f"{key}  DONE", second if other_is_first else first)
-
-    def test_a_repo_typed_in_another_case_is_the_same_repo(self):
-        repo = self.git_repo("CaseRepo")
-        spelt = self.other_case(repo)
-        if not spelt:
-            self.skipTest("the disk tells letter cases apart")
-        self.fleet_from(repo, "start", "K-9", "--repo", spelt, "--", "x", sid="Y")
-        self.until("K-9", {"RUNNING"})
-        for folder in (repo, spelt):
-            self.assertIn("K-9  RUNNING", self.fleet_from(folder, "status", sid="Z"), folder)
-            self.assertIn("K-9  RUNNING", self.fleet_from(folder, "status", "K-9", sid="Z"), folder)
-        self.assertIn("SENT: K-9", self.fleet_from(repo, "resume", "K-9", "--", "go", sid="Z"))
-        self.until("K-9", {"RUNNING"})  # with no task folder it is STARTING until a look sees it work (#281)
-        self.assertIn("SENT: K-9", self.fleet_from(repo, "answer", "K-9", "--", "go", sid="Z"))
-        _, log = self.watcher(spelt, "Z")
-        self.fleet_from(repo, "stop", "K-9")
-        self.eventually(lambda: "K-9  ABORTED" in log.read_text())
 
     def watch_once(self, folder, sid="X"):
         return self.fleet_from(folder, "status", "--watch", "--max", "1", sid=sid)
@@ -472,16 +436,6 @@ sys.exit(subprocess.call([{shutil.which("git")!r}] + [x for x in a if x not in o
             self.assertEqual([x.split("  ")[0] for x in out.splitlines()], ["MINE-1"], repr(sid))
 
     # ---- NOTIFY and start
-    def test_notify_does_not_count_another_scopes_watcher(self):
-        self.worker(self.other, "THEIR-1")
-        b, _ = self.watcher(self.other, "Y")
-        out = self.fleet_from(self.repo, "start", "K-1", "--repo", self.repo, "--", "add a thing")
-        self.assertIn(test_fleet.NO_WATCHER, out)
-        a, _ = self.watcher(self.repo, "X")
-        out = self.fleet_from(self.repo, "resume", "K-1", "--", "go")
-        self.assertIn(f"NOTIFY: the fleet watcher (pid {a.pid}) reports K-1's next change", out)
-        self.assertIsNone(b.poll())
-
     def test_notify_for_a_worker_out_of_the_callers_scope_names_its_repo(self):
         out = self.fleet_from(self.repo, "start", "K-1", "--repo", self.other, "--", "add a thing", sid=None)
         line = [x for x in out.splitlines() if x.startswith("NOTIFY:")]

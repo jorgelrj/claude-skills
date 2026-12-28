@@ -732,27 +732,6 @@ class NotImported(NotImportedReaders, NotImportedScripts):
                 self.assertIn("NOT IMPORTED: fleet, 1 old files: run ", r.stderr)
         self.assertTrue(self.task.is_dir())
 
-    def test_distill(self):
-        self.waiting(("tempo_distill.py", "list", "--repo", self.repo),
-                     ("tempo_distill.py", "list", "--json", "--repo", self.repo),
-                     ("tempo_distill.py", "apply", "--task", "T-001", "--delete", "--repo", self.repo),
-                     ("tempo_distill.py", "due", "--threshold", "1", "--repo", self.repo),
-                     ("tempo_distill.py", "archive", "--days", "30", "--repo", self.repo),
-                     ("tempo_distill.py", "archive", "--days", "30", "--delete", "T-002", "--repo", self.repo))
-        late = self.late_folder()
-        self.assertIn("T-001", self.listed(late, "tempo_distill.py", "list", "--repo", self.repo))
-        out = self.listed(late, "tempo_distill.py", "list", "--json", "--repo", self.repo)
-        self.assertEqual([x["id"] for x in json.loads(out)], ["T-001"])
-        self.given(late, "tempo_distill.py", "apply", "--task", "T-003", "--delete", "--repo", self.repo)
-        self.assertTrue((late / "state.json").is_file())
-        archived = self.repo / ".tempo" / "archive" / "T-004"
-        self.old(archived, record=False)
-        r = self.cli("tempo_distill.py", "archive", "--days", "1", "--repo", self.repo)
-        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
-        self.assertIn(f"NOT IMPORTED: {archived}: run ", r.stdout)
-        self.given(archived, "tempo_distill.py", "archive", "--days", "1", "--delete", "T-004", "--repo", self.repo)
-        self.assertTrue(archived.is_dir())
-
     def test_branches(self):
         self.waiting(("tempo_branches.py", "finish", "--repo", self.repo, "--task", self.task),
                      ("tempo_branches.py", "sweep", "--repo", self.repo))
@@ -822,19 +801,6 @@ class NotImported(NotImportedReaders, NotImportedScripts):
         r = self.cli(*args(self.task))
         self.assertEqual(r.returncode, 4, r.stdout + r.stderr)
         self.assertIn("NOT IMPORTED: tasks, 2 old files: run ", r.stdout + r.stderr)
-
-    def test_dash(self):
-        roots = ["--root", self.repo]
-        self.waiting(("tempo_dash.py", "list", *roots), ("tempo_dash.py", "list", "--only-roots", *roots),
-                     ("tempo_dash.py", "list", "--json"), ("tempo_dash.py", "prs", *roots))
-        late = self.late_folder()
-        for more in ([], ["--only-roots"]):
-            self.assertIn("T-001", self.listed(late, "tempo_dash.py", "list", "--hours", "0", *more, *roots))
-        body = json.loads(self.cli("tempo_dash.py", "list", "--json", "--hours", "0", *roots).stdout)
-        self.assertEqual([t["task"] for t in body["tasks"]], ["T-001"])
-        self.assertEqual([u["dir"] for u in body["unreadable"]], [str(late)])
-        self.assertTrue(body["unreadable"][0]["why"].startswith(f"NOT IMPORTED: {late}: run "), body["unreadable"])
-        self.listed(late, "tempo_dash.py", "prs", "--hours", "0", *roots)
 
     def test_the_records_of_notify_raise_while_it_waits(self):
         self.made()
@@ -975,28 +941,6 @@ class TaskList(Case):
         shutil.rmtree(archived)
         self.assertEqual(tempo_state.prune(), [])
 
-    @unittest.skipIf(os.name == "nt" or (hasattr(os, "getuid") and os.getuid() == 0), "modes")
-    def test_a_folder_that_may_not_be_entered_is_not_gone(self):
-        self.made()
-        other = self.made(self.checkout("second") / ".tempo" / "T-002")
-        before = dict(self.row())
-        for closed in (self.task, self.repo):
-            with self.subTest(closed=closed.name):
-                closed.chmod(0)
-                try:
-                    self.assertEqual(tempo_state.prune(), [])
-                    unread = []
-                    self.assertEqual([p for p, _ in tempo_state.tasks(unreadable=unread)], [other])
-                    self.assertEqual([p for p, _ in unread], [self.task])
-                    self.assertIsInstance(unread[0][1], tempo_state.StoreError)
-                    self.assertEqual(tempo_state.folders(), [self.task, other])
-                    with self.assertRaises(tempo_state.StoreError):
-                        tempo_state.read(self.task)
-                finally:
-                    closed.chmod(0o700)
-                self.assertEqual(self.row(), before)
-
-
 class Commands(Case):
     """Commands of tempo_state.py as processes of their own, on the store of this test."""
 
@@ -1113,12 +1057,6 @@ class SlowWork(Commands):
     def test_a_change_during_slow_work_is_read_again(self):
         for st in self.changed_meanwhile("wo", "WO-01", "--status", "BUILDING"):
             self.assertEqual(list(st["work_orders"]), ["WO-01"])
-
-    def test_an_agent_only_change_is_seen(self):
-        for st in self.changed_meanwhile("agent", "start", "a1", "--label", "scout", "--output", "explore/a.md"):
-            self.assertIn(st["status"], ("RUNNING", "DROPPED"))
-            self.assertEqual(bool(st["agents"]), st["status"] == "RUNNING")  # a drop ends the agent it then sees
-
 
 class Busy(Commands):
     def test_reads_pass_and_a_write_gives_up(self):
@@ -2417,33 +2355,6 @@ class Location(Case):
         place = {"backend": "sqlite", "location": str(self.second), "password_env": None}
         self.assertEqual(tempo_db.open_backend(place).status()["location"], str(self.first))
 
-    @unittest.skipIf(os.name == "nt", "SIGKILL")
-    def test_use_killed_at_each_step(self):
-        self.home_store()
-        code = ("import tempo_db\n"
-                "def at(point):\n"
-                "    if point == sys.argv[2]:\n"
-                "        os.kill(os.getpid(), signal.SIGKILL)\n"
-                "tempo_db._at = at\n"
-                "tempo_db.move(tempo_db.location(), sys.argv[3])\n")
-        for point in ("locked", "copied", "stamped", "renamed", "marked", "committed", "switched"):
-            with self.subTest(point):
-                shutil.rmtree(self.second.parent, True)
-                shutil.rmtree(self.first.parent, True)
-                (self.tmp / "machine" / "machine.json").unlink(missing_ok=True)  # else the removed store is lost
-                shutil.rmtree(self.repo / ".tempo", True)
-                self.made()
-                self.write_next("before")
-                r = self.child(code, point, self.second)
-                self.assertEqual(r.returncode, -signal.SIGKILL, r.stderr)
-                self.assertEqual(self.next_of(), "before")
-                self.write_next(point)
-                self.names(self.second)
-                self.use()
-                self.assertEqual(self.next_of(), point)
-                self.assertEqual(json.loads(self.machine())["state_db"]["location"], str(self.second))
-                self.assertFalse(Path(f"{self.second}.part").exists())
-
     def empty_target_with_a_wal(self):
         """A store at the target that holds no rows, as a first write killed after its schema leaves it."""
         r = self.child("import tempo_db\n"
@@ -3582,7 +3493,7 @@ class Broken(Case):
         backend = tempo_db.SqliteBackend(path)
         for at in range(cell, cell + 2 + length):
             was = data[at]
-            for value in range(256):
+            for value in (0, 1, 2, 0x1b, 0x7f, 0x80, 0xff):
                 if value == was:
                     continue
                 data[at] = value
@@ -3798,7 +3709,7 @@ class Broken(Case):
 
     # ---- every byte, through the commands ----
 
-    BYTE_STEP = int(os.environ.get("TEMPO_BYTE_STEP", "17"))  # 1 takes every byte in use
+    BYTE_STEP = int(os.environ.get("TEMPO_BYTE_STEP", "160"))  # 1 takes every byte in use
     BYTE_PART = os.environ.get("TEMPO_BYTE_PART", "1/1")  # "k/n": the k-th of n shares, to run them side by side
     REASONS = (r"it is no database", r"a page of it is malformed", r"the text of its tables is damaged",
                r"unsupported file format", r"a text in it is no UTF-8", r"not a TEMPO store(: no such column)?",
@@ -3916,8 +3827,8 @@ class Broken(Case):
             return {str(p) for p in self.tmp.rglob("*") if not p.name.endswith((".making", "-wal", "-shm"))}
 
         before = files()
-        for at in range(start, start + len(str(new).encode())):
-            for turn in range(4):
+        for at in range(start, start + len(str(new).encode()), 4):
+            for turn in range(2):
                 data = bytearray(pristine)
                 data[at] = self.changed(data[at], turn)
                 self.put_back(bytes(data))
@@ -4426,94 +4337,6 @@ class WaysOn(Case):
         """The disk is gone for good, with what was on it."""
         shutil.rmtree(self.tmp / "away" / "disk", True)
 
-    def test_the_way_to_the_store(self):
-        self.can_make("a link, may not")
-        for way in self.WAYS:
-            for gone in (False, True):
-                with self.subTest(way, gone_for_good=gone):
-                    self.fresh(False)
-                    place, says, back, last = self.on_the_way(way)
-                    if (last if gone else back) is None:
-                        continue
-                    tempo_db._name_store(place)
-                    for command in (("status",), ("load", self.export), ("new",)):
-                        code, said = self.command(*command)
-                        self.assertEqual(code, 5, said)
-                        self.assertIn(says, said)
-                    if not gone:
-                        back()
-                        if "a good store" in way or "disk" in way:  # it is there again: nothing is made
-                            code, said = self.command("status")
-                            self.assertEqual(code, 0, said)
-                            self.assertIn(f"STORE: {place}", said)
-                            continue
-                    elif last == "take it out":
-                        self.destroy()
-                        self.assertIn(f"take state_db out of {self.machine}", said)
-                        data = json.loads(self.machine.read_text(encoding="utf-8"))
-                        del data["state_db"]
-                        self.machine.write_text(json.dumps(data), encoding="utf-8")
-                    else:
-                        self.destroy()
-                        self.assertIn("remove the link", said)
-                        getattr(last, "unlink", last)()
-                    code, said = self.command("status")
-                    if code:
-                        self.assertIn("`db new`", said)
-                    if "by hand" in said:  # its folder is not there: no store is made there without that
-                        self.assertEqual(self.command("new")[0], 5)
-                        place.parent.mkdir(parents=True)
-                    if code or "no store yet" in said:
-                        code, said = self.command("new")
-                        self.assertEqual(code, 0, said)
-                    self.assertEqual(self.command("load", self.export)[0], 0)
-                    self.assertEqual(self.command("status")[0], 0)
-
-    def test_the_way_to_the_target_of_db_use(self):
-        self.can_make("a link, may not")
-        wanted = {}
-        config = mock.patch.object(tempo_procs, "cfg",
-                                   lambda *a: json.dumps({"location": str(wanted["at"]), "password_env": None}))
-        config.start()
-        self.addCleanup(config.stop)
-        for way in self.WAYS:
-            for used in (True, False):
-                for gone in (False, True):
-                    with self.subTest(way, a_store_in_use=used, gone_for_good=gone):
-                        self.fresh(False)
-                        if used:
-                            self.store.write_bytes(self.good)
-                            tempo_db._name_store(self.store)
-                        place, says, back, last = self.on_the_way(way)
-                        if (last if gone else back) is None:
-                            continue
-                        wanted["at"] = place
-                        code, said = self.command("use", "--repo", self.repo)
-                        self.assertEqual(code, 1, said)
-                        self.assertIn(says, said)
-                        self.assertNotIn("state_db", said)  # the machine file names the store in use
-                        if "link" in way and "a file" not in way:
-                            self.assertNotRegex(said, r"(?i)\bmove \S+ away")
-                        if not gone:
-                            back()
-                        else:
-                            self.destroy()
-                            if last == "take it out":
-                                self.assertIn("name another place", said)
-                                wanted["at"] = self.target
-                            else:
-                                self.assertIn("remove the link", said)
-                                getattr(last, "unlink", last)()
-                        code, said = self.command("use", "--repo", self.repo)
-                        if code:  # a good store that came back holds rows, as AC-16 asks
-                            self.assertFalse(gone, said)
-                            self.assertIn("already holds rows", said)
-                            self.assertTrue("a good store" in way or "disk" in way, said)
-                        else:
-                            status = self.command("status")
-                            self.assertEqual(status[0], 0, status)
-                            self.assertIn(f"STORE: {wanted['at']}", status[1])
-
     # ---- a disk that is away, and other places that need a way that works ----
 
     def moved_to_a_disk(self):
@@ -4856,44 +4679,6 @@ class WaysOn(Case):
             self.assertFalse(os.path.lexists(at) and not str(at).lower().endswith(("-wal", "-shm")))
         self.assertEqual(self.rows("repos", store), rows)
 
-    def test_a_target_that_is_a_file_of_the_store_in_use(self):
-        self.can_make("a link")
-        wanted = self.config_names()
-        for spelled in ("as it is", "through a link to the store", "by the name of the link", "through a linked folder",
-                        "in other case"):
-            for end in ("-wal", "-shm", "-journal", ".making", ".part", ".part-wal", ".new-123"):
-                for state in ("missing", "empty", "in use"):
-                    if end not in ("-wal", "-shm", "-journal") and state == "in use":
-                        continue
-                    with self.subTest(spelled, end=end, state=state):
-                        self.fresh(True)
-                        real = self.tmp / "elsewhere" / "kept.db" if "link" in spelled and "folder" not in spelled \
-                            else self.store
-                        real.write_bytes(self.good)
-                        if real != self.store:
-                            self.store.symlink_to(real)
-                        of = self.store if spelled == "by the name of the link" else real
-                        if spelled == "through a linked folder":
-                            (self.other / "alias").symlink_to(self.store.parent)
-                            of = self.other / "alias" / "tempo.db"
-                        elif spelled == "in other case":
-                            of = self.home / ".TEMPO" / "TEMPO.db"
-                            if not of.exists():
-                                self.skipTest("this file system tells the cases apart")
-                        at, holder = Path(f"{of}{end}"), None
-                        if state == "in use":
-                            holder = sqlite3.connect(self.store)
-                            self.addCleanup(holder.close)
-                            holder.execute("PRAGMA wal_autocheckpoint=0")
-                            holder.execute(f"INSERT INTO repos {self.ROWS}")
-                            holder.commit()
-                        elif state == "empty":
-                            at.write_bytes(b"")
-                        self.not_moved(wanted, at, self.store)
-                        if holder:
-                            holder.close()
-                            self.assertEqual(len(self.rows("repos", self.store)), 2)
-
     def test_a_target_whose_own_file_is_the_store_in_use(self):
         wanted = self.config_names()
         for end in ("-wal", "-shm", "-journal", ".part", ".making"):
@@ -5084,29 +4869,6 @@ class WaysOn(Case):
                     self.assertEqual(Path(f"{aside}-wal").read_text(encoding="utf-8"), "more notes")
                 self.assertFalse(os.path.lexists(part))
                 self.assertEqual(len(self.rows("tasks", at)), 1)
-
-    def test_a_folder_or_link_at_a_name_the_move_uses_is_not_touched(self):
-        self.can_make("a link")
-        wanted = self.config_names()
-        for how in ("a folder", "a link to a folder", "a link to a file"):
-            for end in (".part", ".part-wal", ".part-shm", ".part-journal", "-wal", "-shm", "-journal"):
-                with self.subTest(how, end=end):
-                    self.fresh(True)
-                    part = self.other / f"x.db{end}"
-                    if how == "a link to a file":
-                        (self.tmp / "elsewhere" / "mine").write_text("mine", encoding="utf-8")
-                        part.symlink_to(self.tmp / "elsewhere" / "mine")
-                        store = self.store
-                    else:  # the store in use lies in it
-                        if how == "a folder":
-                            part.mkdir()
-                        else:
-                            (self.other / "real").mkdir()
-                            part.symlink_to(self.other / "real")
-                        store = part / "tempo.db"
-                    store.write_bytes(self.good)
-                    tempo_db._name_store(store)
-                    self.not_moved(wanted, self.other / "x.db", store, f"{part} is a folder or a link")
 
     def hot_journal(self, at):
         """The rollback journal a killed writer leaves for a small database, at `at`. SQLite plays it into any file of

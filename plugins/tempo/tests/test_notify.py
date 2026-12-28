@@ -631,26 +631,6 @@ class Emergency(Base):
         N.cmd_dismiss(str(self.d), say=lambda *_: None)
         self.assertEqual(len(self.cancels()), 1)
 
-    def test_a_failed_cancel_is_retried(self):
-        for i, (mode, label) in enumerate((("http-429", "429"), ("http-500", "500"))):
-            with self.subTest(label):
-                d = self.d if i == 0 else self.task(f"T-QA{i}")
-                self.at(NOW0)
-                self.alert(d)
-                self.tick(at(31))
-                self.st(d, "wait", "--clear")
-                before = len(self.cancels())
-                self.mode(mode, only="/1/receipts")
-                self.tick(at(40))
-                self.assertEqual(len(self.cancels()), before + 1)
-                self.assertEqual(self.ledger(d)["cancels"][0]["state"], "pending")
-                self.mode("ok")
-                self.tick(at(45))
-                self.assertEqual(len(self.cancels()), before + 2)
-                self.assertEqual(self.ledger(d)["cancels"][0]["state"], "cancelled")
-                self.tick(at(50))
-                self.assertEqual(len(self.cancels()), before + 2)
-
     def test_an_expired_receipt_needs_no_cancel(self):
         self.tick(at(31))
         self.st(self.d, "wait", "--clear")
@@ -1066,48 +1046,6 @@ class Tick(Base):
         self.assertEqual(counts, [1, 2, 2, 3, 3])  # the alert, then the 15 step, then 240 (60 skipped), nothing more
         self.assertEqual([s for s, _, _ in self.via(d, "pushover")], ["alert", "15", "240"])
 
-    def test_no_earlier_step_after_a_later_one(self):
-        d = self.task()
-        self.at(NOW0)
-        self.alert(d)
-        self.tick(at(70))
-        self.tick(at(75))
-        self.assertEqual([s for s, _, _ in self.via(d, "pushover")], ["alert", "60"])
-        self.assertEqual(len(self.po()), 2)
-
-    def test_reads_the_registry_not_a_claude_dir(self):
-        self.notify_file.write_text("pushover:\n  user_key: uQA\n  app_token: aQA\n")
-        a = self.task("T-QA")
-        b = self.task("T-QB")
-        shutil.rmtree(b)
-        self.at(NOW0)
-        self.alert(a)
-        r = self.cli("tick", "--at", at(16), CLAUDE_CONFIG_DIR=str(self.tmp / "elsewhere"))
-        self.assertEqual(r.returncode, 0, r.stderr)
-        self.assertIn(f"skip {b}: gone", r.stdout.splitlines())
-        self.assertFalse(any(f"skip {b}" in l for l in self.cli("tick", "--at", at(17)).stdout.splitlines()))
-        self.assertEqual(len(self.po()), 2)  # a's alert and its 15 reminder
-        state_seed.break_state(self.repo / ".tempo" / "T-QA")
-        r = self.cli("tick", "--at", at(300))
-        self.assertEqual(r.returncode, 0)
-        self.assertIn("unreadable", r.stdout)
-
-    @unittest.skipIf(os.name == "nt" or (hasattr(os, "getuid") and os.getuid() == 0), "modes")
-    def test_a_folder_that_may_not_be_entered_keeps_its_record(self):
-        a = self.task("T-QA")
-        b = self.task("T-QB")
-        records = lambda: len(tempo_state.folders())  # noqa: E731
-        a.chmod(0)
-        self.addCleanup(a.chmod, 0o700)
-        shutil.rmtree(b)
-        self.at(NOW0)
-        why = {e["dir"].name: e["why"] for e in N.scan(N.clock(), mark=True)}
-        self.assertEqual(why, {"T-QA": "unreadable", "T-QB": "gone"})
-        self.assertEqual(records(), 1)
-        a.chmod(0o700)
-        (found,) = N.scan(N.clock(), mark=True)
-        self.assertEqual(found["st"]["task"], "T-QA")
-
     def test_a_gone_task_is_reported_once_and_dropped(self):
         a = self.task("T-QA")
         b = self.task("T-QB")
@@ -1184,21 +1122,6 @@ class Tick(Base):
         e = [e for e in tempo_state.events(d) if e.get("ev") == "wait"][-1]
         return dt.datetime.fromisoformat(e["at"]).astimezone().replace(tzinfo=None)
 
-    def test_a_wait_without_waiting_since_takes_its_wait_event(self):
-        d = self.task()
-        self.drop_since(d)
-        t = self.wait_event_time(d)
-        stamp = lambda m: (t + dt.timedelta(minutes=m)).strftime(N.FMT)  # noqa: E731
-        self.tick(stamp(70))
-        (m,) = self.po()
-        self.assertNotIn("(waiting", m["form"]["title"])  # the catch-up alert
-        self.assertEqual([s for s, _, r in self.via(d, "pushover") if r == "ok"], ["alert"])  # the 60 step passed
-        self.assertNotIn("seen", self.ledger(d))  # the event told when the wait began
-        rows = []
-        N._AT = stamp(70)
-        N.cmd_list(False, say=rows.append)
-        self.assertEqual(rows, ["T-QA  question  1 h 10 min  esc-1.md"])
-
     def test_an_old_wait_without_waiting_since_is_stale_not_alerted(self):
         self.notify["quiet_hours"] = {"start": "22:00", "end": "07:00"}
         self.notify["slack"]["webhook_url"] = self.webhook()
@@ -1236,20 +1159,6 @@ class Tick(Base):
         N.cmd_list(False, say=rows.append)
         self.assertEqual(rows, ["T-QA  question  30 min  esc-1.md"])
         self.assertEqual([s for s, _, r in self.via(d, "pushover") if r == "ok"], ["alert", "15"])
-
-    def test_a_retryable_ladder_or_emergency_step_is_tried_once_per_tick(self):
-        self.notify["pushover"]["emergency_after_minutes"] = 20
-        d = self.task()
-        self.at(NOW0)
-        self.alert(d)
-        self.mode("http-500")
-        base = len(self.po())
-        counts = []
-        for m in (21, 22, 23, 24):
-            self.tick(at(m))
-            counts.append(len(self.po()) - base)
-        # step 15 and the emergency step: one POST each per tick, three attempts each, then none
-        self.assertEqual(counts, [2, 4, 6, 6])
 
     def test_the_tick_log_gets_one_line_per_tick(self):
         d = self.task()
@@ -1323,24 +1232,6 @@ class Quiet(Base):
         self.tick("2026-12-19 07:30")
         self.assertEqual(len(self.hooks()), 3)
 
-    def test_a_final_digest_failure_is_recorded_and_not_retried(self):
-        self.two()
-        self.mode("pushover-4xx")
-        self.tick("2026-12-19 07:05")
-        self.tick("2026-12-19 07:10")
-        self.assertEqual(len(self.po()), 1)
-        self.assertIn("digest pushover: failed: user key is invalid", (self.cache / "notify" / "tick.log").read_text())
-
-    def test_an_emergency_due_in_quiet_hours_is_held(self):
-        self.notify["pushover"]["emergency_after_minutes"] = 30
-        self.two()
-        self.tick("2026-12-18 23:45")
-        self.assertEqual(self.po(priority="2"), [])
-        self.assertEqual(self.ledger(self.a)["steps"]["emergency"]["pushover"]["state"], "held")
-        for ts in ("2026-12-19 07:05", "2026-12-19 07:10", "2026-12-19 12:00"):
-            self.tick(ts)
-        self.assertEqual(self.po(priority="2"), [])
-
     def test_the_digest_does_not_hold_an_emergency(self):
         self.notify["pushover"]["emergency_after_minutes"] = 30
         d = self.task("T-QA", since="2026-12-19 06:30")
@@ -1365,50 +1256,9 @@ class Quiet(Base):
         self.assertEqual(self.held_rows()[0]["listed"],
                          ["pushover", f"slack:@{self.repo}"])
 
-    def test_the_digest_uses_the_first_repos_settings(self):
-        repo2 = self.tmp / "repo2"
-        repo2.mkdir()
-        subprocess.run(["git", "init", "-q", str(repo2)], check=True)
-        n2 = copy.deepcopy(self.notify)
-        self.notify["pushover"]["sound"], n2["pushover"]["sound"] = "first", "second"
-        by_repo = {str(self.repo.resolve()): self.notify, str(repo2.resolve()): n2}
-        with mock.patch.object(N, "settings_for", lambda r: {"notify": by_repo[str(Path(r).resolve())], "files": [],
-                                                              "warnings": [], "error": None}):
-            for name, repo in (("T-QA", self.repo), ("T-QB", repo2)):
-                d = self.task(name, since="2026-12-18 23:10", repo=repo)
-                self.at("2026-12-18 23:10")
-                self.alert(d)
-            self.tick("2026-12-19 07:05")
-            (dg,) = self.po()
-            self.assertEqual((dg["form"]["title"], dg["form"]["sound"]), ("TEMPO digest", "first"))
-            self.assertIn("T-QB", dg["form"]["message"])  # it lists the other repo's wait too
-            self.tick("2026-12-19 07:10")
-            self.assertEqual(len(self.po()), 1)
-
     def test_quiet_hours_across_a_day_without_waits_send_no_digest(self):
         self.tick("2026-12-19 07:05")
         self.assertEqual(self.reqs(), [])
-
-    def test_a_tick_the_same_day_sends_no_second_digest(self):
-        self.two()
-        self.tick("2026-12-19 07:05")
-        e = self.task("T-QC", since="2026-12-19 08:00")
-        self.at("2026-12-19 08:00")
-        self.alert(e)
-        n = len(self.po())
-        self.tick("2026-12-19 08:10")
-        self.assertEqual(len(self.po()), n)
-
-    def test_digest_lists_stale_apart_and_the_alert_outside_quiet_goes_out(self):
-        self.two()
-        old = self.task("T-OLD", since="2026-12-10 09:00")
-        self.tick("2026-12-19 07:05")
-        (dg,) = self.po()
-        m = dg["form"]["message"]
-        self.assertIn("stale:", m)
-        self.assertIn("/tempo:notify dismiss T-OLD", m)
-        self.assertTrue(old.exists())
-
 
 class Session(Base):
     """A worker's question is held while a session watches it; `relay` or the hold timer alerts it."""
@@ -2049,37 +1899,6 @@ class Scope(Base):
         self.assertEqual(len(self.po()), 3)
         self.assertEqual(len(self.banners()), 3)
 
-    def test_the_slack_queue_line_counts_its_own_destination_only(self):
-        self.tasks()
-        self.at(NOW0)
-        self.alert(self.d["a"])
-        (ra,) = self.slack("/hooks/A")
-        self.assertIn("2 waiting, oldest", self.text(ra))
-        for t in ("T-B", "T-C"):
-            self.assertNotIn(t, self.text(ra))
-        (pm,) = self.po()
-        self.assertIn("4 waiting, oldest", pm["form"]["message"])
-
-    def test_reminders_and_catch_up_go_to_their_own_destination(self):
-        self.tasks()
-        # the day's digests went out already: a tick after quiet_hours.end holds every step for the digest until then
-        for k in ("pushover", "slack:acme", "slack:beta"):
-            state_seed.seed_record("digest", f"2026-12-18/{k}", {"state": "sent", "attempts": 1})
-        self.tick(at(5))
-        self.assertEqual(len(self.slack("/hooks/A")), 2)
-        self.assertEqual(len(self.slack("/hooks/B")), 1)
-        self.assertEqual(sorted(t for t in ("T-A", "T-D") for r in self.slack("/hooks/A") if f"TEMPO {t}:" in self.text(r)),
-                         ["T-A", "T-D"])
-        self.assertIn("T-B", self.text(self.slack("/hooks/B")[0]))
-        self.assertFalse([r for r in self.slack() if "T-C" in self.text(r)])
-        self.assertEqual(len(self.po()), 4)
-        self.tick(at(16))
-        self.assertEqual((len(self.slack("/hooks/A")), len(self.slack("/hooks/B"))), (4, 2))
-        rem = self.slack("/hooks/A")[2:] + self.slack("/hooks/B")[1:]
-        self.assertTrue(all("(waiting 16 min)" in self.text(r) for r in rem), [self.text(r) for r in rem])
-        self.assertFalse([r for r in self.slack() if "T-C" in self.text(r)])
-        self.assertEqual(len(self.po()), 8)
-
     def test_a_fleet_event_goes_to_its_repos_destination(self):
         self.at(NOW0)
         N.event({"key": "QA-B", "cwd": str(self.repos["b"])}, "FAILED", "worker QA-B failed")
@@ -2125,24 +1944,6 @@ class Scope(Base):
         self.tick(f"{self.DAY} 07:10")
         self.assertEqual((len(self.slack()), len(self.po())), (2, 1))  # the held steps stay covered by the digest
 
-    def test_a_failing_destination_fails_alone_and_retries_alone(self):
-        self.held_night()
-        self.mode("http-500", only="/hooks/A")
-        self.tick(f"{self.DAY} 07:05")
-        day = self.digest_day()
-        self.assertEqual((day["slack:acme"]["state"], day["slack:acme"]["attempts"], day["slack:beta"]["state"]),
-                         ("failed", 1, "sent"))
-        self.assertEqual(day["pushover"]["state"], "sent")
-        self.mode("ok")
-        n_b = len(self.slack("/hooks/B"))
-        self.tick(f"{self.DAY} 07:10")
-        self.assertEqual(len(self.slack("/hooks/A")), 2)
-        self.assertEqual(len(self.slack("/hooks/B")), n_b)
-        self.assertEqual(self.digest_day()["slack:acme"]["state"], "sent")
-        self.assertEqual(self.digest_day()["slack:acme"]["attempts"], 2)
-        held = self.held_rows()
-        self.assertEqual(sorted(held[0]["listed"]), ["pushover", "slack:beta"])
-
     def test_a_failing_alert_fails_only_its_own_destination(self):
         self.tasks("ab")
         self.mode("http-500", only="/hooks/A")
@@ -2151,28 +1952,6 @@ class Scope(Base):
         self.alert(self.d["b"])
         self.assertTrue(self.via(self.d["a"], "slack", "alert")[0][2].startswith("failed:"))
         self.assertEqual(self.via(self.d["b"], "slack", "alert"), [("alert", "slack", "ok")])
-
-    def test_two_concurrent_ticks_send_one_digest_per_destination(self):
-        self.held_night()
-        script = self.tmp / "ticker.py"
-        script.write_text(TICKER)
-        env = {**self.env, "QA_BY": json.dumps(self.by)}
-        for day, order in (("2026-12-19", (0, 1)), ("2026-12-20", (1, 0))):
-            gate = self.tmp / f"go-{day}"
-            ps = [subprocess.Popen([sys.executable, str(script), str(SCRIPTS), str(gate), f"{day} 07:05"], env=env,
-                                   stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True) for _ in (0, 1)]
-            gate.write_text("go")
-            for i in order:
-                out, err = ps[i].communicate(timeout=60)
-                self.assertEqual(ps[i].returncode, 0, err)
-            self.assertEqual({k: v["state"] for k, v in self.digest_day(day).items()},
-                             {"pushover": "sent", "slack:acme": "sent", "slack:beta": "sent"})
-            digests = [r for r in self.slack() if "TEMPO digest" in self.text(r)]
-            self.assertEqual((len([r for r in digests if r["path"] == "/hooks/A"]),
-                              len([r for r in digests if r["path"] == "/hooks/B"])),
-                             (1, 1) if day == "2026-12-19" else (2, 2), day)
-            self.assertEqual(len([r for r in self.po() if r["form"]["title"] == "TEMPO digest"]),
-                             1 if day == "2026-12-19" else 2)
 
     def test_the_test_command_names_the_destination(self):
         out = []

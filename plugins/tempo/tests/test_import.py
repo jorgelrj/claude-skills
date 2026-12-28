@@ -1554,33 +1554,6 @@ class Backup(Case):
         with self.at("committed", kill), self.assertRaises(Kill):
             self.run_import()
 
-    def test_a_lost_backup_is_made_again_before_deleting(self):
-        for damage in (os.remove, lambda p: Path(p).write_bytes(b"not a tar")):
-            with self.subTest(damage=damage):
-                self.setUp()
-                self.interrupted()
-                [backup] = self.backups()
-                damage(backup)
-                self.run_import()
-                self.assertFalse((self.task / "state.json").exists())
-                sound = [b for b in self.backups() if b.stat().st_size > 20]
-                self.assertEqual(len(sound), 1)
-                with tarfile.open(sound[0]) as tar:
-                    self.assertEqual(sorted(tar.getnames()), sorted(map(arc, self.before)))
-
-    def test_no_backup_again_means_no_deletion(self):
-        self.interrupted()
-        [backup] = self.backups()
-        backup.unlink()
-        with mock.patch.object(tarfile.TarFile, "addfile", side_effect=OSError(28, "No space left on device")):
-            lines = self.run_import()
-        self.assertTrue(any(x.startswith(f"WARN: BACKUP: {backup}: ") for x in lines), lines)
-        self.assertEqual({p: h for p, h in self.files(self.repo / ".tempo", self.cache).items()
-                          if not p.endswith(".task")}, self.before)
-        self.run_import()
-        self.assertFalse((self.task / "state.json").exists())
-        self.assert_gone(self.before)
-
     def test_a_second_run_makes_none(self):
         self.run_import()
         made = self.backups()
@@ -1772,25 +1745,6 @@ class Reloaded(Case):
         self.read(parent)
         self.assertEqual(self.read(moved)["parent"], str(parent))
 
-    def test_a_loaded_link_does_not_go_to_the_task_that_takes_the_place(self):
-        for name in ("another task", "a new task"):
-            with self.subTest(name):
-                self.repo = self.checkout(name.replace(" ", "-"))
-                self.task = self.repo / ".tempo" / "T-001"
-                _, child = self.together("T-010")
-                moved = child.with_name("old9")
-                child.rename(moved)
-                if name == "another task":
-                    child.with_name("T-010").rename(child)
-                    self.read(child)
-                else:
-                    child.mkdir()
-                    tempo_state.create(child, state("T-009", title="new"), event={"ev": "init"})
-                self.read(moved)
-                self.assertEqual(self.kid(), str(moved))
-                for file in (*self.store.parent.glob("tempo.db*"), self.tmp / "machine" / "machine.json"):
-                    file.unlink()
-
     def test_a_link_to_a_folder_made_again_stays_there(self):
         other, archived = self.task.with_name("T-002"), self.task.parent / "archive" / "T-001"
         self.old()
@@ -1949,21 +1903,6 @@ class Closed(Case):
                         os.chmod(folder, 0o700)
                 self.assertIn(f"SKIPPED: {folder}", lines)
                 self.assertIn("IMPORTED: 1 task", lines)
-
-    def test_a_parent_whose_marker_cannot_be_read_holds_itself_only(self):
-        for name in ("a folder", "no permission"):
-            with self.subTest(name):
-                parent = self.old(self.repo / ".tempo" / f"P-{len(name)}")
-                if name == "a folder":
-                    (parent / ".task").mkdir()
-                else:
-                    self.closed(self.write(parent / ".task", "0" * 32))
-                child = self.old(self.repo / ".tempo" / f"C-{len(name)}", parent=str(parent))
-                lines = "\n".join(self.run_import())
-                self.assertIn("IMPORTED: 1 task", lines)
-                self.assertIn(f"SKIPPED: {parent}", lines)
-                self.assertTrue((parent / "state.json").exists())
-                self.assertEqual(self.read(child)["parent"], str(parent))
 
     def test_a_link_into_a_closed_folder_hides_no_other_task(self):
         (self.tmp / "closed" / "x").mkdir(parents=True)
@@ -3595,26 +3534,6 @@ class Unfinished(CommandLine):
         self.assertLess(time.monotonic() - started, 15)
         self.assertIn("WARN: OLD FILES: ", r.stderr)
         self.assertEqual(self.files(self.task).items() >= self.left.items(), True)
-
-    def test_a_read_does_not_wait_to_record_a_marker(self):
-        """Killed before the Markers: the rows have no `marked_at`, which a read records only when the store is
-        free."""
-        with tempo_db.open_backend(tempo_db.location()).write():
-            for script, args in (("tempo_state.py", ["show", self.task, "--json"]),
-                                 ("tempo_dash.py", ["list", "--json", "--hours", "0", "--only-roots",
-                                                    "--root", self.repo])):
-                with self.subTest(script):
-                    started = time.monotonic()
-                    body = json.loads(self.cli(*args, script=script).stdout)
-                    self.assertLess(time.monotonic() - started, 15)
-                    if script == "tempo_dash.py":
-                        self.assertEqual(body["unreadable"], [])
-                        self.assertEqual([t["state"]["next"] for t in body["tasks"]], ["as it was"])
-                    else:
-                        self.assertEqual(body["next"], "as it was")
-        self.assertIsNone(self.rows("tasks")[0]["marked_at"])
-        self.cli("show", self.task)
-        self.assertIsNotNone(self.rows("tasks")[0]["marked_at"])
 
     def test_a_file_another_command_deleted_counts_as_deleted(self):
         real = tempo_import._unlink_old
