@@ -261,6 +261,7 @@ if __name__ == "__main__":  # on a fixed Python, before anything else
     import tempo_python  # noqa: E402
     tempo_python.switch(required=not tempo_python.helps())
 import tempo_db  # noqa: E402
+from tempo_db import shown  # noqa: E402,F401 - for the scripts that may not import tempo_db
 import tempo_os  # noqa: E402
 import tempo_procs  # noqa: E402
 import tempo_python  # noqa: E402

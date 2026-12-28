@@ -71,7 +71,6 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 if __name__ == "__main__":  # on a fixed Python, before anything else
     import tempo_python  # noqa: E402
     tempo_python.switch(required=not tempo_python.helps())
-import tempo_db  # noqa: E402
 import tempo_os  # noqa: E402
 import tempo_procs  # noqa: E402
 import tempo_state  # noqa: E402
@@ -593,7 +592,7 @@ def waiting_body(found, unread=()):
                 bad.append({"where": d, "why": str(e)})
 
     def add(kind, where, what, answer, folder, who="you", file=None, since=None):
-        items.append({"kind": kind, "where": where, "what": tempo_db.shown(" ".join(str(what).split())), "from": who, "file": file, "since": since,
+        items.append({"kind": kind, "where": where, "what": tempo_state.shown(" ".join(str(what).split())), "from": who, "file": file, "since": since,
                       "answer": answer, "in": folder})
 
     def campaigns():
