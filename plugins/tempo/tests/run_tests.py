@@ -491,7 +491,8 @@ def run_job(job, root, shared, timeout, running, stopping, fast):
            "TEMPO_CACHE": str(d / "cache"), "TEMPO_LOCK_DIR": str(d / "locks"), "TEMPO_NOTIFY": "0",
            "TEMPO_MACHINE_FILE": str(d / "home" / ".config" / "tempo" / "machine.json"),
            "TMPDIR": str(d / "tmp"), "TEMP": str(d / "tmp"), "TMP": str(d / "tmp")}
-    for name in ("XDG_CONFIG_HOME", "TEMPO_CHECKOUT_STORE"):  # the caller's own would lead a job to its real files
+    # the caller's own would lead a job to its real files (the session id: to its transcripts)
+    for name in ("XDG_CONFIG_HOME", "TEMPO_CHECKOUT_STORE", "CLAUDE_CODE_SESSION_ID"):
         env.pop(name, None)
     group = {"creationflags": subprocess.CREATE_NEW_PROCESS_GROUP} if os.name == "nt" else {"start_new_session": True}
     started, timed_out = time.monotonic(), False

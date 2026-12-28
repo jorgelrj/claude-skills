@@ -71,7 +71,8 @@ def environment(root, home_store):
             "TEMPO_CACHE": None if home_store else str(root / "cache"),
             "TEMPO_CHECKOUT_STORE": "1" if home_store else None,
             "TEMPO_LOCK_DIR": str(root / "locks"), "TEMPO_MACHINE_FILE": str(root / "machine" / "machine.json"),
-            "TEMPO_NOTIFY": "0", "XDG_CONFIG_HOME": None, **uv}
+            "TEMPO_NOTIFY": "0", "XDG_CONFIG_HOME": None,
+            "CLAUDE_CODE_SESSION_ID": None, **uv}
 
 
 def apply(variables):

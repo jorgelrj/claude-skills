@@ -165,8 +165,8 @@ class WithoutSqlite(unittest.TestCase):
         calls = {
             "guard_write": hook("guard_write.py", "Write", {"file_path": str(repo / "src" / "a.py"), "content": "x"},
                                 "tempo:reviewer"),
-            "guard_push": hook("guard_push.py", "Bash", {"command": "git push origin develop"}),
-            "guard_spawn": hook("guard_spawn.py", "Bash", {"command": "nohup sleep 100 > out.log 2>&1 &"}),
+            "guard_bash push": hook("guard_bash.py", "Bash", {"command": "git push origin develop"}),
+            "guard_bash spawn": hook("guard_bash.py", "Bash", {"command": "nohup sleep 100 > out.log 2>&1 &"}),
             "reorient": ((PLUGIN / "hooks" / "reorient.py",), json.dumps({"source": "compact", "cwd": str(repo)})),
         }
         for name, (args, stdin) in calls.items():

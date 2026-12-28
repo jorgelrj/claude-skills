@@ -195,6 +195,9 @@ class FixedPython(Base):
 
     def setUp(self):
         super().setUp()
+        self.setUp_blocked()
+
+    def setUp_blocked(self):
         (self.tmp / "blocked").mkdir()
         (self.tmp / "blocked" / "sitecustomize.py").write_text(BLOCKED)
         self.without = {**self.env, "PYTHONPATH": str(self.tmp / "blocked")}

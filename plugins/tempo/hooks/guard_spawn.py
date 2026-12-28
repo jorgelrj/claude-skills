@@ -313,7 +313,7 @@ def _check(words, depth, expanded=False, assigned=frozenset()):
             if w in ("-exec", "-execdir", "-ok", "-okdir"):
                 sub = []
                 for x in rest[j + 1:]:
-                    if x in ("\;", "';'", '";"', "+"):
+                    if x in ("\\;", "';'", '";"', "+"):
                         break
                     sub.append(x)
                 hit = _check(sub, depth, expanded, assigned)
@@ -877,117 +877,123 @@ def _var_reason(hit):
 
 
 def _deny(reason):
-    print(json.dumps({"hookSpecificOutput": {"hookEventName": "PreToolUse", "permissionDecision": "deny",
-                                             "permissionDecisionReason": reason}}))
+    return {"hookSpecificOutput": {"hookEventName": "PreToolUse", "permissionDecision": "deny",
+                                   "permissionDecisionReason": reason}}
 
 
-def main():
+def _crashed(broke, part, error):
+    """Record for guard_bash.py that the check, or the part `part` of it, crashed. The command goes through all the
+    same."""
+    if broke is not None:
+        broke.append((f"spawn guard's {part}" if part else "spawn guard", error))
+
+
+def check(raw, broke=None, limit=None):
+    """What the guard says of the hook's input `raw`: the object to print, or None. `broke`: a list that gets each part
+    that crashed. `limit`: the seconds a run again on a fixed Python gets. tempo_state.Reran goes through: that run
+    printed the answer."""
     try:
-        raw = sys.stdin.read()
         data = json.loads(raw)
         ti = data.get("tool_input") or {}
         command = ti.get("command") or ""
         bg = bool(ti.get("run_in_background"))
     except Exception:
-        return 0
+        return None
     try:  # fails open on its own: an error here must not switch off the guards below
         var = var_command(command)
-    except Exception:
+    except Exception as e:
+        _crashed(broke, "shell-variable check", e)
         var = None
     if var and TEMPO_SCRIPT.search(var[1]):  # a TEMPO script: denied in every session, as <cfg> runs before any task registers
-        _deny(_var_reason(var))
-        return 0
+        return _deny(_var_reason(var))
     try:
         kills = bool(KILLS.search(QUOTED.sub("''", command))) and "TEMPO_ALLOW_KILL=1" not in command
         rm = None if "TEMPO_ALLOW_RM=1" in command else unguarded_rm(command)
         try:
             cdglob = None if "TEMPO_ALLOW_RM=1" in command else cd_rm_glob(command)
-        except Exception:
+        except Exception as e:
+            _crashed(broke, "rm-after-cd check", e)
             cdglob = None
         try:
             flag = zsh_flag(command)
-        except Exception:
+        except Exception as e:
+            _crashed(broke, "zsh-expansion check", e)
             flag = None
         try:
             script = None if "TEMPO_ALLOW_RM=1" in command else unchecked_script(command)
-        except Exception:
+        except Exception as e:
+            _crashed(broke, "shell-script check", e)
             script = None
         try:
             waits = stdin_wait(command)
-        except Exception:
+        except Exception as e:
+            _crashed(broke, "standard-input check", e)
             waits = None
         if not kills and not rm and not cdglob and not var and not waits and not flag and not script:
             if not (bg or detaches(command)):
-                return 0
+                return None
             if re.search(r"tempo_procs\.py|tempo_run\.py|TEMPO_ALLOW_DETACH=1", command):
-                return 0
+                return None
             # The stall watcher (orchestrator 2.7.0), the CI watcher (3.12.1), the end-of-run `settle` (3.12.3) and the
             # fleet and campaign watchers (`tempo_fleet.py` or `tempo_campaign.py status --wait`/`--watch`) run as
             # background Bash commands; only when one is the whole command. Their supervisors are spawned by the
             # scripts, not by a Bash command.
             if bg and not detaches(command) and WATCH.fullmatch(quoted_parens_hidden(command.strip())):
-                return 0
+                return None
         sys.path.insert(0, SCRIPTS)
         import tempo_state
-    except Exception:
-        return 0
+    except Exception as e:
+        _crashed(broke, "", e)
+        return None
     try:
         import tempo_procs
         owner = tempo_procs.find_owner()
         if not owner:
-            return 0
+            return None
         with tempo_state.short_waits():
-            mine = tempo_state.hook_dirs(owner, raw) or []
+            mine = tempo_state.hook_dirs(owner, raw, limit) or []
             open_tasks = [d for d in mine
                           if tempo_procs.task_status(d, stored=True)[0] not in tempo_procs.ENDED | {"GONE"}]
         if not open_tasks:
-            return 0
-    except tempo_state.Reran as again:
-        return again.code
+            return None
     except tempo_state.StoreError as e:
-        print(json.dumps(tempo_state.hook_off(e)))
-        return 0
-    except Exception:
-        return 0
+        return tempo_state.hook_off(e)
+    except Exception as e:
+        _crashed(broke, "", e)
+        return None
     procs = f"{SCRIPTS}/tempo_procs.py"
     task = open_tasks[-1] if len(open_tasks) == 1 else "<task folder: " + " | ".join(open_tasks) + ">"
     if cdglob:
-        _deny(f"TEMPO guard: `{cdglob}` removes a glob after a cd. Claude Code cannot follow the cd, so it stops "
-              "`cd ... && rm -rf <glob>` with a \"Dangerous rm operation\" permission prompt even under bypassPermissions, "
-              "and the task waits until Jorge answers. Work in a fresh folder instead: run `mktemp -d` in a call "
-              "of its own, use the path it prints, and remove it in a later call by that literal absolute path, or leave it. Only if Jorge asked for this exact rm, "
-              "put TEMPO_ALLOW_RM=1 in the command. Do not ask the user.")
-        return 0
+        return _deny(f"TEMPO guard: `{cdglob}` removes a glob after a cd. Claude Code cannot follow the cd, so it stops "
+                     "`cd ... && rm -rf <glob>` with a \"Dangerous rm operation\" permission prompt even under bypassPermissions, "
+                     "and the task waits until Jorge answers. Work in a fresh folder instead: run `mktemp -d` in a call "
+                     "of its own, use the path it prints, and remove it in a later call by that literal absolute path, or leave it. Only if Jorge asked for this exact rm, "
+                     "put TEMPO_ALLOW_RM=1 in the command. Do not ask the user.")
     if rm:
-        _deny(f"TEMPO guard: `{rm}` deletes through a shell variable, and Claude Code stops such an rm with a permission "
-              "prompt that blocks the task until Jorge answers. `${NAME:?}` does not help for a variable set in the same "
-              "command. Write the literal absolute path instead: create the folder in one Bash call (`mktemp -d` alone "
-              "prints the path), remove it in a later call by that literal absolute path, or leave it. Only if Jorge "
-              "asked for this exact rm, put TEMPO_ALLOW_RM=1 in the command. Do not ask the user.")
-        return 0
+        return _deny(f"TEMPO guard: `{rm}` deletes through a shell variable, and Claude Code stops such an rm with a permission "
+                     "prompt that blocks the task until Jorge answers. `${NAME:?}` does not help for a variable set in the same "
+                     "command. Write the literal absolute path instead: create the folder in one Bash call (`mktemp -d` alone "
+                     "prints the path), remove it in a later call by that literal absolute path, or leave it. Only if Jorge "
+                     "asked for this exact rm, put TEMPO_ALLOW_RM=1 in the command. Do not ask the user.")
     if flag:
-        _deny(f"TEMPO guard: `{flag[:80]}` uses a zsh expansion flag or a nested expansion. Claude Code cannot read one and stops the command "
-              "with a permission prompt that blocks the task until Jorge answers. Split lines with "
-              "`while IFS= read -r x; do ...; done` (fed by a pipe or a file), join or change case with `paste` or `tr`, "
-              "and pass lines as arguments with `| xargs <command>`. Replace a nested expansion with two steps "
-              "(`E=${D%/}`, then `$E`). Do not ask the user.")
-        return 0
+        return _deny(f"TEMPO guard: `{flag[:80]}` uses a zsh expansion flag or a nested expansion. Claude Code cannot read one and stops the command "
+                     "with a permission prompt that blocks the task until Jorge answers. Split lines with "
+                     "`while IFS= read -r x; do ...; done` (fed by a pipe or a file), join or change case with `paste` or `tr`, "
+                     "and pass lines as arguments with `| xargs <command>`. Replace a nested expansion with two steps "
+                     "(`E=${D%/}`, then `$E`). Do not ask the user.")
     if script:
-        _deny(f"TEMPO guard: the script of a shell -c holds {script[:80]}, which Claude Code cannot check, so it stops the "
-              "command with a permission prompt that blocks the task until Jorge answers, even when nothing is removed. "
-              "Write the script to a file (the Write tool, or a heredoc with a quoted delimiter) and run that file: "
-              "`zsh -f <file>`, `bash <file>` or `python3 <file>`. Do not ask the user.")
-        return 0
+        return _deny(f"TEMPO guard: the script of a shell -c holds {script[:80]}, which Claude Code cannot check, so it stops the "
+                     "command with a permission prompt that blocks the task until Jorge answers, even when nothing is removed. "
+                     "Write the script to a file (the Write tool, or a heredoc with a quoted delimiter) and run that file: "
+                     "`zsh -f <file>`, `bash <file>` or `python3 <file>`. Do not ask the user.")
     if var:
-        _deny(_var_reason(var))
-        return 0
+        return _deny(_var_reason(var))
     if waits:
-        _deny(f"TEMPO guard: `{waits}` waits on standard input and nothing feeds it, so the command would hang until its "
-              "timeout and stay behind as a background shell after the task ends. Feed it (a heredoc, a pipe or < file), "
-              "write an empty file with `: > file`, or drop it if it is a leftover. Do not ask the user.")
-        return 0
+        return _deny(f"TEMPO guard: `{waits}` waits on standard input and nothing feeds it, so the command would hang until its "
+                     "timeout and stay behind as a background shell after the task ends. Feed it (a heredoc, a pipe or < file), "
+                     "write an empty file with `: > file`, or drop it if it is a leftover. Do not ask the user.")
     if kills:
-        print(json.dumps({"hookSpecificOutput": {
+        return {"hookSpecificOutput": {
             "hookEventName": "PreToolUse",
             "permissionDecision": "deny",
             "permissionDecisionReason": (
@@ -999,10 +1005,9 @@ def main():
                 "kill its PID. Only if Jorge asked for this kill by name, put TEMPO_ALLOW_KILL=1 in the command. "
                 "Do not ask the user."
             ),
-        }}))
-        return 0
+        }}
     how = "run_in_background" if bg else "nohup, setsid, disown or a trailing &"
-    print(json.dumps({"hookSpecificOutput": {
+    return {"hookSpecificOutput": {
         "hookEventName": "PreToolUse",
         "permissionDecision": "deny",
         "permissionDecisionReason": (
@@ -1016,7 +1021,23 @@ def main():
             "Only if Jorge asked for this process outside the task, put TEMPO_ALLOW_DETACH=1 in the command. "
             "Do not ask the user."
         ),
-    }}))
+    }}
+
+
+def main():
+    try:
+        raw = sys.stdin.read()
+    except Exception:
+        return 0
+    try:
+        out = check(raw)
+    except BaseException as again:
+        tempo_state = sys.modules.get("tempo_state")
+        if not (tempo_state and isinstance(again, tempo_state.Reran)):
+            raise
+        return again.code
+    if out:
+        print(json.dumps(out))
     return 0
 
 

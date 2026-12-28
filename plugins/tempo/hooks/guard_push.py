@@ -150,11 +150,15 @@ def uncomment(line, q=None):
     return line, q
 
 
+UNCLOSED = 20
+
+
 def substitutions(text):
     """text with each $(...) outside single quotes replaced by the word $_, and the commands they hold, so
     the words after one stay in the command (`--force-with-lease=b:$(gh ...) origin b`). One whose closing
-    parenthesis cannot be found is left as it is."""
-    out, inner, i, q = [], [], 0, None
+    parenthesis cannot be found is left as it is; after UNCLOSED of those no more are looked for, as each one is a scan
+    to the end and the spawn check waits behind this one (guard_bash.py)."""
+    out, inner, i, q, unclosed = [], [], 0, None, 0
     while i < len(text):
         c = text[i]
         if q == "'":
@@ -167,7 +171,7 @@ def substitutions(text):
             q = c
         elif c == '"':
             q = None if q == '"' else '"'
-        elif c == "$" and text[i + 1:i + 2] == "(":
+        elif c == "$" and text[i + 1:i + 2] == "(" and unclosed < UNCLOSED:
             depth, j, qq = 0, i + 1, None
             while j < len(text):
                 d = text[j]
@@ -190,6 +194,7 @@ def substitutions(text):
                 out.append("$_")
                 i = j + 1
                 continue
+            unclosed += 1
         out.append(c)
         i += 1
     return "".join(out), inner
@@ -359,10 +364,10 @@ def strip_prefixes(words, here):
     return words, env, here, appended, xargs
 
 
-def tempo_bases(raw="", unreadable=None):
+def tempo_bases(raw="", unreadable=None, limit=None):
     """The base branches of the open TEMPO tasks this session runs; None outside a TEMPO session. `raw`: the hook's
-    input, for a run again on a fixed Python. `unreadable`: a list that gets the error of each task whose state cannot
-    be read."""
+    input, for a run again on a fixed Python, which gets `limit` seconds. `unreadable`: a list that gets the error of
+    each task whose state cannot be read."""
     sys.path.insert(0, SCRIPTS)
     import tempo_procs
     import tempo_state
@@ -370,24 +375,26 @@ def tempo_bases(raw="", unreadable=None):
     if not owner:
         return None
     with tempo_state.short_waits():
-        mine = tempo_state.hook_dirs(owner, raw) or []
+        mine = tempo_state.hook_dirs(owner, raw, limit) or []
         read = [tempo_procs.task_status(d, stored=True, unreadable=unreadable) for d in mine]
     states = [s for st, s in read if st not in tempo_procs.ENDED | {"GONE", "UNKNOWN"}]
     return {s.get("base_branch") for s in states} - {None, "NIL"} if states else None
 
 
-def session_bases(raw="", off=None):
+def session_bases(raw="", off=None, broke=None, limit=None):
     """tempo_bases(), or None when the lookup fails: the always-on tempo/ rule still runs. When the store cannot be
     read, or the state of a task, what the guard says of that goes into the list `off`, with whether another task's
-    rules are on all the same."""
+    rules are on all the same. A lookup that crashes goes into the list `broke`."""
     unreadable, bases = [], None
     try:
-        bases = tempo_bases(raw, unreadable)
+        bases = tempo_bases(raw, unreadable, limit)
     except Exception as e:
         unreadable.append(e)
     tempo_state = sys.modules.get("tempo_state")
     if off is not None and unreadable and tempo_state and isinstance(unreadable[0], tempo_state.StoreError):
         off.append((tempo_state.hook_off(unreadable[0]), bases is not None))
+    elif broke is not None and unreadable:
+        broke.append(("push guard's TEMPO-session check", unreadable[0]))
     return bases
 
 
@@ -530,28 +537,30 @@ def bad_pushes(command, cwd, depth=0, gd=None, bases=None, dyn=False):
     return out
 
 
-def main():
+def check(raw, broke=None, limit=None):
+    """What the guard says of the hook's input `raw`: the object to print, or None. `broke`: a list that gets what
+    crashed; the command then goes through. `limit`: the seconds a run again on a fixed Python gets.
+    tempo_state.Reran goes through: that run printed the answer."""
     off = []  # what to say when the store cannot be read
     try:
-        raw = sys.stdin.read()
         data = json.loads(raw)
         command = (data.get("tool_input") or {}).get("command") or ""
         if not re.search(r"\b(push|merge)\b", command):
-            return 0
-        cwd = os.path.realpath(data.get("cwd") or os.getcwd())
-        bad = bad_pushes(command, cwd, bases=functools.cache(functools.partial(session_bases, raw, off)))
+            return None
     except Exception:
-        return 0
-    except BaseException as again:
-        tempo_state = sys.modules.get("tempo_state")
-        if not (tempo_state and isinstance(again, tempo_state.Reran)):
-            raise
-        return again.code
+        return None
+    try:
+        cwd = os.path.realpath(data.get("cwd") or os.getcwd())
+        bad = bad_pushes(command, cwd, bases=functools.cache(functools.partial(session_bases, raw, off, broke, limit)))
+    except Exception as e:
+        if broke is not None:
+            broke.append(("push guard", e))
+        return None
     said, guarded = off[0] if off else ({}, False)
     if bad and guarded:  # another task's rules deny it: nothing to add
         said = {}
     if bad:
-        print(json.dumps({**said, "hookSpecificOutput": {
+        return {**said, "hookSpecificOutput": {
             "hookEventName": "PreToolUse",
             "permissionDecision": "deny",
             "permissionDecisionReason": (
@@ -564,9 +573,24 @@ def main():
                 "branch itself is under tempo/, rename it first (orchestrator 3.12) and push the new name. For anything "
                 "else here, raise HARD-TO-UNDO with the exact command for Jorge to run. Never work around this hook."
             ),
-        }}))
-    elif said:
-        print(json.dumps(said))
+        }}
+    return said or None
+
+
+def main():
+    try:
+        raw = sys.stdin.read()
+    except Exception:
+        return 0
+    try:
+        out = check(raw)
+    except BaseException as again:
+        tempo_state = sys.modules.get("tempo_state")
+        if not (tempo_state and isinstance(again, tempo_state.Reran)):
+            raise
+        return again.code
+    if out:
+        print(json.dumps(out))
     return 0
 
 

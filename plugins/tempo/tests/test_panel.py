@@ -31,7 +31,7 @@ class Packaging(unittest.TestCase):
         self.assertTrue((PLUGIN / "hooks" / hooks["modules"][0]).is_file())
         # the guard hooks stay as they were: the panel adds a module, it replaces nothing
         commands = [h["command"] for group in hooks["hooks"].values() for m in group for h in m["hooks"]]
-        for guard in ("guard_push.py", "guard_spawn.py", "guard_write.py", "check_update.py", "tempo_procs.py"):
+        for guard in ("guard_bash.py", "guard_write.py", "check_update.py", "tempo_procs.py"):
             self.assertTrue(any(guard in c for c in commands), guard)
         manifest = json.loads((PLUGIN / ".claude-plugin" / "plugin.json").read_text(encoding="utf-8"))
         self.assertEqual(manifest["types"], "./types/index.d.ts")
