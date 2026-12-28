@@ -137,6 +137,32 @@ def _links_out(folder):
     return top.name == ".tempo" and Path(os.path.realpath(top)) not in Path(os.path.realpath(folder)).parents
 
 
+def _foreign(folder):
+    """Why nothing of `folder` may be imported, written to or deleted: its old files do not read as TEMPO's. None when
+    they do, and for a file that cannot be read, which holds its folder back where it is read. Where its `.tempo/` or
+    archive is a link that leads outside the checkout, the folder is also called after its task."""
+    folder = Path(os.path.abspath(folder))
+    name, what = next(((n, w) for n, w in (("state.json", ("task", "flow")), (".claim", ("claimed",)))
+                       if not _gone(folder / n)), (None, None))
+    if name == ".claim" and not _gone(folder / "state.md"):
+        return None  # read by its layout, which only TEMPO writes
+    found = name and _File(folder / name)
+    value, why = _json_file(found, dict, "object") if found and found.data is not None else (None, "unread")
+    if why or _bad_path(value):  # held where it is read, by its file
+        return None
+    if not all(isinstance(value.get(k), str) and value[k] for k in what):
+        return f"its {name} is not one TEMPO wrote: nothing there is imported or deleted"
+    top = folder.parent.parent if folder.parent.name == "archive" else folder.parent
+    if name != "state.json" or top.name != ".tempo" \
+            or Path(os.path.realpath(top.parent)) in Path(os.path.realpath(folder.parent)).parents:
+        return None
+    task = value["task"]  # an archive numbers the second folder of a name
+    if folder.name == task or (folder.parent.name == "archive" and re.fullmatch(re.escape(task) + r"-\d+", folder.name)):
+        return None
+    return ("its .tempo/ is a link that leads outside the checkout and it is not called after the task in its "
+            "state.json: nothing there is imported or deleted")
+
+
 def _old_folders(holder):
     """The folders in the checkout's `.tempo/`, archived ones too, whose old files a command has to look at."""
     for top in (holder / ".tempo", holder / ".tempo" / "archive"):
@@ -146,7 +172,8 @@ def _old_folders(holder):
             continue
         for name in names:
             if name != "archive" and _there(top / name) is not False and _tells(top / name) \
-                    and not (_links_out(top / name) and _gone(top / name / tempo_state.MARKER)):  # never taken
+                    and not (_links_out(top / name) and _gone(top / name / tempo_state.MARKER)) \
+                    and not _foreign(top / name):  # never taken
                 yield top / name
 
 
@@ -466,6 +493,19 @@ def _from_state_md(found, name):
     return (None, why) if why else (state, None)
 
 
+def _bad_path(state):
+    """Why a folder field of the state cannot be a path."""
+    if not isinstance(state, dict):
+        return None
+    children = state.get("children")
+    named = [state.get("parent")]
+    if isinstance(children, dict):
+        named += [c.get("folder") for c in children.values() if isinstance(c, dict)]
+    if any(isinstance(x, str) and "\0" in x for x in named):
+        return "it names a folder with a NUL character"
+    return None
+
+
 class _Task:
     """The old files of one task folder, read and parsed."""
 
@@ -501,13 +541,13 @@ class _Task:
             self.source = "state.json"
             self.state, why = _json_file(self.files["state.json"], dict, "object")
             if not why:
-                why = self._paths()
+                why = _bad_path(self.state)
             if why:
                 self.held["state.json"] = why
         elif "state.json" not in self.files and self._take("state.md"):
             self.source = "state.md"
             self.state, why = _from_state_md(self.files["state.md"], self.folder.name)
-            why = why or self._paths()
+            why = why or _bad_path(self.state)
             if why:
                 self.held["state.md"] = why
         if self._take("events.jsonl"):
@@ -534,18 +574,6 @@ class _Task:
             for name in self.files:
                 if name not in LOCKS:
                     self.held[name] = "the folder holds no state"
-
-    def _paths(self):
-        """Why a folder field of the state cannot be a path."""
-        if not isinstance(self.state, dict):
-            return None
-        children = self.state.get("children")
-        named = [self.state.get("parent")]
-        if isinstance(children, dict):
-            named += [c.get("folder") for c in children.values() if isinstance(c, dict)]
-        if any(isinstance(x, str) and "\0" in x for x in named):
-            return "it names a folder with a NUL character"
-        return None
 
     def mtime(self, name):
         return self.files[name].mtime
@@ -951,6 +979,7 @@ class _World:
         self.machines = set()  # folders that are, or may be, the machine's own tasks, under TEMPO_CACHE
         self.skip = set()  # the real paths --skip names
         self.gone = {}  # folder -> why it is not there
+        self.refused = {}  # real path -> (a folder that is there and is never taken, why)
         self.claim_locks = []
         self.looked = set()  # the real paths of the checkouts whose whole `.tempo/` was looked at
         self.cache = {}  # group of the cache -> [(file, its records or None, why none)]
@@ -1151,7 +1180,7 @@ def _scan(checkouts, skip):
             _read_group(world, group, CACHE_GROUPS[group], unread)
 
     queue += named
-    refused = {}  # real path -> (a folder a link leads to that is not taken, why)
+    refused = world.refused
     while queue:
         linked = len(queue[0]) > 2
         text, told = queue.pop(0)[:2]
@@ -1165,11 +1194,15 @@ def _scan(checkouts, skip):
         real = os.path.realpath(folder)
         why = None
         if _links_out(folder) and not told:  # a record or session of this machine that names it vouches for it
-            why = "it is a link that leads out of its .tempo/: nothing there is imported or deleted"
+            why = ("it is a link that leads out of its .tempo/: nothing there is imported or deleted; to import it, put "
+                   "the folder itself in .tempo/")
         elif linked and not _may_follow(folder):
             why = "a parent or child link names it and is not followed: it is no TEMPO task folder directly in a .tempo/"
+        why = why or _foreign(folder)
         if why and not _why_gone(folder) and holds_old(folder):
             refused[real] = (folder, why)  # not `seen`: a record or a checkout may still name its real path
+            if told:  # a record or session names it: the rest of its checkout is looked at all the same
+                beside(tempo_state._place(folder)[0])
             continue
         if real in seen:
             if told and folder in world.gone:
@@ -1202,8 +1235,12 @@ def _scan(checkouts, skip):
         world.tasks.append(_Task(folder, skip))
     world.tasks.sort(key=lambda t: str(t.folder))
     world.looked = {os.path.realpath(h) for h in scanned}
-    world.lines += [f"SKIPPED: {_shown(folder)}: {why}" for real, (folder, why) in sorted(refused.items())
-                    if real not in seen]
+    for real in seen & refused.keys():  # taken by another name
+        del refused[real]
+    world.lines += [f"SKIPPED: {_shown(folder)}: {why}" for _, (folder, why) in sorted(refused.items())]
+    # what names a refused folder stays, as for one that may not be entered
+    world.kept.update(str(r.path) for r in world.records if os.path.realpath(r.value["dir"]) in refused)
+    world.kept.update(str(x.path) for x in world.sessions if refused.keys() & set(map(os.path.realpath, x.value)))
     gone = set()  # the real paths of the folders that are not there, which records or sessions name
     for folder, (why, told) in sorted(world.gone.items()):
         if told:
@@ -2370,6 +2407,15 @@ def _store(**limit):
     return tempo_db.open_backend(tempo_db.location(), **limit)
 
 
+def refused(folder):
+    """Why no import ever takes the task folder `folder`, None when one may."""
+    with _store().read() as db:
+        checkouts = _checkouts(db)
+    with _naming(folder):
+        found = _scan(checkouts, set()).refused.get(os.path.realpath(folder))
+    return found and found[1]
+
+
 def waiting(group, where=None):
     """The number of old files of a group that wait for its import: 0 once the group is marked imported, and for a group
     this version has no import for. One of them per task folder's file, record and session file, and one per place that
@@ -2523,6 +2569,8 @@ def _import_open(where, checkouts, open_groups):
     world, lines = look(), []
     if any(has(world, g) or (g not in CACHE_GROUPS and world.bad) for g in open_groups):
         lines, world = run(open_groups, where=where), look()
+    else:  # nothing to import, and a folder that is never taken is still named
+        lines = [f"SKIPPED: {_shown(folder)}: {why}" for _, (folder, why) in sorted(world.refused.items())]
     # no store is made for this: a command that only reads, or is refused, writes nothing
     empty = [g for g in open_groups if not has(world, g)]
     if empty and os.path.exists(tempo_db.location()["location"]):
@@ -2745,8 +2793,14 @@ def old_files_warning(scan=True, once=False):
     except StoreError:  # which sessions run cannot be told: the line says to close them all
         waits = []
     close = f"close the session with pid {', '.join(waits)}" if waits else "close the sessions of the older TEMPO"
+    # a checkout the store's rows and the records do not lead to is looked at only by a command that runs in it
+    named = [r.value["dir"] for r in world.records] + [x for s in world.sessions for x in s.value]
+    reached = {os.path.realpath(h) for h in [*checkouts, *filter(None, map(_checkout_of, named))]}
+    only = sorted({str(t.holder) for t in world.tasks for f in t.files.values()
+                   if f.path in found and os.path.realpath(t.holder) not in reached}) if not _scoped() else []
+    where = f" in {' and in '.join(map(_shown, only))}" if only else ""
     if once and _usage_file() in later:
         with contextlib.suppress(OSError):
             _note_warned()
     return (f"WARN: OLD FILES: {len(found)} old files were written after the import, the first {_shown(found[0])}: "
-            f"{close}, then run {_command()}")
+            f"{close}, then{where} run {_command()}")

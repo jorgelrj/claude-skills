@@ -330,6 +330,32 @@ class Tasks(Case):
             self.assertFalse((folder / ".task").exists(), folder)
             self.assertTrue(any(x.startswith(f"SKIPPED: {entry}: ") and "link" in x for x in lines), lines)
 
+    def test_a_folder_that_is_not_tempos_is_left_wherever_it_is_listed(self):
+        cache = self.repo / ".tempo" / "cache"  # listed in a real .tempo/
+        self.write(cache / "state.json", {"name": "not TEMPO's"})
+        self.write(cache / "events.jsonl", '{"a": 1}\n')
+        clone = self.checkout("projects/clone")  # its .tempo is a link to the folder it lies in
+        os.symlink("..", clone / ".tempo")
+        foreign = clone.parent / "otherapp"
+        self.write(foreign / "state.json", {"name": "not TEMPO's"})
+        self.write(foreign / "events.jsonl", '{"a": 1}\n')
+        renamed = clone.parent / "copy"  # TEMPO's fields, in a folder that is not called after its task
+        self.old(renamed, registered=False)
+        self.write(renamed / "state.json", state("T-001"))
+        self.old(clone.parent / "T-002", registered=False)
+        again = self.old(clone.parent / "archive" / "T-000-2", registered=False)  # as a second archive names it
+        self.write(again / "state.json", state("T-000"))
+        before = self.files(cache, foreign, renamed)
+        os.chdir(clone)
+        lines = self.run_import()
+        os.chdir(self.repo)
+        lines += self.run_import()
+        self.assertEqual(self.files(cache, foreign, renamed), before, lines)
+        for folder in (cache, clone / ".tempo" / "otherapp", clone / ".tempo" / "copy"):
+            self.assertTrue(any(x.startswith(f"SKIPPED: {folder}: ") for x in lines), (folder, lines))
+        self.assertEqual(sorted(r["folder"] for r in self.rows("tasks")),
+                         [".tempo/T-002", ".tempo/archive/T-000-2"], lines)
+
     def test_no_run_takes_what_a_link_did_not_name_from_its_checkout(self):
         api = self.checkout("api")
         child = self.old(api / ".tempo" / "T-002", registered=False)
@@ -362,6 +388,35 @@ class Tasks(Case):
         self.assertIn("IMPORTED: 1 task", lines, (lines, warning))
         self.assertIsNone(warning)
         self.assertEqual(self.read(beside)["task"], "T-003")
+
+    def test_the_warning_names_the_folder_in_which_a_repaired_file_is_imported(self):
+        api = self.checkout("api")
+        self.old(api / ".tempo" / "T-001")
+        broken = self.write(api / ".tempo" / "T-002" / "state.json", "{")
+        os.chdir(self.repo)
+        self.assertIn("IMPORTED: 1 task", self.run_import())
+        self.write(broken, state("T-002"))
+        with tempo_import._naming(api / ".tempo" / "T-001"):
+            warning = tempo_import.old_files_warning()
+        self.assertIn(f"then in {api} run ", warning or "")
+        os.chdir(api)
+        self.assertIn("IMPORTED: 1 task", self.run_import())
+
+    def test_a_linked_task_folder_with_no_record_is_named_and_sends_nowhere(self):
+        kept = self.old(self.tmp / "disk" / "T-001", registered=False)
+        self.task.parent.mkdir()
+        os.symlink(kept, self.task)
+        os.chdir(self.repo)
+        lines, _ = tempo_import.start(self.task, list(tempo_import.GROUPS))
+        self.assertTrue(any(x.startswith(f"SKIPPED: {self.task}: ") and "folder itself" in x for x in lines), lines)
+        with self.assertRaises(tempo_state.NotImported) as raised:
+            self.read()
+        self.assertNotIn("import-files", str(raised.exception))
+        self.assertIn("folder itself", str(raised.exception))
+        unreadable = []
+        tempo_state.tasks(self.repo, unreadable=unreadable)
+        self.assertEqual([("import-files" in str(e), "folder itself" in str(e)) for _, e in unreadable],
+                         [(False, True)])
 
     def test_a_checkout_no_record_names_is_found_from_inside_it(self):
         self.old(registered=False)

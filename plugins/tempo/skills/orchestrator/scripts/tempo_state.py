@@ -1885,7 +1885,7 @@ def _require_import(folder=None):
     else:
         where = folder if tempo_import.holds_task(folder) else None
     if where:
-        raise _not_imported(where)
+        raise _not_imported(where) if folder is None else _folder_not_imported(folder)
 
 
 def require_import(*groups):
@@ -1917,6 +1917,14 @@ def not_imported_exit(run):
 def _not_imported(where):
     import tempo_import
     return NotImported(f"{where}: run {tempo_import._command()}")
+
+
+def _folder_not_imported(folder):
+    """NotImported for a folder with old files that the store does not know. One that no import takes is given its
+    reason and no command."""
+    import tempo_import
+    why = tempo_import.refused(folder)
+    return NotImported(f"{folder}: {why}") if why else _not_imported(folder)
 
 
 def _there(path, folder=True):
@@ -2809,7 +2817,7 @@ def _unknown_old(only):
                     continue  # it names a task: that one moved here, or this is a copy of its folder
             except _Closed:
                 pass
-            out[p] = _not_imported(p)
+            out[p] = _folder_not_imported(p)
     return list(out.items())
 
 
