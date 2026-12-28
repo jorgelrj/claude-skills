@@ -145,6 +145,7 @@ class Lock(Base):
 class Counters(Base):
     def test_a_qa_report_raises_the_counter_and_prints_the_limit_line(self):
         self.init("--qa-limit", "2")
+        state_seed.seed_task(self.d.parent, self.d.name, {**self.json(), "stage": "QA"})
         out = self.state("log", "QA", "qa-r1.md", "FAIL")
         self.assertEqual((self.json()["counters"]["qa"], out.count("\n")), (1, 1), out)
         out = self.state("log", "QA", "qa-r2.md", "FAIL")  # a FAIL at the limit: said, and still exit 0 (3.11)
