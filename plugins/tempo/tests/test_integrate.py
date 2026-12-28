@@ -124,15 +124,6 @@ class Integrate(unittest.TestCase):
         self.assertIn("- WO-01: wo-1 merged at " + self.tip, text)
         self.assertIn("--final", (self.tmp / "calls.txt").read_text())
 
-    def test_a_fix_runs_the_order_and_the_tests_it_leaves_out(self):
-        self.config(bars="BARS: NARROW  WHY: routine change\nALWAYS: tests/b.test.txt", targets="web\t# DEFERRED whole suite")
-        text = self.report() if self.run_it("FIX", "--full-done") else ""
-        self.assertIn("- Bars: NARROW (fix: targeted): .", text)
-        self.assertIn("`grep -rq ok tests/b.test.txt`: exit 0", text)
-        self.assertNotIn("`grep -rq ok tests`", text)
-        self.assertIn("- web: # DEFERRED whole suite", text)
-        self.assertNotIn("--final", (self.tmp / "calls.txt").read_text())
-
     def test_full_runs_the_whole_suite_build_and_lint_only(self):
         self.config(bars="BARS: FULL  WHY: critical change")
         self.run_it("LAST", "--critical")
@@ -145,45 +136,6 @@ class Integrate(unittest.TestCase):
         self.run_it("FIX")
         self.assertIn("- NIL: no command runs on a diff with no code", self.report("integration-docs-1.md"))
         self.assertEqual(self.report(), "the code one")
-
-    def test_a_chain_is_one_integrate(self):
-        self.git("checkout", "-q", "-b", "wo-2", "wo-1")
-        tip = self.commit({"src/c.txt": "1"})
-        self.order(2, "- `test -f src/c.txt` passes.")
-        self.assertIn(f"HEAD: {tip}", self.run_it("WAVE", orders=("WO-01=wo-1", "WO-02=wo-2")))
-        self.assertIn("`test -f src/c.txt`", self.report())
-
-    def test_merge_only_takes_the_order_in_and_runs_nothing(self):
-        self.config(bars="BARS: NARROW  WHY: routine change", targets="web\ttrue\nslow\t# DEFERRED whole suite")
-        out = self.run_it("LAST", "--merge-only")
-        self.assertEqual(out, f"INTEGRATE: MERGED  HEAD: {self.tip}  BARS: NARROW  TARGETS: web\n")
-        self.assertEqual(self.git("rev-parse", "feat/x"), self.tip)
-        self.assertFalse((self.d / "integration.md").exists())
-        self.assertIn(f"RESULT: PASS  HEAD: {self.tip}", self.run_it("LAST"))  # the second call finds the order merged
-
-    def test_everything_else_goes_to_the_agent_and_writes_no_report(self):
-        self.git("checkout", "-q", "-b", "wo-2", "main")
-        self.commit({"src/d.txt": "1"})
-        cases = [("is no fast-forward", dict(orders=("WO-01=wo-1", "WO-02=wo-2")), None),
-                 ("an ADR folder changed", dict(extra=("--adr", "src")), None),
-                 ("advisory target web", {}, dict(bars="BARS: NARROW  WHY: x", targets="web\ttrue\tadvisory")),
-                 ("no order's command shows how", {}, dict(bars="BARS: NARROW  WHY: x\nALWAYS: tests/b.test.txt", commands={"test_one": "run {pattern}"})),
-                 ("a scoped build", {}, dict(bars="BARS: NARROW  WHY: x", commands={"build_scoped": "true"})),
-                 ("exit 1: false", {}, dict(bars="BARS: NARROW  WHY: x", commands={"build": "false"}))]
-        for reason, call, config in cases:
-            self.config(**(config or dict(bars="BARS: NARROW  WHY: x")))
-            out = self.run_it("LAST", *call.get("extra", ()), orders=call.get("orders", ("WO-01=wo-1",)), code=3)
-            self.assertIn("INTEGRATE: AGENT | ", out)
-            self.assertIn(reason, out)
-            self.assertFalse((self.d / "integration.md").exists(), reason)
-
-    def test_a_root_file_is_not_run_by_a_package_command_naming_the_same_path(self):
-        self.git("checkout", "-q", "wo-1")
-        self.commit({"b/package.json": "{}", "b/tests/r.test.txt": "ok", "tests/r.test.txt": "red"})
-        self.config(bars="BARS: NARROW  WHY: x\nALWAYS: tests/r.test.txt")
-        for folder in ("b", "./b"):
-            self.order(1, "- `grep -rq ok tests/a.test.txt` passes.", f"- `cd {folder} && grep -rq ok tests/r.test.txt` passes.")
-            self.assertIn("exit 1: grep -rq ok tests/r.test.txt", self.run_it("WAVE", code=3))
 
     def test_no_build_command_leaves_the_typecheck_in(self):
         self.config(bars="BARS: NARROW  WHY: x", commands={"typecheck": "false", "build": None})

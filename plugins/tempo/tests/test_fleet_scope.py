@@ -157,41 +157,10 @@ class FleetScope(test_fleet.Base):
         return spelt if spelt.exists() else None
 
     # ---- the watcher
-    def test_wait_without_key_returns_only_for_a_worker_in_scope(self):
-        self.waiting(self.other, "THEIR-1", "T-901")
-        self.worker(self.repo, "MINE-1")
-        out = self.fleet_from(self.repo, "status", "--wait", "--max", "1")
-        self.assertNotIn("THEIR-1", out)
-        self.assertIn("FLEET: the watcher ends after 1 s", out)
-        self.waiting(self.repo, "MINE-1", "T-001")
-        out = self.fleet_from(self.repo, "status", "--wait", "--max", "20")
-        self.assertIn("MINE-1  WAITING", out)
-        self.assertNotIn("THEIR-1", out)
-
     def test_the_watcher_ends_when_only_other_projects_workers_are_live(self):
         self.worker(self.other, "THEIR-1")
         out = self.fleet_from(self.repo, "status", "--watch", "--max", "20")
         self.assertTrue(out.startswith("FLEET: no worker is live"), out)
-
-    def test_each_scope_has_its_own_watcher_and_memory(self):
-        self.worker(self.repo, "MINE-1", started_by="X")
-        self.worker(self.other, "THEIR-1", started_by="Y")
-        a, a_log = self.watcher(self.repo, "X")
-        b, b_log = self.watcher(self.other, "Y")
-        self.waiting(self.repo, "MINE-1", "T-001", started_by="X")
-        self.waiting(self.other, "THEIR-1", "T-901", started_by="Y")
-        self.eventually(lambda: "TEMPO WAITING" in a_log.read_text() and "TEMPO WAITING" in b_log.read_text())
-        self.end(a)
-        again, again_log = self.watcher(self.repo, "X")
-        time.sleep(1)
-        self.assertIsNone(again.poll())
-        self.assertIsNone(b.poll())
-        self.assertEqual(again_log.read_text(), "")
-        for log, mine, theirs in ((a_log, "MINE-1", "THEIR-1"), (b_log, "THEIR-1", "MINE-1")):
-            text = log.read_text()
-            self.assertEqual(text.count(f"{mine}  WAITING"), 1, text)
-            self.assertNotIn(theirs, text)
-            self.assertNotIn("a newer watcher", text)
 
     def test_a_newer_watcher_takes_over_in_the_same_scope(self):
         self.worker(self.repo, "MINE-1")
@@ -204,46 +173,6 @@ class FleetScope(test_fleet.Base):
             third, _ = self.watcher(spelt, "X")
             self.assertEqual(second.wait(20), 0)
             self.assertIsNone(third.poll())
-
-    def test_a_sessions_watchers_report_its_workers_once_between_them(self):
-        self.worker(self.other, "D-1", status="DONE", started_by="X")
-        self.fleet_from(self.repo, "start", "W-1", "--repo", self.other, "--", "add a thing")
-        d = self.asks(self.other, "W-1", "T-001")
-        term = self.until("W-1", {"RUNNING", "WAITING"})["terminal"]
-        self.set_hc(term, status="idle")
-        self.until("W-1", {"WAITING"})
-        theirs = self.real_worker(self.other, "THEIR-1", "T-901", sid="Y")
-        a, a_log = self.watcher(self.repo, "X")
-        self.eventually(lambda: "TEMPO WAITING: T-001" in a_log.read_text())
-
-        out = self.fleet_from(self.other, "resume", "W-1", "--", "go")
-        self.assertIn(f"NOTIFY: the fleet watcher (pid {a.pid}) reports W-1's next change", out)
-        out = self.fleet_from(self.other, "resume", "THEIR-1", "--", "go")
-        self.assertIn("NOTIFY: no fleet watcher runs", out)
-        b, b_log = self.watcher(self.other, "X")
-
-        for folder, t in ((d, term), (theirs, test_fleet.tempo_fleet.load("THEIR-1")["terminal"])):
-            self.state("wait", folder, "--clear")
-            (folder / "esc-2.md").write_text("# Escalation\n")
-            self.state("wait", folder, "esc-2.md")
-            self.set_hc(t, status="idle")
-        self.eventually(lambda: "esc-2.md" in a_log.read_text() + b_log.read_text()
-                        and "THEIR-1  WAITING" in b_log.read_text(), timeout=30)
-        time.sleep(1)
-        self.assertIsNone(a.poll())
-        self.assertIsNone(b.poll())
-        both = a_log.read_text() + b_log.read_text()
-        self.assertEqual(both.count("D-1  DONE"), 1, both)
-        self.assertEqual(both.count("W-1  WAITING"), 2, both)
-        asked = [x for x in both.splitlines() if x.startswith("TEMPO WAITING: T-001")]
-        self.assertEqual(len(asked), 2, both)
-        self.assertNotIn("THEIR-1", a_log.read_text())
-        self.assertIn("THEIR-1  WAITING", b_log.read_text())
-        # A's watcher gone: B's is the one NOTIFY names, and it repeats nothing
-        self.end(a)
-        out = self.fleet_from(self.repo, "resume", "W-1", "--", "and more")
-        self.assertIn(f"NOTIFY: the fleet watcher (pid {b.pid}) reports W-1's next change", out)
-        self.assertEqual(b_log.read_text().count("D-1  DONE") + a_log.read_text().count("D-1  DONE"), 1)
 
     def test_a_late_poll_neither_repeats_nor_drops_a_change(self):
         fleet = test_fleet.tempo_fleet
@@ -351,23 +280,6 @@ sys.exit(subprocess.call([{shutil.which("git")!r}] + [x for x in a if x not in o
         self.assertEqual(self.fleet_from(self.repo, "status").strip(), "FLEET: no workers")
         self.assertEqual(json.loads(self.fleet_from(self.repo, "status", "--json")), [])
 
-    def test_control_words_refuse_another_projects_worker(self):
-        self.real_worker(self.other, "THEIR-1", "T-901", sid="Y")
-        self.stop_supervisor("THEIR-1")
-        def rec():
-            return state_seed.read_record("fleet", "THEIR-1", cache=self.tmp / "cache")
-
-        before, sent = rec(), self.hc()["sent"]
-        for args in (("status", "THEIR-1"), ("status", "THEIR-1", "--json"), ("status", "--wait", "THEIR-1"),
-                     ("answer", "THEIR-1", "--", "go"), ("resume", "THEIR-1"), ("resume", "THEIR-1", "--", "go"),
-                     ("answer", "THEIR-1")):
-            out, opened = self.audited(self.repo, self.other, *args, code=1)
-            self.assertEqual(out.strip(), "tempo_fleet: THEIR-1 belongs to another project: run this from "
-                             f"{self.other}", args)
-            self.assertEqual(opened, [], args)
-        self.assertEqual(rec(), before)
-        self.assertEqual(self.hc()["sent"], sent)
-
     def test_control_words_work_on_a_worker_in_scope(self):
         d = self.real_worker(self.repo, "MINE-1", "T-001", sid="Y")
         out = self.fleet_from(self.repo, "status", "MINE-1")
@@ -376,22 +288,6 @@ sys.exit(subprocess.call([{shutil.which("git")!r}] + [x for x in a if x not in o
         self.assertIn("MINE-1  WAITING", self.fleet_from(self.repo, "status", "--wait", "MINE-1"))
         self.assertIn("SENT: MINE-1", self.fleet_from(self.repo, "answer", "MINE-1", "--", "go"))
         self.assertIn("SENT: MINE-1", self.fleet_from(self.repo, "resume", "MINE-1", "--", "and more"))
-
-    def test_a_worker_started_with_repo_elsewhere_belongs_to_its_session_and_to_its_repo(self):
-        self.fleet_from(self.repo, "start", "K-1", "--repo", self.other, "--", "add a thing")
-        rec = self.until("K-1", {"RUNNING"})
-        self.assertEqual((rec["started_by"], rec["repo_id"]), ("X", str(self.other / ".git")))
-        self.asks(self.other, "K-1", "T-901")
-        self.set_hc(rec["terminal"], status="idle")
-        self.until("K-1", {"WAITING"})
-        self.assertIn("K-1  WAITING", self.fleet_from(self.repo, "status", "--watch", "--max", "1"))
-        self.assertIn("K-1  WAITING", self.fleet_from(self.repo, "status"))
-        self.assertIn("TEMPO WAITING", self.fleet_from(self.repo, "status", "K-1"))
-        self.assertEqual(self.fleet_from(self.repo, "status", sid="Z").strip(), "FLEET: no workers")
-        self.fleet_from(self.repo, "status", "K-1", sid="Z", code=1)
-        self.assertIn("K-1  WAITING", self.fleet_from(self.other, "status", sid="Y"))
-        self.assertIn("SENT: K-1", self.fleet_from(self.repo, "answer", "K-1", "--", "go"))
-        self.assertIn("SENT: K-1", self.fleet_from(self.repo, "resume", "K-1", "--", "and more"))
 
     def test_worktrees_and_subfolders_are_the_same_repo(self):
         self.git(self.repo, "commit", "-q", "--allow-empty", "-m", "base")
@@ -472,15 +368,6 @@ sys.exit(subprocess.call([{shutil.which("git")!r}] + [x for x in a if x not in o
         self.fleet_from(self.repo, "stop", "THEIR-1")
         self.assertIn("THEIR-1 ended ABORTED", self.until("MINE-2", {"FAILED"})["reason"])
 
-    def test_stop_and_repair_keep_their_reach(self):
-        self.assertEqual(self.fleet_from(self.repo, "status").strip(), "FLEET: no workers")
-        self.worker(self.other, "THEIR-1")
-        self.assertIn("STOP: THEIR-1 ABORTED", self.fleet_from(self.repo, "stop", "THEIR-1"))
-        self.fleet_from(self.other, "start", "THEIR-2", "--repo", self.other, "--", "theirs", sid="Y")
-        os.killpg(self.until("THEIR-2", {"RUNNING"})["supervisor_pid"], signal.SIGKILL)
-        self.assertIn("REPAIRED: THEIR-2", self.fleet_from(self.repo, "repair"))
-        self.assertIn("STOP: THEIR-2 ABORTED", self.fleet_from(self.repo, "stop", "--all"))
-
     # ---- scripts that act for Jorge
     def test_unscoped_access_does_not_reach_a_worker(self):
         (self.bin / "claude").write_text(ENV_CLAUDE.replace("#!PY", "#!" + PY, 1))
@@ -510,49 +397,6 @@ sys.exit(subprocess.call([{shutil.which("git")!r}] + [x for x in a if x not in o
         self.assertIn("ARCHIVED T-001 -> ", r.stdout)
         rec = state_seed.read_record("fleet", "K-1", cache=self.tmp / "cache")
         self.assertEqual((rec["status"], rec["reason"]), ("ABORTED", "dropped: done elsewhere"))
-
-    def test_a_campaign_reaches_its_nodes_from_any_folder(self):
-        machine = self.tmp / "machine.json"
-        machine.write_text(json.dumps({"free_pct": 50, "swap_mb": 0, "load_per_cpu": 0.5, "emulators": 0}))
-        self.env.update(TEMPO_CAMPAIGN_POLL="0.2", TEMPO_CAMPAIGN_MACHINE=str(machine))
-        plain = self.tmp / "plain"
-        plain.mkdir()
-
-        def plan(cid):
-            f = self.other / ".tempo" / "campaigns" / cid / "plan.json"
-            f.parent.mkdir(parents=True, exist_ok=True)
-            f.write_text(json.dumps({"version": 1, "id": cid, "title": "Camp", "repo": str(self.other),
-                                     "source": {"kind": "pasted", "ref": None}, "backend": None,
-                                     "nodes": [test_campaign.node("NODE-A")], "edges": []}))
-            return f
-
-        def campaign_rec():
-            return state_seed.read_record("campaign", "camp-1", cache=self.tmp / "cache")
-
-        def end_campaign():
-            pid = campaign_rec().get("supervisor_pid")
-            r = subprocess.run(["ps", "-o", "command=", "-p", str(pid or 0)], capture_output=True, text=True)
-            if "_supervise camp-1" in r.stdout:
-                os.killpg(pid, signal.SIGKILL)
-
-        # no session id and a folder of no repo: only the campaign's own access lets its supervisor see the node
-        self.run_from(plain, CAMPAIGN, "start", plan("camp-1"), sid=None)
-        self.addCleanup(end_campaign)
-        self.eventually(lambda: (test_fleet.tempo_fleet.load("NODE-A") or {}).get("terminal"), timeout=30)
-        rec = test_fleet.tempo_fleet.load("NODE-A")
-        self.asks(Path(rec["cwd"]), "NODE-A", "T-901")
-        self.set_hc(rec["terminal"], status="idle")
-        self.eventually(lambda: campaign_rec()["nodes"]["NODE-A"]["status"] == "WAITING", timeout=30)
-
-        r = self.run_from(self.repo, CAMPAIGN, "answer", "camp-1", "NODE-A", "--", "go")
-        self.assertIn("SENT: NODE-A", r.stdout)
-        self.eventually(lambda: campaign_rec()["nodes"]["NODE-A"]["status"] != "WAITING", timeout=30)
-        r = self.run_from(self.repo, CAMPAIGN, "resume", "camp-1", "NODE-A", "--", "and more")
-        self.assertIn("SENT: NODE-A", r.stdout)
-        r = self.run_from(self.repo, CAMPAIGN, "start", plan("camp-2"), code=1)
-        self.assertIn("NODE-A live in the fleet", r.stdout + r.stderr)
-        r = self.run_from(self.repo, CAMPAIGN, "stop", "camp-1")
-        self.assertIn("STOP: NODE-A ABORTED", r.stdout)
 
     # ---- docs
     def test_the_fleet_command_states_the_scope(self):

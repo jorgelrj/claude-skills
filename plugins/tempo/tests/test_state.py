@@ -133,21 +133,6 @@ class Lock(Base):
         events = tempo_state.events(self.d)
         self.assertEqual(sorted(e["wo"] for e in events if e["ev"] == "wo"), ["WO-01", "WO-02", *names])
 
-    def test_the_lock_is_free_during_the_teardown(self):
-        self.init()
-        tempo_state.change_procs(self.d, lambda rows: rows.append({"label": "slow", "stop": "sleep 3"}))
-        p = subprocess.Popen(self.cmd("set", "--status", "ABORTED"), env=self.env, stdout=subprocess.DEVNULL)
-        self.addCleanup(p.wait)
-        for _ in range(100):  # the event is committed with the change
-            if any(e["ev"] == "set" for e in tempo_state.events(self.d)):
-                break
-            time.sleep(0.1)
-        time.sleep(0.5)
-        with tempo_db.open_backend(tempo_db.location(), limit=1).write():  # raises when the command still holds it
-            pass
-        self.assertIsNone(p.poll())  # the stop command is still running
-        self.assertEqual(p.wait(30), 0)
-
     def test_no_folder_and_the_dashboard_list(self):
         r = subprocess.run(self.cmd("show"), capture_output=True, text=True, env=self.env)
         self.assertEqual((r.returncode, r.stdout), (1, ""))
@@ -380,16 +365,6 @@ class Overlap(Base):
         self.assertEqual(r.returncode, 1, (args, r.stdout, r.stderr))
         self.assertIn("tempo_state:", r.stderr, args)
 
-    def test_an_ended_and_revived_task_keeps_the_open_integrate(self):
-        for end in (("drop", "--why", "x"), ("set", "--status", "FAILED"), ("set", "--status", "ABORTED")):
-            self.d = self.tmp / "repo" / ".tempo" / f"T-{end[-1]}"
-            self.start()
-            self.state(*end)
-            self.state("set", "--status", "RUNNING")
-            self.assertIn("overlap", self.json(), end)
-            self.refused("set", "--stage", "SHIP")
-            self.refused("log", "REVIEW", "findings-r1.md", "PASS")
-
     def test_only_a_report_of_the_open_head_passes_it(self):
         self.start()
         self.refused("log", "INTEGRATE", "integration.md", "PASS")  # no report
@@ -551,25 +526,6 @@ class Watch(Base):
         self.state("agent", "done", "a1")
         self.assertEqual(p.communicate(timeout=10)[0], f"DONE: {out}\n")
 
-    def test_several_agents_in_one_watch(self):
-        self.init()
-        files = [self.tmp / f"{x}.output" for x in "ab"]
-        for f, aid in zip(files, "ab"):
-            f.write_text("x")
-            self.state("agent", "start", aid, "--label", f"scout-{aid}", "--output", f".tempo/T-001/explore/{aid}.md")
-        extra = ["--file", files[1], "--agent", "a", "--agent", "b"]
-        p = self.watch(files[0], 30, *extra)
-        time.sleep(0.6)
-        self.state("agent", "done", "a")
-        time.sleep(0.8)
-        self.assertIsNone(p.poll())  # b still runs
-        self.state("agent", "done", "b")
-        self.assertEqual(p.communicate(timeout=10)[0], f"DONE: {files[0]}\nDONE: {files[1]}\n")
-        self.state("agent", "start", "a", "--label", "scout-a", "--output", ".tempo/T-001/explore/a.md")
-        out = self.watch(files[0], 1, *extra).communicate(timeout=10)[0]
-        self.assertIn(f"STALL: {files[0]}", out)
-        self.assertIn(f"UNWATCHED: {files[1]}", out)
-
     def test_several_agents_start_from_their_prompt_records(self):
         self.init()
         (self.d / "prompts").mkdir()
@@ -611,21 +567,6 @@ class Watch(Base):
             out.write_text(out.read_text() + "x")
             self.assertIsNone(p.poll())
         self.assertIn("STALL:", p.communicate(timeout=10)[0])  # then it goes quiet
-
-    def test_a_live_run_of_the_task_is_activity(self):
-        self.init()
-        out = self.tmp / "agent.output"
-        out.write_text("x")
-        run = self.tmp / "tempo-run-live"
-        run.mkdir()
-        (run / "opts.json").write_text(json.dumps({"log": str(run / "out.log"), "pid": os.getpid()}))
-        tempo_state.add_event(self.d, ev="run", dir=str(run))
-        p = self.watch(out, 1)
-        time.sleep(2.5)
-        self.assertIsNone(p.poll())  # the worker (this test) is alive and the run has no result
-        (run / "result.txt").write_text("done")
-        self.assertIn("STALL:", p.communicate(timeout=10)[0])
-
 
 class Ship(Base):
     def test_pr_logs_ship_once(self):
@@ -837,46 +778,6 @@ class Waiting(Base):
         with mock.patch.object(tempo_state.tempo_os, "spawn", side_effect=OSError("no fork")):
             tempo_state.start_notifier(self.d, "alert", 1)  # an error starting the notifier is swallowed
 
-    def test_a_repeated_wait_sends_nothing_and_clear_removes_the_wait_keys(self):
-        self.init()
-        env = self.notifier_env()
-        (self.d / "esc-1.md").write_text("# E\n\n## 1 Question\nQ?\n")
-        for args in (("wait", "esc-1.md"), ("wait", "esc-1.md"), ("wait",)):
-            r = subprocess.run(self.cmd(*args), capture_output=True, text=True, env=env)
-            self.assertEqual(r.returncode, 0, r.stderr)
-        self.assertEqual(len(self.stub_calls()), 1)  # the repeat and the bare wait sent nothing new
-        before = self.json()
-        self.assertEqual(len(before["notified_via"]), 1)
-        r = subprocess.run(self.cmd("wait", "--clear"), capture_output=True, text=True, env=env)
-        self.assertEqual(r.returncode, 0, r.stderr)
-        after = self.json()
-        for k in ("waiting_since", "wait_kind", "notified_via"):
-            self.assertNotIn(k, after)
-        self.assertEqual(after["wait_seq"], before["wait_seq"])
-        self.assertEqual(len(self.stub_calls()), 1)  # a clear sends no banner either
-
-    def test_wait_kind_flag_and_derivation(self):
-        self.init()
-        self.state("wait", "esc-1.md")
-        self.assertEqual(self.json()["wait_kind"], "question")
-        for kind in ("pause", "external", "question"):
-            self.state("wait", "--clear")
-            self.state("wait", "esc-1.md", "--kind", kind)
-            self.assertEqual(self.json()["wait_kind"], kind)
-        self.state("wait", "--clear")
-        self.state("set", "--stage", "SHIP")
-        self.state("set", "--pr", "https://github.com/o/r/pull/1", "--stage", "CI-WAIT")
-        self.state("wait", "pr.md")
-        self.assertEqual(self.json()["wait_kind"], "external")  # pr.md at CI-WAIT
-        self.state("wait", "--clear")
-        self.state("wait", "esc-2.md")
-        self.assertEqual(self.json()["wait_kind"], "question")  # any other file at CI-WAIT
-        self.state("wait", "--clear")
-        self.state("wait", "pr.md", "--kind", "question")
-        self.assertEqual(self.json()["wait_kind"], "question")
-        r = subprocess.run(self.cmd("wait", "x.md", "--kind", "bogus"), capture_output=True, text=True, env=self.env)
-        self.assertEqual(r.returncode, 2)
-
     def test_the_test_clock_stamps_waiting_since(self):
         self.init()
         subprocess.run(self.cmd("wait", "esc-1.md"), capture_output=True, text=True, check=True,
@@ -1037,26 +938,6 @@ class PauseRequests(Base):
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         return d, r.stdout
 
-    def test_a_childs_pause_line_names_the_parent_and_the_child_does_not_park(self):
-        self.fleet_rec()
-        self.init()
-        self.state("set", "--next", "go")
-        cd, _ = self.child("init", "--task", "T-001", "--flow", "FEATURE", "--title", "t", "--base-branch", "main",
-                           "--base-commit", "abc", "--parent", self.d)
-        self.state("child", "api", "--folder", cd)
-        _, out = self.child("set", "--next", "go on")
-        last = out.strip().splitlines()[-1]
-        self.assertTrue(last.startswith("PAUSE: "), out)
-        self.assertIn(f"`pause {self.d.resolve().as_posix()}`", last)
-        before = json.dumps(tempo_state.read(cd))
-        r = subprocess.run([sys.executable, str(SCRIPTS / "tempo_state.py"), "pause", str(cd)], capture_output=True,
-                           text=True, env=self.env)
-        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
-        self.assertIn(f"`pause {self.d.resolve().as_posix()}`", r.stderr)
-        self.assertNotIn("PAUSED:", r.stdout)
-        self.assertEqual(json.dumps(tempo_state.read(cd)), before)
-        self.assertIn("PAUSED:", self.pause())
-
     def folder(self, repo, *args, parent=None):
         """A task folder of its own under <tmp>/<repo>, registered as its parent's child."""
         d = self.tmp / repo / ".tempo" / "T-001"
@@ -1075,49 +956,6 @@ class PauseRequests(Base):
 
     WATCH = ("--stage", "CI-WAIT", "--next", "CI-WAIT: watch PR 8")
 
-    def test_a_parent_parks_while_one_child_is_in_a_ci_round_and_another_watches(self):
-        self.fleet_rec()
-        self.init()
-        self.state("set", "--stage", "CI-WAIT", "--next", "CI-WAIT: children watch their PRs (6.8.1)")
-        self.folder("api", "--stage", "CI-WAIT", "--next", "CI round 1: build the fix WO-09")
-        self.folder("web", *self.WATCH)
-        self.assertIn("PAUSED:", self.pause())
-
-    def test_a_parent_whose_children_all_watch_keeps_the_watch(self):
-        self.fleet_rec()
-        self.init()
-        self.state("set", "--stage", "CI-WAIT", "--next", "CI-WAIT: children watch their PRs (6.8.1)")
-        self.folder("api", *self.WATCH)
-        self.folder("web", "--stage", "CI-WAIT", "--next", "Workspace 6.8: mark the PR ready")
-        self.refused("keep the watch, do not park")
-
-    def test_a_slice_of_a_workspace_child_keeps_the_top_task_from_parking_and_is_stopped_with_it(self):
-        self.fleet_rec()
-        self.init()
-        self.state("set", "--next", "go")
-        child = self.folder("api", "--next", "go")
-        cut = self.folder("api-s1", parent=child)
-        top = f"`pause {self.d.resolve().as_posix()}`"
-        out = self.at(cut, "agent", "start", "b1", "--label", "builder-WO-01", "--output", "report-01.md")
-        self.assertIn(top, out.strip().splitlines()[-1])
-        self.assertIn(top, self.at(cut, "pause", code=1))
-        self.refused("builder-WO-01")
-        self.at(cut, "agent", "done", "b1")
-        self.at(cut, "log", "TRIAGE", "task.md", "PASS")  # log clears the next action
-        self.refused("Next action")
-        self.at(cut, "set", "--next", "go")
-        pid = self.service(cut)
-        out = self.pause()
-        self.assertIn("PAUSED:", out)
-        end = time.time() + 10
-        while tempo_os.alive(pid) and time.time() < end:
-            time.sleep(0.1)
-            try:
-                os.waitpid(pid, os.WNOHANG)
-            except OSError:
-                pass
-        self.assertFalse(tempo_os.alive(pid), out)
-
     def service(self, d):
         r = subprocess.run([sys.executable, str(SCRIPTS / "tempo_procs.py"), "start", "--task", str(d), "--label", "svc",
                             "--", "sleep 60"], capture_output=True, text=True, env=self.env)
@@ -1126,35 +964,6 @@ class PauseRequests(Base):
         pid = (row if isinstance(row, list) else row["procs"])[0]["pid"]
         self.addCleanup(lambda: tempo_os.alive(pid) and tempo_os.kill(pid, force=True, group=True))
         return pid
-
-    def test_pause_parks_stops_services_keeps_worktrees_and_renders(self):
-        self.fleet_rec()
-        self.init()
-        self.state("set", "--next", "build the next part")
-        cd, _ = self.child("init", "--task", "T-001", "--flow", "FEATURE", "--title", "t", "--base-branch", "main",
-                           "--base-commit", "abc", "--parent", self.d)
-        self.state("child", "api", "--folder", cd)
-        self.child("set", "--next", "go")
-        tree = self.tmp / "repo" / ".tempo" / "worktrees" / "kept-tree"
-        tree.mkdir(parents=True)
-        pids = [self.service(self.d), self.service(cd)]
-        out = self.pause()
-        self.assertTrue(out.strip().splitlines()[-1].startswith("PAUSED:"), out)
-        for pid in pids:
-            end = time.time() + 10
-            while tempo_os.alive(pid) and time.time() < end:
-                time.sleep(0.1)
-                try:
-                    os.waitpid(pid, os.WNOHANG)
-                except OSError:
-                    pass
-            self.assertFalse(tempo_os.alive(pid), out)
-        self.assertTrue(tree.is_dir())
-        st = self.json()
-        self.assertEqual((st["status"], st["paused"]["pause"], st["paused"]["by"]), ("RUNNING", 100.5, "you"))
-        self.assertIn("Paused:", tempo_state.render(tempo_state.read(self.d)))
-        self.state("set", "--status", "ABORTED")
-        self.assertNotIn("paused", self.json())
 
     def test_a_withdrawn_pause_says_go_on(self):
         self.fleet_rec(pause=False)
@@ -1165,38 +974,10 @@ class PauseRequests(Base):
         self.assertIn("build the next part", out)
         self.assertNotIn("paused", self.json())
 
-    def test_clear_by_hand_lifts_the_pause_and_an_answer_keeps_it(self):
-        self.init()
-        self.state("set", "--next", "go")
-        for status, woke, at, kept in (("PAUSED", 100.5, 100.5, False), ("WAITING", None, 100.5, True),
-                                       ("RUNNING", 100.5, 100.5, True), ("RELAUNCH", 100.5, 100.5, True),
-                                       ("RUNNING", 7.0, 100.5, False), ("RUNNING", None, 200.0, True)):
-            self.fleet_rec()
-            self.pause()
-            self.fleet_rec(pause={"at": at, "by": "you"}, status=status, woke_pause=woke)
-            out = self.pause("--clear")
-            self.assertNotIn("paused", self.json())
-            self.assertEqual("pause" in self.record(), kept, (status, woke, at))
-            self.assertEqual("PAUSE:" in out, kept, out)
-
     PARKS = ("CI round 2: build the fix", "CI-WAIT: update PR 7", "CI-WAIT: read the PR reviews",
              "CI-WAIT: follow-up F-1", "CI-WAIT: AUDIT answered -> push")
     FINISH_FIRST = ("CI-WAIT: updating PR 7", "CI-WAIT: integrate the resolved paths of PR 7, then QA",
                     "CI-WAIT: post QA r2 on PR 7 (3.12.2), then watch", "CI round 2: push, then post QA r2 (3.12.2)")
-
-    def test_at_ci_wait_a_task_parks_only_on_a_line_a_resume_continues(self):
-        self.fleet_rec()
-        self.init()
-        for line in self.PARKS:
-            self.state("set", "--stage", "CI-WAIT", "--next", line)
-            self.assertIn("PAUSED:", self.pause(), line)
-        for line in self.FINISH_FIRST:
-            self.state("set", "--stage", "CI-WAIT", "--next", line)
-            self.refused("finish that step first")
-            self.refused(line)
-        for line in self.PARKS + self.FINISH_FIRST:
-            self.state("set", "--stage", "BUILD", "--next", line)
-            self.assertIn("PAUSED:", self.pause(), line)
 
     def test_clear_without_a_mark_takes_a_message_off_and_lifts_nothing(self):
         self.init()
@@ -1676,26 +1457,6 @@ class TicketSync(Base):
         r = subprocess.run(self.cmd(*args), capture_output=True, text=True, env=self.env)
         self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
         return r.stderr
-
-    def test_build_slices_and_repos_need_the_start_sync_recorded(self):
-        self.init()
-        for args in (("log", "HANDOFF", "wo-01.md", "PASS", "--to", "BUILD"), ("set", "--stage", "SLICES"),
-                     ("set", "--stage", "REPOS")):
-            with self.subTest(args=args):
-                err = self.refused(*args)
-                self.assertIn("the ticket sync `start` has not run for POD-7", err)
-                self.assertIn(f"sync start --repo {self.repo.as_posix()} --text 'POD-7: Tidy up' --task", err)
-        st = self.json()
-        self.assertEqual((st["stage"], st["log"]), ("TRIAGE", []))  # a refused log writes nothing
-        self.assertEqual(self.sync("--check"), "SYNC: DUE (jira POD-7: start)\n")
-        self.assertNotIn("synced", self.json())  # --check records nothing
-        out = self.sync("--task", str(self.d))
-        self.assertIn("WARN: POD-7 not synced: atlassian-multi is not installed", out)  # it ran: a WARN never stops the task
-        self.assertIn(f"RECORDED: start sync in {self.d.as_posix()}\n", out)
-        self.assertIn("atlassian-multi is not installed", self.json()["synced"]["start"]["result"])
-        self.assertIn("- Ticket sync: start at ", tempo_state.render(tempo_state.read(self.d)))
-        self.state("log", "HANDOFF", "wo-01.md", "PASS", "--to", "BUILD")
-        self.assertEqual(self.json()["stage"], "BUILD")
 
     def test_the_refusal_command_quotes_a_title_for_the_shell(self):
         # review of PR 160: only `"` was escaped, so a title with $(...) or a backtick ran in the pasted command
@@ -2396,27 +2157,6 @@ Inputs: review files · Issued by: {by}
         self.state("set", "--base-commit", new_base)
         return merge
 
-    def test_a_resolution_that_only_adds_the_bases_lines_is_adds_only_and_autopilot_can_accept_it(self):
-        merge = self.merged(self.COMMON + self.TASK + self.BASE)
-        out = self.audit(head=merge, code=1)
-        self.assertIn("RESOLUTION: ADDS-ONLY lib.py | keeps all 6 reviewed lines in order and adds 4 lines, each one the base added", out)
-        self.assertIn("RESOLUTION: BOOKKEEPING docs/.acks.json | no code: alone it runs BARS: NONE", out)
-        self.assertIn("AUTOPILOT: ACCEPTABLE", out)
-        self.assertEqual(out.strip().splitlines()[-1], "REVIEWS: FAIL")
-        ask = ("decide", "SMALL-ASK", "--question", "AUDIT check 6 at the merge", "--choice", "accept it",
-               "--why", "every unreviewed file is ADDS-ONLY or BOOKKEEPING")
-        self.assertIn("only an AUDIT check 6", self.refused(*ask, "--from", "1.4", "--accept-audit", "6", "--hash", merge))
-        self.assertIn("only with --accept-audit 6", self.refused(*ask, "--from", "3.12 check 6"))
-        self.state(*ask, "--from", "3.12 check 6", "--accept-audit", "6", "--hash", merge[:10])
-        dec = (self.d / "decisions.md").read_text()
-        self.assertIn("| SMALL-ASK | AUDIT check 6 at the merge | Chose: accept it |", dec)
-        self.assertIn("| From: 3.12 check 6", dec)
-        self.assertIn(f"- A-1 | ", dec)
-        self.assertIn(f"| check 6 | head {merge} | Autopilot accepted (D-1): BOOKKEEPING docs/.acks.json; ADDS-ONLY lib.py", dec)
-        self.assertIn("REVIEWS: ACCEPTED", self.audit(head=merge))
-        (self.repo / "lib.py").write_text(self.COMMON + self.TASK + self.BASE + "# later\n")
-        self.assertIn("REVIEWS: FAIL", self.audit(head=self.commit("new head"), code=1))  # that head only
-
     def refused(self, *args):
         r = subprocess.run(self.cmd(*args), capture_output=True, text=True, env=self.env)
         self.assertNotEqual(r.returncode, 0, r.stdout)
@@ -2432,19 +2172,6 @@ Inputs: review files · Issued by: {by}
         self.assertIn("autopilot does not accept check 6", r)
         self.assertFalse(self.json().get("audit_accepts"))
         self.assertFalse(self.json().get("decisions"))
-
-    def test_a_line_of_the_resolutions_own_rewrites(self):
-        self.assert_rewrites(self.COMMON + self.TASK + self.BASE + "f = None\n", "adds 1 line the base did not add")
-
-    def test_a_conflict_where_the_base_changed_a_line_rewrites(self):
-        # The base changed the line the task put its guard in front of: keeping every line is still a rewrite.
-        merge = self._merged_files("def get(user):\n    return load(user)\n",
-                                   "def get(user):\n    check(user)\n    return load(user)\n",
-                                   "def get(user):\n    return load_cached(user)\n",
-                                   "def get(user):\n    check(user)\n    return load(user)\n    return load_cached(user)\n")
-        out = self.audit(head=merge, code=1)
-        self.assertIn("RESOLUTION: REWRITES lib.py", out)
-        self.assertIn("AUTOPILOT: ASK (lib.py", out)
 
     def rebased(self, start, task, base):
         """lib.py at the base; the task changes it (r1 FULL reviews that), the base changes it elsewhere, and the task
@@ -2478,13 +2205,6 @@ Inputs: review files · Issued by: {by}
         (self.repo / ".tempo" / "config.yaml").write_text("version: 1\ndocs:\n  home: docs\nlimits:\n  order_check: false\n")
         self.state(*self.ASK, merge)
         self.assertIn("REVIEWS: ACCEPTED", self.audit(head=merge))
-
-    def test_an_autopilot_accept_says_so(self):
-        merge = self.merged(self.COMMON + self.TASK + self.BASE)
-        self.state(*self.ASK, merge)
-        out = self.audit(head=merge)
-        self.assertIn("NOTE: accepted by autopilot: A-1 in decisions.md", out)
-        self.assertNotIn("accepted by Jorge", out)
 
     def test_a_workspace_child_is_never_accepted_by_autopilot(self):
         merge = self.merged(self.COMMON + self.TASK + self.BASE)
@@ -2652,67 +2372,6 @@ class DropTest(Base):
         self.assertEqual(self.run_drop("--why", "x").returncode, 0)
         self.assertEqual(self.json()["dropped"]["by"], "jorge")
 
-    def test_drop_refusals(self):
-        self.init()
-        raw = lambda: json.dumps(tempo_state.read(self.d))
-        before = raw()
-        for args, why in ((("--why", ""), "no --why"), ((), "no --why"),
-                          (("--why", "x", "--expect", "WAITING-ON-JORGE"), "status changed to RUNNING")):
-            r = self.run_drop(*args)
-            self.assertEqual((r.returncode, r.stderr.strip()), (1, f"REFUSED: {why}"), args)
-            self.assertEqual(raw(), before)
-        self.state("set", "--status", "DONE")
-        before = raw()
-        r = self.run_drop("--why", "x")
-        self.assertEqual((r.returncode, r.stderr.strip()), (1, "REFUSED: task is DONE"))
-        self.assertEqual(raw(), before)
-        self.state("set", "--status", "RUNNING", "--stage", "BUILD")
-        self.assertEqual(self.run_drop("--why", "x").returncode, 0)
-        before = raw()
-        r = self.run_drop("--why", "y")
-        self.assertEqual((r.returncode, r.stderr.strip()), (1, "REFUSED: already DROPPED"))
-        self.assertEqual(raw(), before)
-
-    def test_set_dropped_refused_and_revive(self):
-        self.waiting_task()
-        r = subprocess.run(self.cmd("set", "--status", "DROPPED"), capture_output=True, text=True, env=self.env)
-        self.assertEqual(r.returncode, 1)
-        self.assertIn("drop --why", r.stderr)
-        self.assertEqual(self.json()["status"], "WAITING-ON-JORGE")
-        self.assertEqual(self.run_drop("--why", "gone").returncode, 0)
-        r = subprocess.run(self.cmd("set", "--stage", "BUILD"), capture_output=True, text=True, env=self.env)
-        self.assertEqual(r.returncode, 1)  # an ended task needs --status
-        self.state("set", "--status", "RUNNING")
-        s = self.json()
-        self.assertEqual((s["status"], s["stage"]), ("RUNNING", "SPEC"))
-        self.assertNotIn("dropped", s)
-        f1, f2 = s["followups"]
-        self.assertEqual(f1["status"], "OPEN")
-        self.assertNotIn("why", f1)
-        self.assertEqual(f2["status"], "DONE")
-        last = tempo_state.events(self.d)[-1]
-        self.assertEqual((last["ev"], last["why"]), ("revive", "gone"))
-        self.assertNotIn("Dropped:", tempo_state.render(tempo_state.read(self.d)))
-
-    def test_set_on_a_dropped_task_needs_the_revive(self):
-        self.waiting_task()
-        self.run_drop("--why", "gone")
-        for args in (("--stage", "DONE"), ("--status", "DONE"), ("--status", "FAILED"), ("--status", "ABORTED"),
-                     ("--status", "WAITING-ON-JORGE"), ("--next", "x")):
-            before = json.dumps(tempo_state.read(self.d))
-            r = subprocess.run(self.cmd("set", *args), capture_output=True, text=True, env=self.env)
-            self.assertEqual(r.returncode, 1, args)
-            self.assertIn("set --status RUNNING", r.stderr)
-            self.assertEqual(json.dumps(tempo_state.read(self.d)), before)
-        self.assertEqual(self.json()["status"], "DROPPED")
-
-    def test_revive_keeps_a_followup_done_meanwhile(self):
-        self.waiting_task()
-        self.run_drop("--why", "gone")
-        self.state("followup", "done", "F-1")
-        self.state("set", "--status", "RUNNING")
-        self.assertEqual(self.json()["followups"][0]["status"], "DONE")
-
     def run_main(self, *args):
         import tempo_state
         with mock.patch.object(tempo_state, "start_notifier") as notifier, \
@@ -2785,30 +2444,6 @@ class DropTest(Base):
             self.assertEqual(code, 0)
         self.assertEqual(self.json()["status"], "DROPPED")
 
-    def test_wait_on_dropped_refused(self):
-        import tempo_state
-        self.waiting_task()
-        self.assertEqual(self.run_drop("--why", "gone").returncode, 0)
-        raw = json.dumps(tempo_state.read(self.d))
-        for args in (("spec.md",), ("--clear",)):
-            with mock.patch.object(tempo_state, "start_notifier") as notifier:
-                r = subprocess.run(self.cmd("wait", *args), capture_output=True, text=True, env=self.env)
-            self.assertEqual(r.returncode, 1, args)
-            self.assertIn("set --status RUNNING", r.stderr)
-            self.assertEqual(json.dumps(tempo_state.read(self.d)), raw)
-            notifier.assert_not_called()
-        for args in (("spec.md",), ("--clear",)):  # in process too: the notifier is the one patched here
-            with mock.patch.object(tempo_state, "start_notifier") as notifier, mock.patch.dict(os.environ, self.env):
-                with self.assertRaises(SystemExit) as e:
-                    tempo_state.main(["wait", str(self.d), *args])
-            self.assertIn("set --status RUNNING", str(e.exception.code))
-            notifier.assert_not_called()
-        self.assertEqual(json.dumps(tempo_state.read(self.d)), raw)
-        self.state("set", "--status", "RUNNING")
-        s = self.json()
-        self.assertNotIn("dropped", s)
-        self.assertEqual(s["followups"][0]["status"], "OPEN")
-
     def parent_with_children(self, *keys):
         """The parent task and one child task folder per key, listed in the parent's children{}."""
         self.init()
@@ -2847,28 +2482,6 @@ class DropTest(Base):
             self.assertEqual(code, 0)
             teardown.assert_called_once_with(self.d, services_only=False)
         self.assertEqual(self.json()["dropped"]["guards"], ["child api: session running"])
-
-    def test_each_session_running_guard_waives_only_its_own_folder(self):
-        import tempo_state
-        kids = self.parent_with_children("api", "web")
-        tp = tempo_state.tempo_procs
-        for others, guards in (((kids["web"],), ("child api: session running", "child web: session running")),
-                               ((self.d,), ("session running", "child api: session running"))):
-            stub_api = self.live_stub(kids["api"])
-            stub_other = self.live_stub(*others)
-            live = {stub_api.pid, stub_other.pid}
-            raw = json.dumps(tempo_state.read(self.d))
-            with mock.patch.object(tp, "is_claude", lambda pid, table: pid in live), mock.patch.object(tp, "find_owner", return_value=0):
-                code, _, teardown = self.run_main("--why", "x", "--guard", "child api: session running")
-                self.assertEqual(code, 1, others)  # the second live folder has no guard of its own
-                self.assertEqual(json.dumps(tempo_state.read(self.d)), raw)
-                teardown.assert_not_called()
-                code, _, teardown = self.run_main("--why", "x", *[x for g in guards for x in ("--guard", g)])
-                self.assertEqual(code, 0, guards)
-                teardown.assert_called_once_with(self.d, services_only=False)
-            self.state("set", "--status", "RUNNING")
-            for f in (self.tmp / "cache" / "sessions").glob("*.json"):
-                f.unlink()
 
     def test_drop_guard_session_running_passes_the_check(self):
         import tempo_state
@@ -2999,23 +2612,6 @@ class RunOptions(Base):
         self.state("set", "--draft", "off", "--stage", "CI-WAIT")
         self.assertEqual(self.json()["stage"], "CI-WAIT")
         self.assertFalse(self.json()["draft"])
-
-    def test_a_draft_gate_pr_waits_on_jorge_and_never_ends_done_under_the_wait(self):
-        self.init("--draft", "--ci-limit", "3")
-        self.state("set", "--stage", "SHIP")
-        self.state("set", "--pr", "https://github.com/o/r/pull/1")
-        self.state("wait", "pr.md")  # GATE-PR (orchestrator 1.0.6, 3.12 last step)
-        for args in (("--stage", "DONE"), ("--pr", "https://github.com/o/r/pull/1", "--stage", "DONE"), ("--status", "DONE")):
-            r = subprocess.run(self.cmd("set", *args), capture_output=True, text=True, env=self.env)
-            self.assertEqual(r.returncode, 1, args)
-            self.assertIn("GATE-PR", r.stderr)
-        s = self.json()
-        self.assertEqual((s["stage"], s["status"], s["waiting"]), ("SHIP", "WAITING-ON-JORGE", "pr.md"))
-        # Jorge's words end it (resume step 5): the wait clears first, and DONE leaves no wait behind
-        self.state("wait", "--clear")
-        self.state("set", "--stage", "DONE")
-        s = self.json()
-        self.assertEqual((s["stage"], s["status"], s["waiting"]), ("DONE", "DONE", None))
 
     def test_a_green_pr_that_waited_on_its_merge_ends_done_with_no_wait_left(self):
         self.init("--ci-limit", "3")

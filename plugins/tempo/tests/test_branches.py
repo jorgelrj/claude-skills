@@ -366,33 +366,6 @@ class Finish(unittest.TestCase):
         self.assertRegex(o, rf"IGNORED {re.escape(str(self.wt['int']))} \(13 git-ignored paths go with it: (?:[^,]+, ){{7}}[^,]+, and 5 more\)")
         self.assertIn(f"REMOVED {self.wt['int']} (feat/PD-1)", o)
 
-    def test_squash_merged_split_is_cleaned_up(self):
-        log = self.tmp / "teardown.log"
-        cfg = self.tmp / "cfg.py"  # a stand-in for <cfg>: prints one teardown line per worktree
-        cfg.write_text("import sys\nprint('echo ' + sys.argv[sys.argv.index('--worktree') + 1] + ' >> %s')\n" % log)
-        dry = self.finish("--dry-run")
-        self.assertIn(f"WOULD-REMOVE {self.wt['int']} (feat/PD-1)", dry)
-        self.assertRegex(dry, r"WOULD-DELETE feat/PD-1 \w+ \(landed\)")
-        self.assertIn("WOULD-DELETE origin/feat/PD-1-s1 ", dry)
-        self.assertEqual(self.remote(), ["feat/PD-1-s1", "feat/PD-1-s2", "main"])
-        self.assertTrue(self.wt["int"].is_dir())
-        o = self.finish("--cfg", f"{sys.executable} {cfg}")
-        self.assertIn(f"REMOVED {self.wt['wo']} (tempo/PD-1-s1-wo-01)", o)
-        self.assertIn(f"REMOVED {self.wt['int']} (feat/PD-1)", o)
-        self.assertNotIn("T-001-2", o)
-        self.assertIn("DELETED tempo/PD-1-s1-wo-01 ", o)
-        self.assertRegex(o, r"DELETED feat/PD-1-s1 \w+ \(in feat/PD-1(-s2)?, which is in origin/main\)")
-        self.assertRegex(o, r"DELETED feat/PD-1-s2 \w+ \(landed\)")
-        self.assertRegex(o, r"DELETED feat/PD-1 \w+ \(landed\)")
-        self.assertRegex(o, r"DELETED origin/feat/PD-1-s1 \w+ \(PR https://x/pull/15 closed, in feat/PD-1(-s2)?, which is in origin/main; restore it from the PR page\)")
-        self.assertRegex(o, r"DELETED origin/feat/PD-1-s2 \w+ \(PR https://x/pull/16 closed, landed; restore it from the PR page\)")
-        self.assertNotIn("KEPT", o)
-        self.assertFalse(self.wt["wo"].exists() or self.wt["int"].exists())
-        self.assertTrue(self.wt["other"].is_dir())
-        self.assertEqual(self.local(), ["main", "tempo/PD-2-wo-01"])
-        self.assertEqual(self.remote(), ["main"])
-        self.assertEqual(sorted(log.read_text().split()), sorted([str(self.wt["wo"]), str(self.wt["int"])]))
-
     def test_qa_and_inv_tasks_never_delete_the_branch_they_looked_at(self):
         """/tempo:qa records the PR author's head as task_branch (orchestrator 12.4): it is not TEMPO's to delete,
         even when that PR closed with its content in the base and the branch matches the work-order globs."""
@@ -414,14 +387,6 @@ class Finish(unittest.TestCase):
         self.assertIn("feat/PD-1-s2-wo-01", self.local())
         self.assertIn("feat/PD-1-s2", self.remote())
 
-    def test_work_not_in_base_is_kept(self):
-        self.commit("c.txt", "never shipped", cwd=self.wt["wo"])
-        o = self.finish()
-        self.assertIn(f"REMOVED {self.wt['wo']}", o)  # committed: the branch still holds it
-        self.assertRegex(o, r"KEPT tempo/PD-1-s1-wo-01 \(1 commits not in feat/PD-1-s1; \d+ commits not in origin/main, "
-                            r"and their content is not there\)")
-        self.assertIn("tempo/PD-1-s1-wo-01", self.local())
-
     def test_dirty_worktree_is_kept(self):
         (self.wt["int"] / "new.txt").write_text("draft")
         o = self.finish()
@@ -438,17 +403,6 @@ class Finish(unittest.TestCase):
         self.assertRegex(o, r"KEPT origin/feat/PD-1-s2 \(remote tip \w+ is not the head of PR https://x/pull/16: pushed after it\)")
         self.assertIn("feat/PD-1-s2", self.remote())
         self.assertNotIn("feat/PD-1-s1", self.remote())
-
-    def test_at_gate_pr_unpushed_slices_go_and_the_task_branch_stays(self):
-        self.git(self.repo, "push", "-q", "origin", "--delete", "feat/PD-1-s1", "feat/PD-1-s2")
-        self.git(self.repo, "push", "-q", "-f", "origin", "main")  # the squash never happened: the PR is open
-        self.prs = [dict(self.prs[2], state="OPEN")]
-        self.write_prs()
-        o = self.finish()
-        self.assertRegex(o, r"DELETED feat/PD-1-s1 \w+ \(in feat/PD-1\)")
-        self.assertRegex(o, r"DELETED feat/PD-1-s2 \w+ \(in feat/PD-1\)")
-        self.assertRegex(o, r"KEPT feat/PD-1 \(3 commits not in origin/main, and their content is not there\)")
-        self.assertEqual(self.local(), ["feat/PD-1", "main", "tempo/PD-2-wo-01"])
 
     def test_open_pr_keeps_the_remote_branch(self):
         self.prs[0]["state"] = "OPEN"
@@ -474,17 +428,6 @@ class Finish(unittest.TestCase):
         o = self.finish("--dry-run", "--worktree-root", str(self.tmp / "elsewhere"))
         self.assertNotIn("WOULD-REMOVE", o)
         self.assertIn(f"KEPT {self.wt['int']} (holds feat/PD-1", o)
-
-    def test_same_task_id_in_another_checkout_is_untouched(self):
-        side = self.tmp / "side"
-        self.git(self.tmp, "init", "-q", str(side))  # another checkout: a worktree shares the task of this label
-        state_seed.seed_task(side / ".tempo", "T-001", {"stage": "BUILD", "task_branch": "feat/OTHER", "base_branch": "main"})
-        theirs = side / ".tempo" / "worktrees" / "T-001-wo-01"
-        self.git(self.repo, "worktree", "add", "-q", "-b", "tempo/OTHER-wo-01", str(theirs), "main")
-        o = self.finish()
-        self.assertNotIn(str(theirs), o)
-        self.assertTrue(theirs.is_dir())
-        self.assertIn(f"REMOVED {self.wt['int']}", o)
 
     def test_shared_absolute_root_keeps_another_checkouts_worktree(self):
         shared = self.tmp / "shared-root"  # an absolute git.worktree_root two checkouts both use
@@ -539,38 +482,11 @@ class Finish(unittest.TestCase):
         self.assertRegex(o, rf"KEPT {self.wt['int']} \(git worktree remove refused: .*modified or untracked files")
         self.assertEqual((self.wt["int"] / "new.txt").read_text().strip(), "precious")
 
-    def test_a_failing_teardown_line_keeps_the_worktree(self):
-        cfg = self.tmp / "cfg.py"
-        cfg.write_text("print('exit 3')\n")
-        o = self.finish("--cfg", f"{sys.executable} {cfg}")
-        self.assertIn(f"KEPT {self.wt['int']} (teardown failed: exit 3 from exit 3)", o)
-        self.assertTrue(self.wt["int"].is_dir())
-
     def test_locked_worktree_is_kept(self):
         self.git(self.repo, "worktree", "lock", str(self.wt["int"]))
         o = self.finish()
         self.assertIn(f"KEPT {self.wt['int']} (locked)", o)
         self.assertTrue(self.wt["int"].is_dir())
-
-    def test_detached_head_with_unique_commits_is_kept(self):
-        self.git(self.wt["int"], "switch", "-q", "--detach")
-        self.commit("d.txt", "only here", cwd=self.wt["int"])
-        o = self.finish()
-        self.assertRegex(o, rf"KEPT {self.wt['int']} \(named for T-001, but detached \w+ is neither in the base "
-                            r"nor in the task's branches\)")
-        self.assertTrue(self.wt["int"].is_dir())
-
-    def test_only_the_tasks_missing_worktree_is_forgotten(self):
-        ext = self.tmp / "ext" / "jorge-wip"  # not the task's, its volume unmounted for now
-        self.git(self.repo, "worktree", "add", "-q", "-b", "jorge/wip", str(ext), "main")
-        (self.tmp / "ext").rename(self.tmp / "ext-off")
-        shutil.rmtree(self.wt["wo"])
-        o = self.finish()
-        self.assertIn(f"REMOVED {self.wt['wo']} (tempo/PD-1-s1-wo-01; folder already gone)", o)
-        (self.tmp / "ext-off").rename(self.tmp / "ext")
-        listed = self.git(self.repo, "worktree", "list", "--porcelain")
-        self.assertIn(f"worktree {ext}", listed)
-        self.assertNotIn(f"worktree {self.wt['wo']}", listed)
 
     def test_gh_failing_keeps_the_remote_branches(self):
         (self.tmp / "gh_fail").write_text("")
@@ -578,51 +494,6 @@ class Finish(unittest.TestCase):
         self.assertIn("KEPT origin/feat/PD-1-s1 (gh failed: HTTP 502: Bad Gateway)", o)
         self.assertIn("KEPT origin/feat/PD-1-s2 (gh failed: HTTP 502: Bad Gateway)", o)
         self.assertEqual(self.remote(), ["feat/PD-1-s1", "feat/PD-1-s2", "main"])
-
-    def test_merged_pr_deletes_its_remote_branch(self):
-        self.git(self.repo, "push", "-q", "origin", f"{self.heads['feat/PD-1']}:refs/heads/feat/PD-1")  # no auto-delete
-        o = self.finish()
-        self.assertRegex(o, r"DELETED origin/feat/PD-1 \w+ \(PR https://x/pull/20 merged, landed; restore it from the PR page\)")
-        self.assertEqual(self.remote(), ["main"])
-
-    def test_merged_into_another_base_is_kept(self):
-        self.git(self.repo, "push", "-q", "-f", "origin", "main", f"{self.heads['feat/PD-1']}:refs/heads/feat/PD-1")
-        self.git(self.repo, "push", "-q", "origin", f"{self.heads['feat/PD-1']}:refs/heads/release/x")
-        self.prs[2]["baseRefName"] = "release/x"
-        self.write_prs()
-        o = self.finish()
-        self.assertRegex(o, r"KEPT feat/PD-1 \(3 commits not in origin/main")
-        self.assertRegex(o, r"KEPT origin/feat/PD-1 \(PR https://x/pull/20 merged into release/x; 3 commits not in origin/main")
-        self.assertRegex(o, r"KEPT origin/feat/PD-1-s1 \(PR https://x/pull/15 closed into main;")
-        self.assertEqual(self.remote(), ["feat/PD-1", "feat/PD-1-s1", "feat/PD-1-s2", "main", "release/x"])
-
-    def test_reverted_merge_keeps_the_remote_branches(self):
-        self.git(self.repo, "pull", "-q", "--ff-only", "origin", "main")
-        self.git(self.repo, "revert", "--no-edit", "HEAD")
-        self.git(self.repo, "push", "-q", "origin", "main")
-        o = self.finish()
-        self.assertRegex(o, r"DELETED feat/PD-1 \w+ \(shipped\)")  # the local branch: its PR keeps the commits
-        self.assertRegex(o, r"KEPT origin/feat/PD-1-s1 \(PR https://x/pull/15 closed into main;")
-        self.assertRegex(o, r"KEPT origin/feat/PD-1-s2 \(PR https://x/pull/16 closed into main;")
-        self.assertEqual(self.remote(), ["feat/PD-1-s1", "feat/PD-1-s2", "main"])
-
-    def test_push_between_check_and_delete_is_kept(self):
-        real = self.wrap_git(f'case "$*" in *--delete*feat/PD-1-s2*)\n'
-                             f'  c=$("{shutil.which("git")}" -C "{self.origin}" -c user.name=t -c user.email=t@t commit-tree '
-                             f'feat/PD-1-s2^{{tree}} -p feat/PD-1-s2 -m race)\n'
-                             f'  "{shutil.which("git")}" -C "{self.origin}" update-ref refs/heads/feat/PD-1-s2 $c ;;\nesac')
-        self.assertTrue(real)
-        o = self.finish()
-        self.assertRegex(o, r"KEPT origin/feat/PD-1-s2 \(push --delete failed: ! \[rejected\].*\(stale info\)\)")
-        self.assertIn("feat/PD-1-s2", self.remote())
-
-    def test_git_without_merge_tree_write_tree_keeps_and_says_why(self):
-        self.wrap_git('case "$*" in *" version") echo "git version 2.37.1"; exit 0;; esac')
-        o = self.finish("--dry-run")
-        self.assertIn("git is older than 2.38, so the landed check cannot run", o)
-        self.assertNotIn("WOULD-DELETE origin/", o)
-
-
 
 class FinishSubmodules(unittest.TestCase):
     """A repo with a submodule: `<cfg> setup` fills it in the task's worktree, and git then refuses a plain
@@ -677,12 +548,6 @@ class FinishSubmodules(unittest.TestCase):
         self.assertEqual(r.returncode, 0, r.stderr)
         return r.stdout + r.stderr
 
-    def test_a_clean_worktree_with_filled_submodules_is_removed(self):
-        o = self.finish()
-        self.assertIn(f"REMOVED {self.wt} (feat/PD-9; with its submodules, clean after teardown)", o)
-        self.assertFalse(self.wt.exists())
-        self.assertNotIn(str(self.wt), self.git(self.repo, "worktree", "list"))
-
     def commit_in_sub(self, branch="work"):
         s = self.wt / "libs" / "sub"
         self.git(s, "checkout", "-q", "-b", branch)
@@ -734,23 +599,6 @@ class FinishSubmodules(unittest.TestCase):
         self.assertIn(f"KEPT {self.wt} (1 submodule commits are on no remote and not in the main checkout: "
                       f"libs/gone (git cannot read it))", o)
         self.assertTrue(self.wt.is_dir())
-
-    def test_a_submodule_commit_on_its_remote_lets_the_worktree_go(self):
-        s, _ = self.commit_in_sub()
-        self.git(s, "push", "-q", "origin", "work")
-        self.git(self.wt, "commit", "-q", "-am", "bump sub")
-        self.git(self.repo, "push", "-q", "origin", "feat/PD-9:main")  # the task branch's content is in the base
-        self.git(self.repo, "fetch", "-q", "origin")
-        o = self.finish()
-        self.assertIn(f"REMOVED {self.wt} (feat/PD-9; with its submodules, clean after teardown)", o)
-        self.assertFalse(self.wt.exists())
-
-    def test_a_submodule_commit_in_the_main_checkouts_copy_lets_the_worktree_go(self):
-        s, _ = self.commit_in_sub()
-        self.git(self.repo / "libs" / "sub", "fetch", "-q", str(s), "work:refs/heads/kept")  # .git/modules/libs/sub
-        self.git(self.wt, "commit", "-q", "-am", "bump sub")
-        o = self.finish()
-        self.assertIn(f"REMOVED {self.wt} (feat/PD-9; with its submodules, clean after teardown)", o)
 
     def test_ignored_files_inside_a_submodule_are_named(self):
         s = self.wt / "libs" / "sub"

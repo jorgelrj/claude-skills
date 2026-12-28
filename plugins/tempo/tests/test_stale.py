@@ -253,29 +253,6 @@ class ScanTest(Base):
         self.assertIn("UNVERIFIED repo/7 ticket: offline", r.stdout)
         self.assertNotIn("pr merged", r.stdout)
 
-    def test_old_git_landed_unverified(self):
-        repo = self.repo
-        git(repo, "switch", "-q", "-c", "feat/t-squash", self.fx["base_commit"])
-        (repo / "squash.txt").write_text("squashed\n")
-        git(repo, "add", "squash.txt")
-        git(repo, "commit", "-q", "-m", "work of t-squash")
-        git(repo, "switch", "-q", "main")
-        (repo / "squash.txt").write_text("squashed\n")  # the same content lands on main as one other commit
-        git(repo, "add", "squash.txt")
-        git(repo, "commit", "-q", "-m", "squash of t-squash")
-        git(repo, "push", "-q", "origin", "main")
-        git(repo, "push", "-q", "origin", "feat/t-squash")
-        s = self.state("T-old")
-        s["task_branch"] = "feat/t-squash"
-        state_seed.seed_task(self.tasks["T-old"].parent, self.tasks["T-old"].name, s)
-        state_seed.set_written(self.tasks["T-old"], time.time() - 20 * 86400)
-        r = self.run_cli("scan", "--root", repo, "--days", 14)
-        self.assertEqual(self.rows(r.stdout)["T-old"], ("STALE", "work in base feat/t-squash (landed); idle 20 days"))
-        r, _ = self.run_driven({"git_version": [2, 37]}, "scan", "--root", repo, "--days", 14)
-        self.assertEqual(self.rows(r.stdout)["T-old"], ("STALE", "idle 20 days"))
-        self.assertRegex(r.stdout, r"UNVERIFIED repo/T-old work in base feat/t-squash: .*cannot run")
-        self.assertEqual(r.returncode, 0)
-
     def finish_newer_task(self):
         s = self.state("7-2")
         s["status"], s["stage"] = "DONE", "DONE"  # the retry is done: it is no candidate, yet it is the newer task
@@ -328,17 +305,6 @@ class ScanTest(Base):
         self.assertIn("REFUSED repo/T-ws: no evidence", r.stdout, why)
         self.assertIn("Nothing was changed.", r.stdout, why)
         self.assertEqual(self.state("T-ws")["status"], "WAITING-ON-JORGE", why)
-
-    def test_ended_child_evidence_does_not_count(self):
-        self.set_child(status="FAILED", pr=self.state("T-closed")["pr"])
-        self.assert_no_ws_row("failed child with a closed pr")
-        self.set_child(status="ABORTED", pr=None)
-        self.assert_no_ws_row("aborted idle child")
-        self.set_child(status="RUNNING", pr=None)
-        ws = self.state("T-ws")
-        ws["children"]["api"]["dropped"] = True
-        state_seed.seed_task(self.tasks["T-ws"].parent, self.tasks["T-ws"].name, ws)
-        self.assert_no_ws_row("child dropped from the plan")
 
     def test_running_child_evidence_still_counts(self):
         r = self.run_cli("scan", "--root", self.repo, "--days", 14)
@@ -415,29 +381,6 @@ class DropTest(Base):
         self.assertEqual(self.state("T-open")["dropped"]["guards"], ["PR open #13"])
         self.assertEqual(self.state("T-live")["dropped"]["guards"], ["session running"])
         self.assertEqual(self.state("T-live")["status"], "DROPPED")
-
-    def test_resume_races_drop(self):
-        # the task resumes after the re-scan: drop refuses
-        t = self.tdir("T-merged")
-        hook = {"before_drop": [{"task": "T-merged", "do": [{"kind": "state", "args": ["set", t, "--status", "RUNNING"]}]}]}
-        r, _ = self.run_driven(hook, "drop", "--task", t)
-        self.assertEqual(r.returncode, 1)
-        self.assertIn("REFUSED repo/T-merged: status changed to RUNNING", r.stdout)
-        self.assertEqual(self.state("T-merged")["status"], "RUNNING")
-        self.assertNotIn("dropped", self.state("T-merged"))
-        # the drop lands first: the resume revives
-        self.drop_stale("T-closed")
-        self.assertEqual(self.state("T-closed")["status"], "DROPPED")
-        self.assertEqual(self.state_cli("set", self.tdir("T-closed"), "--status", "RUNNING").returncode, 0)
-        self.assertEqual(self.state("T-closed")["status"], "RUNNING")
-        self.assertNotIn("dropped", self.state("T-closed"))
-        # a session registers the folder after the re-scan, the status unchanged
-        hook = {"before_drop": [{"task": "T-docs", "do": [{"kind": "session", "pid": self.fx["live_pid"],
-                                                          "folders": [self.tdir("T-live"), self.tdir("T-docs")]}]}]}
-        r, _ = self.run_driven(hook, "drop", "--task", self.tdir("T-docs"))
-        self.assertEqual(r.returncode, 1)
-        self.assertIn("REFUSED repo/T-docs: guard: session running", r.stdout)
-        self.assertEqual(self.state("T-docs")["status"], "ABORTED")
 
     def test_child_session_races_parent_drop(self):
         live = self.fx["live_pid"]

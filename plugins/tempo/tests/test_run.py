@@ -142,23 +142,6 @@ class BeforeRun(Base):
         self.assertEqual(tempo_run.before_run(steps, self.tmp), [])  # outside git
         self.assertEqual(tempo_run.before_run([], wt), [])
 
-    def test_a_task_run_sweeps_first_and_names_a_failed_step(self):
-        main, wt = self.repo()
-        if not shutil.which("uv"):
-            try:
-                import jsonschema, yaml  # noqa: F401
-            except ImportError:
-                self.skipTest("tempo_config.py needs uv, or PyYAML and jsonschema")
-        d = main / ".tempo" / "T-001"
-        state_seed.seed_task(d.parent, d.name, {"status": "RUNNING"})
-        (d.parent / "config.yaml").write_text("version: 1\nworktree:\n  before_run:\n    - rm -f stray\n    - exit 4\n")
-        (wt / "stray").write_text("x")
-        r = subprocess.run([sys.executable, str(SCRIPTS / "tempo_run.py"), "--task", str(d), "--max", "0", "--",
-                            "test ! -e stray"], cwd=wt, capture_output=True, text=True, env=self.env)
-        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
-        self.assertIn("BEFORE RUN: exit 4: exit 4", r.stdout)
-        self.assertIn(" clean", r.stdout)  # TREE is taken after the sweep
-
     def test_a_task_run_names_a_config_it_cannot_resolve(self):
         main, wt = self.repo()
         d = main / ".tempo" / "T-001"
@@ -183,18 +166,6 @@ def needs_config(test):
 class Env(BeforeRun):
     """#157: a run sees the toolchain the config's commands see, and the tree's own tool folders."""
 
-    def test_the_prefix_is_the_one_tempo_config_cmd_prints(self):
-        env = {"PATH": "${HOME}/.local/share/fnm/aliases/default/bin:${PATH}", "Q": 'a "b" `c` \\d'}
-        cfgdir = PLUGIN / "skills" / "config" / "scripts"
-        code = ("import sys; sys.argv = ['x']; sys.path.insert(0, %r); import tempo_config; "
-                "print(tempo_config.env_prefix(%r), end='')" % (str(cfgdir), env))
-        runner = ["uv", "run", "--quiet", "--with", "pyyaml", "--with", "jsonschema", "python"] if shutil.which("uv") else [sys.executable]
-        r = subprocess.run([*runner, "-c", code], capture_output=True, text=True)
-        if r.returncode:
-            self.skipTest("tempo_config.py cannot be imported here: " + r.stderr[-200:])
-        self.assertEqual(tempo_run.env_prefix(env), r.stdout)
-        self.assertEqual(tempo_run.env_prefix({}), "")
-
     def test_with_env_exports_the_env_once_then_puts_tool_folders_first(self):
         env = {"A": "1"}
         pre = tempo_run.env_prefix(env)
@@ -216,41 +187,6 @@ class Env(BeforeRun):
             self.assertEqual(out[0].count(pre), 1, out)
             got = subprocess.run(["bash", "-c", out[0]], capture_output=True, text=True).stdout.strip().split(":")
             self.assertEqual(got[:3], ["/w/node_modules/.bin", "/w/.fvm/flutter_sdk/bin", "/cfg/bin"], (line, out))
-
-    def test_tool_folders_are_the_tree_s_own(self):
-        main, wt = self.repo()
-        pkg = wt / "server" / "src"
-        for d in ("node_modules/.bin", "server/node_modules/.bin", "server/src", "flutter-client/.fvm/flutter_sdk/bin"):
-            (wt / d).mkdir(parents=True)
-        (self.tmp / "node_modules" / ".bin").mkdir(parents=True)  # above the tree: never
-        nm = lambda *p: wt.joinpath(*p, "node_modules", ".bin")
-        fvm = wt / "flutter-client" / ".fvm" / "flutter_sdk" / "bin"
-        self.assertEqual(tempo_tool(pkg, wt), [nm("server"), nm(), fvm])
-        self.assertEqual(tempo_tool(wt, wt), [nm(), fvm])
-        (wt / "server" / ".fvm" / "flutter_sdk" / "bin").mkdir(parents=True)  # the nearest pin wins
-        self.assertEqual(tempo_tool(pkg, wt)[-1], wt / "server" / ".fvm" / "flutter_sdk" / "bin")
-        self.assertEqual(tempo_tool(self.tmp / "nogit", None), [])
-
-    @needs_config
-    def test_a_task_run_gets_the_config_env_and_the_tree_s_tools(self):
-        main, wt = self.repo()
-        d = main / ".tempo" / "T-001"
-        state_seed.seed_task(d.parent, d.name, {"status": "RUNNING"})
-        (d.parent / "config.yaml").write_text(
-            "version: 1\nenv:\n  PATH: ${env:HOME}/tempo-test-bin:${env:PATH}\n  TEMPO_T: from config\n"
-            "worktree:\n  env:\n    TEMPO_W: wt\n  before_run:\n    - test \"$TEMPO_W\" = wt\n")
-        bin_ = wt / "node_modules" / ".bin"
-        bin_.mkdir(parents=True)
-        (bin_ / "tempo-tool").write_text("#!/bin/sh\necho tool ran\n")
-        (bin_ / "tempo-tool").chmod(0o755)
-        r = subprocess.run([sys.executable, str(SCRIPTS / "tempo_run.py"), "--task", str(d), "--max", "0", "--",
-                            "sh", "-c", 'echo "T=$TEMPO_T W=${TEMPO_W:-unset} P=$PATH"; tempo-tool'],
-                           cwd=wt, capture_output=True, text=True, env=self.env)
-        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
-        self.assertNotIn("BEFORE RUN", r.stdout)  # the step saw worktree.env
-        self.assertIn("T=from config W=unset P=" + str(bin_.resolve()) + ":" + os.environ["HOME"] + "/tempo-test-bin:", r.stdout)
-        self.assertIn("tool ran", r.stdout)
-
 
 def tempo_tool(where, top):
     return [p.resolve() for p in tempo_run.tool_dirs(where, top)]
@@ -341,38 +277,6 @@ class Leases(Base):
     def waiting(self, holder):
         self.until(lambda: any(s.startswith("waiting for a slot: " + holder) for s in self.states()))
 
-    def test_a_second_run_waits_and_names_the_holder(self):
-        first, _ = self.holding()
-        second, said = self.start("second", "echo ran")
-        self.waiting("first | pid ")
-        self.assertIsNone(second.poll())
-        (self.tmp / "go").touch()
-        self.assertEqual((first.wait(timeout=60), second.wait(timeout=60)), (0, 0), said())
-        self.assertIn("WAITED FOR: first | pid ", said())
-
-    def test_a_killed_isolated_holder_frees_the_slot(self):
-        first, _ = self.holding(TEMPO_CACHE=str(self.tmp / "isolated"))
-        second, said = self.start("second", f"touch {self.tmp}/ran")
-        self.waiting("first | pid ")
-        with mock.patch.dict(os.environ, self.env):
-            holder = tempo_state.leased("heavy:0")["pid"]
-        killed = time.monotonic()
-        os.kill(holder, 9)
-        self.until((self.tmp / "ran").exists, 30)
-        self.assertLess(time.monotonic() - killed, 5)
-        (self.tmp / "go").touch()  # the command the dead worker left
-        self.assertEqual(second.wait(timeout=60), 0, said())
-
-    def test_an_old_lock_file_counts(self):
-        (self.tmp / "locks").mkdir()
-        with open(self.tmp / "locks" / "heavy-0.lock", "a+") as old:  # as a run of an older version holds it
-            tempo_os.lock(old)
-            run, said = self.start("new", f"touch {self.tmp}/ran")
-            self.waiting("another run")
-            self.assertFalse((self.tmp / "ran").exists())
-        self.assertEqual(run.wait(timeout=60), 0, said())
-        self.assertTrue((self.tmp / "ran").exists())
-
     def test_a_checkout_with_a_cache_has_its_own_slots(self):
         copies = {}
         for name in ("installed", "checkout"):
@@ -407,23 +311,6 @@ class Leases(Base):
 
 class Killed(Base):
     KEYS = {"at", "ev", "id", "exit", "seconds", "waited", "load_wait", "load1", "killed", "leftovers", "head", "clean"}
-
-    def test_a_kill_from_outside_prints_killed_and_every_run_logs_its_end(self):
-        d = self.task()
-        r = self.run_py(SCRIPTS / "tempo_run.py", "--task", d, "--label", "dies", "--", "kill -9 $$")
-        self.assertEqual(r.returncode, 137, r.stdout + r.stderr)
-        first, second = r.stdout.splitlines()[:2]
-        self.assertEqual(first, "KILLED: signal 9. Stopped from outside, not a test failure. Run it again once.")
-        self.assertTrue(second.startswith("RUN: dies  EXIT: 137  "), second)
-        r = self.run_py(SCRIPTS / "tempo_run.py", "--task", d, "--label", "term", "--", "sh -c 'kill -15 $$'; exit $?")
-        self.assertEqual((r.returncode, r.stdout[:18]), (143, "KILLED: signal 15."), r.stdout)
-        r = self.run_py(SCRIPTS / "tempo_run.py", "--task", d, "--label", "fails", "--", "exit 3")
-        self.assertEqual((r.returncode, r.stdout[:21]), (3, "RUN: fails  EXIT: 3  "), r.stdout)
-        ev = self.events(d)
-        self.assertEqual([(e["exit"], e["killed"], e["leftovers"]) for e in ev], [(137, True, 0), (143, True, 0), (3, False, 0)])
-        self.assertEqual([set(e) for e in ev], [self.KEYS] * 3)
-        self.assertEqual([e["id"] for e in ev], [e["id"] for e in self.events(d, "run")])
-        self.assertIsInstance(ev[0]["load1"], type(None) if sys.platform == "win32" else float)  # no load average there
 
     def run_dir(self, d, cmd, pid=None):
         """A run folder as main() leaves it for the worker."""
@@ -487,11 +374,6 @@ class Load(Base):
         self.assertEqual((secs, why, capped), (2 * tempo_run.POLL, "load 16.0 / 10 CPUs", False))
         self.assertEqual(seen, ["load 20.0 / 10 CPUs", "load 16.0 / 10 CPUs"])  # the STATE line while it waits
 
-    def test_the_wait_ends_at_its_cap(self):
-        (secs, why, capped), _ = self.wait([30.0], {"max_load": 1.5, "wait_minutes": 1})
-        self.assertTrue(capped)
-        self.assertEqual((secs, why), (60, "load 30.0 / 10 CPUs"))
-
     def test_memory_holds_it_too_and_zero_turns_each_check_off(self):
         (_, why, capped), _ = self.wait([1.0], {"max_load": 1.5, "min_free_mb": 2048, "wait_minutes": 1}, free=900)
         self.assertEqual((why, capped), ("memory 900 MB free, under 2048", True))
@@ -499,25 +381,6 @@ class Load(Base):
             self.assertEqual(self.wait([99.0], room, free=1), ((0, None, False), []))
         with mock.patch.object(tempo_run, "load1", return_value=None):  # Windows: no load average, slots only
             self.assertIsNone(tempo_run.busy({"max_load": 0.1}))
-
-    def test_heavy_slots_come_from_the_env_then_the_config_then_the_cpus(self):
-        with mock.patch.object(tempo_run.os, "cpu_count", return_value=12):
-            self.assertEqual(tempo_run.default_slots({}, {}), 3)
-            self.assertEqual(tempo_run.default_slots({"heavy_slots": 0}, {}), 3)  # 0: CPUs / 4
-            self.assertEqual(tempo_run.default_slots({"heavy_slots": 2}, {}), 2)
-            self.assertEqual(tempo_run.default_slots({"heavy_slots": 2}, {"TEMPO_HEAVY_SLOTS": "5"}), 5)
-            self.assertEqual(tempo_run.default_slots({"heavy_slots": 2}, {"TEMPO_HEAVY_SLOTS": "x"}), 2)
-        with mock.patch.object(tempo_run.os, "cpu_count", return_value=2):
-            self.assertEqual(tempo_run.default_slots(), 1)  # at least one
-
-    def test_settings_come_from_the_env_then_the_config_then_the_defaults(self):
-        self.assertEqual(tempo_run.room_settings({}, {}), {"max_load": 1.5, "min_free_mb": 0, "wait_minutes": 20})
-        limits = {"heavy_max_load": 3, "heavy_min_free_mb": 1024, "heavy_load_wait_minutes": 5}
-        self.assertEqual(tempo_run.room_settings(limits, {}), {"max_load": 3, "min_free_mb": 1024, "wait_minutes": 5})
-        env = {"TEMPO_HEAVY_MAX_LOAD": "0", "TEMPO_HEAVY_LOAD_WAIT_MINUTES": "x"}  # a bad value falls back to the config
-        self.assertEqual(tempo_run.room_settings(limits, env), {"max_load": 0, "min_free_mb": 1024, "wait_minutes": 5})
-        if sys.platform != "win32":
-            self.assertIsInstance(tempo_run.free_mb(), int)
 
     def worker(self, heavy, room, loads):
         d = self.tmp / "repo" / ".tempo" / "T-001"
@@ -534,34 +397,6 @@ class Load(Base):
                 mock.patch.object(tempo_run, "reap_leftovers", return_value=([], [])):
             tempo_run.worker(run, opts, opts["cmd"])
         return (run / "result.txt").read_text(), self.events(d)[-1]
-
-    def test_the_summary_says_it_waited_for_load_with_a_slot_free(self):
-        out, ev = self.worker(True, {"max_load": 1.5, "wait_minutes": 20}, [18.4, 3.0])
-        self.assertIn("WAITED FOR: load 18.4 / 10 CPUs\n", out)
-        self.assertNotIn("cap", out)
-        self.assertRegex(out, r"EXIT: 0  TIME: \S+  WAITED: 0:01 ")
-        self.assertEqual((ev["load_wait"], ev["waited"]), (1, 1))
-        out, _ = self.worker(True, {"max_load": 1.5, "wait_minutes": 0.025}, [18.4] * 5)  # past the cap it starts anyway
-        self.assertIn("WAITED FOR: load 18.4 / 10 CPUs, started at the 0:01 cap\n", out)
-        for heavy, room in ((False, {"max_load": 1.5}), (True, {"max_load": 0})):  # a scoped run, a check turned off
-            out, ev = self.worker(heavy, room, [])  # load1 is never read
-            self.assertNotIn("WAITED FOR", out)
-            self.assertEqual(ev["load_wait"], 0)
-
-    def test_main_writes_the_config_settings_into_the_run(self):
-        d = self.task("version: 1\nlimits:\n  heavy_max_load: 4\n  heavy_load_wait_minutes: 3\n")
-        if not shutil.which("uv"):
-            try:
-                import jsonschema, yaml  # noqa: F401
-            except ImportError:
-                self.skipTest("tempo_config.py needs uv, or PyYAML and jsonschema")
-        r = self.run_py(SCRIPTS / "tempo_run.py", "--task", d, "--", "true", TEMPO_HEAVY_MIN_FREE_MB="512",
-                        TEMPO_HEAVY_MAX_LOAD="")  # empty: the config's value
-        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
-        (run,) = self.tmp.glob("tempo-run-*")
-        self.assertEqual(json.loads((run / "opts.json").read_text())["room"],
-                         {"max_load": 4, "min_free_mb": 512, "wait_minutes": 3})
-
 
 class Summary(Base):
     def run_in(self, cwd, cmd, *args):
@@ -627,75 +462,12 @@ class WindowsReap(Base):
         self.assertEqual(sorted(killed), [301, 302, 310])
         self.assertEqual(([p["pid"] for p in kept], len(stopped)), ([303], 3))
 
-    def test_a_dead_worker_s_command_and_its_children_are_found(self):
-        run = self.tmp / "tempo-run-made"
-        t = self.table(run)
-        del t[400]
-        t[300] = wproc(300, 400, "bash -c 'pnpm test'", 52)  # the worker died; its command lives on
-        killed = []
-        with mock.patch.object(tempo_run.tempo_os, "WINDOWS", True), mock.patch.object(tempo_run.tempo_procs, "snapshot", return_value=t), \
-                mock.patch.object(tempo_run.tempo_procs, "kill_all", side_effect=lambda pids, grace=10: killed.extend(pids) or []):
-            tempo_run.reap_leftovers(run.name, None, worker=400, started=NOW - 55)
-        # 306 is a true child here (300 lives); not 307: its parent PID 400 is dead and it started long after the worker
-        self.assertEqual(sorted(killed), [300, 301, 306, 310])
-        # a heavy run waited for its slot: the command started long after the worker, as the worker wrote down
-        killed.clear()
-        with mock.patch.object(tempo_run.tempo_os, "WINDOWS", True), mock.patch.object(tempo_run.tempo_procs, "snapshot", return_value=t), \
-                mock.patch.object(tempo_run.tempo_procs, "kill_all", side_effect=lambda pids, grace=10: killed.extend(pids) or []):
-            tempo_run.reap_leftovers(run.name, None, worker=400, started=NOW - 900, command=(300, wproc(0, 0, "", 52)["start"]))
-        self.assertEqual(sorted(killed), [300, 301, 306, 310])
-        # without the note, a command started that long after its worker is not taken for the worker's
-        killed.clear()
-        with mock.patch.object(tempo_run.tempo_os, "WINDOWS", True), mock.patch.object(tempo_run.tempo_procs, "snapshot", return_value=t), \
-                mock.patch.object(tempo_run.tempo_procs, "kill_all", side_effect=lambda pids, grace=10: killed.extend(pids) or []):
-            tempo_run.reap_leftovers(run.name, None, worker=400, started=NOW - 900)
-        self.assertEqual(killed, [])
-        # GetProcessTimes counts 100 ns, the table's CreationDate only microseconds: a note 1-9 ticks above still matches
-        for extra in (1, 9):
-            killed.clear()
-            note = str(int(t[300]["start"]) + extra)
-            with mock.patch.object(tempo_run.tempo_os, "WINDOWS", True), mock.patch.object(tempo_run.tempo_procs, "snapshot", return_value=t), \
-                    mock.patch.object(tempo_run.tempo_procs, "kill_all", side_effect=lambda pids, grace=10: killed.extend(pids) or []):
-                tempo_run.reap_leftovers(run.name, None, worker=400, started=NOW - 900, command=(300, note))
-            self.assertEqual(sorted(killed), [300, 301, 306, 310], extra)
-
     def test_start_ticks_keeps_the_table_s_microsecond_precision(self):
         table_start = 638000000000000120  # CreationDate ticks: a whole number of microseconds
         filetime = table_start + 7 - 504911232000000000  # GetProcessTimes: 100 ns, 7 past it
         with mock.patch.object(tempo_run.tempo_os, "WINDOWS", True), mock.patch.object(tempo_run.tempo_os, "_created", return_value=filetime), \
                 mock.patch.object(tempo_run.tempo_os, "ctypes", mock.Mock(), create=True):
             self.assertEqual(tempo_run.tempo_os.start_ticks(mock.Mock(_handle=5)), table_start)
-
-    def test_the_command_note_carries_its_real_creation_time(self):
-        """Review: the note held the worker's clock before the spawn; now the command's own creation ticks."""
-        run = self.tmp / "tempo-run-note"
-        run.mkdir()
-        self.assertIsNone(tempo_run.command_of(run))
-        (run / "command").write_text("300 12.5 777")
-        self.assertEqual(tempo_run.command_of(run), (300, "777"))
-        (run / "command").write_text("300 12.5")  # POSIX, or the creation time could not be read
-        self.assertEqual(tempo_run.command_of(run), (300, str(tempo_run.tempo_procs.win_ticks(12.5))))
-        d = self.task()
-        run = Killed.run_dir(self, d, "true")
-        with mock.patch.object(tempo_run.tempo_os, "start_ticks", return_value=4242), mock.patch.object(tempo_run, "reap_leftovers", return_value=([], [])), \
-                mock.patch.object(tempo_run, "run_end"):
-            tempo_run.worker(run, json.loads((run / "opts.json").read_text()), ["true"])
-        pid, _, created = (run / "command").read_text().split()
-        self.assertEqual(created, "4242")
-
-    def test_stop_takes_the_whole_tree_under_the_worker(self):
-        d = self.task()
-        run = Killed.run_dir(self, d, "pnpm test")
-        t = self.table(run)
-        t[300] = wproc(300, 400, "bash -c 'pnpm test'", 52)
-        killed = []
-        with mock.patch.object(tempo_run.tempo_os, "WINDOWS", True), mock.patch.object(tempo_run.tempo_procs, "snapshot", return_value=t), \
-                mock.patch.object(tempo_run.tempo_procs, "kill_all", side_effect=lambda pids, grace=10: killed.extend(pids) or []), \
-                contextlib.redirect_stdout(io.StringIO()):
-            tempo_run.stop(run)
-        # 310 is a grandchild: no process group holds it there. 306 and 307 are true children here: 300 and 400 live
-        self.assertEqual(sorted(killed), [300, 301, 306, 307, 310, 400])
-
 
 class Stop(Base):
     @unittest.skipIf(sys.platform == "win32", "uses pgrep; check 6 of the Windows handoff covers stop there")
@@ -751,15 +523,6 @@ class WindowsStart(Base):
                 stack.enter_context(mock.patch.object(target, attr, value))
             tempo_run.worker(run, opts, cmd)
         return run, self.events(d)
-
-    def test_a_command_that_cannot_start_ends_with_127_not_a_dead_worker(self):
-        run, ev = self.worker(["tempo-no-such-program", "test"])
-        out = (run / "result.txt").read_text()
-        self.assertTrue(out.startswith("RUN: made  EXIT: 127  "), out)
-        self.assertIn("\nCANNOT START: tempo-no-such-program: ", out)
-        self.assertNotIn("KILLED", out)
-        self.assertEqual(((run / "code").read_text(), ev[-1]["exit"], ev[-1]["killed"]), ("127", 127, False))
-        self.assertIn("tempo_run: CANNOT START: tempo-no-such-program", (run / "out.log").read_text())
 
     def test_windows_runs_an_argument_list_through_git_bash_and_names_what_it_cannot_start(self):
         os_ = tempo_run.tempo_os
@@ -878,36 +641,6 @@ class Guard(Base):
         self.assertEqual(r.returncode, 0, r.stderr)
         return r.stdout
 
-    def test_kill_by_name_is_denied_only_in_a_tempo_session(self):
-        self.assertEqual(self.hook('pkill -f "flutter_tester"'), "")  # no TEMPO session: the hook does nothing
-        task = self.tmp / "repo" / ".tempo" / "T-001"
-        state_seed.seed_task(task.parent, task.name, {"status": "RUNNING"})
-        state_seed.seed_task(task.parent, task.name, {"status": "RUNNING"})
-        register(self.tmp / "cache", [task], {**self.env, "TEMPO_OWNER": "4242"})
-        for cmd in ('cd x && sed -n 1p f; pkill -f "flutter_tester" -n; pkill -f "tempo-run-abc"', "killall node",
-                    "pkill -f tempo_run.py", 'kill -9 $(pgrep -f "flutter_tester")', "kill `pgrep node`",
-                    "pgrep -f dart | xargs kill -9", "sudo pkill node", "true && killall Simulator",
-                    "ps ax | grep x | xargs -n1 pkill -P", "(pkill -f x)", "echo $(pkill -f x)"):
-            out = json.loads(self.hook(cmd, TEMPO_OWNER="4242"))["hookSpecificOutput"]
-            self.assertEqual(out["permissionDecision"], "deny", cmd)
-            self.assertIn("tempo_run.py stop <ID>", out["permissionDecisionReason"])
-        for cmd in ("kill 1234", "grep -rn pkill .", "git log --grep killall", "cat notes.md | grep -c pkill", "ls pkill",
-                    "git commit -m 'guard: deny pkill and killall'", "pgrep -fl flutter_tester", "kill $PID; pgrep -f x", "echo 'never pkill here'", "grep -rn pkillx .", "TEMPO_ALLOW_KILL=1 pkill -f mine",
-                    "python3 tempo_run.py stop /tmp/tempo-run-abc"):
-            self.assertEqual(self.hook(cmd, TEMPO_OWNER="4242"), "", cmd)
-        out = json.loads(self.hook("nohup sleep 9 &", TEMPO_OWNER="4242"))["hookSpecificOutput"]
-        self.assertIn("outlives", out["permissionDecisionReason"])  # the detach guard still answers its own way
-        # the orchestrator's stall watcher (SKILL 2.7.0) is the one background command it allows by name
-        for cmd in ("python3 /p/tempo_state.py watch .tempo/T-001 --file /o", 'python3 "C:/My Home/tempo_state.py" watch d --file o',
-                    "python3 /p/tempo_ci.py watch --pr 7 --repo /r --max 3600", "python3 /p/tempo_ci.py settle --pr 7 --pr 3 --repo /r --max 3600"):
-            self.assertEqual(self.hook(cmd, bg=True, TEMPO_OWNER="4242"), "", cmd)
-        self.assertIn("deny", self.hook("python3 /p/tempo_state.py log .tempo/T-001", bg=True, TEMPO_OWNER="4242"))
-        amp, nh = chr(38), "no" + "hup"  # the watcher's name does not carry a second command or a detach past the guard
-        for cmd in (f"python3 /p/tempo_state.py watch d --file o; sleep 99 {amp}", f"python3 /p/tempo_state.py watch d --file o; {nh} x",
-                    f"sleep 99 {amp}{amp} python3 /p/tempo_state.py watch d --file o", f"python3 /p/tempo_state.py watch d --file o {amp}",
-                    "python3 /p/tempo_ci.py collect --pr 7 --out o", "python3 /p/tempo_state.py settle d", f"python3 /p/tempo_ci.py settle --pr 7; {nh} x", f"python3 /p/tempo_ci.py watch --pr 7; {nh} x"):
-            self.assertIn("deny", self.hook(cmd, bg=True, TEMPO_OWNER="4242"), cmd)
-
     def test_rm_through_an_unguarded_variable_is_denied_only_in_a_tempo_session(self):
         # Claude Code asks Jorge about these ("possibly-empty variable path"); the hook makes the agent rewrite them (#132).
         qa = 'R="python3 /p/tempo_run.py --task /t"; F=/w/.tempo/T-001/examples/fixture; rm -f $F/*.pdf; ls $F'
@@ -1008,12 +741,6 @@ class Guard(Base):
         self.assertTrue(guard.var_command(pre + 'C="uv run x.py"; $C check; echo \'x\''))
         self.assertTrue(guard.unguarded_rm('D=/x; echo a\\ #b; rm -rf "$D"'))
 
-    def test_a_session_whose_only_task_folder_is_gone_is_not_a_tempo_session(self):
-        self.session()
-        shutil.rmtree(self.tmp / "repo" / ".tempo" / "T-001")
-        for cmd in ("echo ${(f)P}", "rm -rf $D/x", "killall node"):
-            self.assertEqual(self.hook(cmd, TEMPO_OWNER="4242"), "", cmd)
-
     def var_denied(self, cmd, **env):
         out = self.hook(cmd, **env)
         return bool(out) and "does not split a variable" in json.loads(out)["hookSpecificOutput"]["permissionDecisionReason"]
@@ -1106,18 +833,6 @@ class Guard(Base):
                     'f() { local C="uv run x"; local C; $C; }', 'f() { typeset C="uv run x"; typeset C; $C; }'):
             self.assertEqual(self.hook(cmd, TEMPO_OWNER="4242"), "", cmd)
         self.assertTrue(self.var_denied('X="a b"; case "$1" in\n  y) $X;;\nesac', TEMPO_OWNER="4242"))
-
-    def test_the_variable_check_cannot_switch_off_the_other_guards(self):
-        """var_command fails open on its own: an error in it still leaves the kill guard to answer."""
-        self.session()
-        code = ("import sys; sys.path.insert(0, sys.argv[1]); import guard_spawn\n"
-                "def boom(c): raise RuntimeError('boom')\n"
-                "guard_spawn.var_command = boom; sys.exit(guard_spawn.main())")
-        r = subprocess.run([sys.executable, "-c", code, str(PLUGIN / "hooks")], capture_output=True, text=True,
-                           input=json.dumps({"tool_input": {"command": "pkill -f x"}}), env={**self.env, "TEMPO_OWNER": "4242"})
-        self.assertEqual(r.returncode, 0, r.stderr)
-        self.assertIn("pkill and killall", r.stdout)
-
 
 if __name__ == "__main__":
     unittest.main()

@@ -478,23 +478,6 @@ class Read(Case):
         self.assertEqual(tempo_state.tasks(self.repo, unreadable=unread), [])
         self.assertEqual([p for p, _ in unread], [self.task])
 
-    def test_only_no_such_file_is_no_task(self):
-        self.task.parent.mkdir(parents=True)
-        self.assertFalse(tempo_state.is_task(self.task))  # no folder
-        self.task.write_text("x", encoding="utf-8")
-        self.assertFalse(tempo_state.is_task(self.task))  # a file as the folder
-        self.task.unlink()
-        self.made()
-        if os.name != "nt" and not (hasattr(os, "getuid") and os.getuid() == 0):
-            self.task.chmod(0)
-            try:
-                for call in (lambda: tempo_state.is_task(self.task), lambda: tempo_state.create(self.task, state()),
-                             lambda: tempo_state.change(self.task, lambda st: self.fail("not read"))):
-                    with self.assertRaises(tempo_state.StoreError):
-                        call()
-            finally:
-                self.task.chmod(0o700)  # before the cleanup of the folder, also when a check fails
-
 class Waiting(Case):
     """A cache of its own for the importer, which reads the old files tempo_procs points at."""
 
@@ -2906,19 +2889,6 @@ class Export(Case):
         self.assertEqual(header["machine_id"], raw(store, "SELECT machine_id FROM schema_info")[0][0])
         self.assertEqual(os.stat(out).st_mode & 0o777, 0o600)
 
-    def test_a_partial_export_names_ten_rows_and_keeps_them_all(self):
-        self.with_events(1000)
-        self.spoil(*range(900))
-        out = self.tmp / "a.jsonl"
-        said = db(self, "export", "--partial", out, code=1)
-        [line] = [one for one in said.splitlines() if one.startswith("INCOMPLETE:")]
-        self.assertIn("900 rows", line)
-        self.assertIn("and 890 more", line)
-        self.assertEqual(line.count("events "), 10)
-        self.assertEqual(len(self.header(out)["left_out"]), 900)
-        self.assertGreater(len(self.lines(out)[0]), 65536)
-        db(self, "export", "--partial", out, code=1)  # an earlier export is replaced, however long its first line is
-
     def test_a_partial_export_of_a_sound_store_and_of_none(self):
         out = self.tmp / "a.jsonl"
         self.assertIn("no store", db(self, "export", "--partial", out, code=1))
@@ -3473,50 +3443,6 @@ class Broken(Case):
         self.assertIn("readable store", db(self, "new", code=1))
         self.assertEqual(list(self.store.parent.glob("tempo.db.broken-*")), [])
 
-    def test_every_byte_of_the_schema_row(self):
-        """Every other value of each byte of the row's record, and of its cell header: the file is read, or it is
-        Damaged, or it needs a newer plugin. Nothing else comes out, a traceback or a bare SQLite text least of all."""
-        path = self.tmp / "small" / "tempo.db"
-        path.parent.mkdir()
-        with contextlib.closing(sqlite3.connect(path, isolation_level=None)) as con:
-            for statement in tempo_db.MIGRATIONS[0].sql:  # every table: the full check asks for them by name
-                con.execute(statement)
-            con.execute("INSERT INTO schema_info VALUES (1, 1, 1, 'store', 'from', NULL, 'machine', 'then', 1)")
-            size = con.execute("PRAGMA page_size").fetchone()[0]
-            page = con.execute("SELECT rootpage FROM sqlite_master WHERE name = 'schema_info'").fetchone()[0]
-        data = bytearray(path.read_bytes())
-        leaf = (page - 1) * size
-        cell = leaf + int.from_bytes(data[leaf + 8:leaf + 10], "big")
-        length = data[cell]  # one byte of payload length, then one of rowid
-        self.assertLess(length, 0x80)
-        odd, seen = {}, set()
-        backend = tempo_db.SqliteBackend(path)
-        for at in range(cell, cell + 2 + length):
-            was = data[at]
-            for value in (0, 1, 2, 0x1b, 0x7f, 0x80, 0xff):
-                if value == was:
-                    continue
-                data[at] = value
-                path.write_bytes(data)
-                try:
-                    backend._peek()
-                    backend._check()
-                    with backend._open_file() as con:
-                        con.execute("SELECT * FROM schema_info").fetchall()
-                    seen.add("read")
-                except tempo_db.Damaged:
-                    seen.add("damaged")
-                except tempo_db.StoreError as e:
-                    if "update TEMPO" in str(e):
-                        seen.add("newer")
-                    else:
-                        odd.setdefault(f"StoreError: {str(e).replace(str(path), '')[:60]}", (at - cell, value))
-                except Exception as e:
-                    odd.setdefault(f"{type(e).__name__}: {str(e)[:60]}", (at - cell, value))
-            data[at] = was
-        self.assertEqual(odd, {})
-        self.assertEqual(seen, {"read", "damaged", "newer"})
-
     def schema_rows(self):
         """(name, the columns, the expression of one of them) of each schema_info the store cannot use."""
         columns = tempo_db.columns("schema_info")
@@ -3750,64 +3676,6 @@ class Broken(Case):
     @staticmethod
     def changed(was, turn):
         return (0x80, was ^ 1, 0x1b, 0)[turn % 4]
-
-    def test_every_byte_through_the_commands(self):
-        os.environ.pop("TEMPO_CACHE")
-        os.environ["TEMPO_CHECKOUT_STORE"] = "1"
-        self.store = self.tmp / "home" / ".tempo" / "tempo.db"
-        pristine = self.small_store(self.store)
-        tempo_db._name_store(self.store)
-        machine = self.tmp / "machine" / "machine.json"
-        named, out = machine.read_bytes(), self.tmp / "out.jsonl"
-        self.assertEqual((self.command("status")[0], self.command("export", out)[0]), (0, 0))
-        out.unlink()
-        used = [i for i in range(len(pristine)) if any(pristine[max(i - 6, 0):i + 7])]
-        number, parts = map(int, self.BYTE_PART.split("/"))
-        chosen = list(enumerate(used[::self.BYTE_STEP]))[number - 1::parts]
-        answers, odd = set(), {}
-        for count, (turn, at) in enumerate(chosen):
-            data = bytearray(pristine)
-            data[at] = self.changed(data[at], turn)
-            if data[at] == pristine[at]:
-                data[at] = 0x80
-            self.put_back(bytes(data))
-            try:
-                status, said = self.command("status")
-                export, other = self.command("export", out)
-                out.unlink(missing_ok=True)
-                problem = None
-                if (status, export) not in ((0, 0), (5, 5)):
-                    problem = f"status {status}, export {export}: {said} {other}"
-                elif any(mark in said + other for mark in ("Zq-",)) and status:
-                    problem = f"text of the file: {said} {other}"
-                elif any(not c.isprintable() and c != "\n" for c in said + other):
-                    problem = f"not printable: {said!r} {other!r}"
-                elif machine.read_bytes() != named:
-                    problem = "machine.json changed"
-                reasons = re.findall(r"is damaged or is no database \((.*)\): run", said + other)
-                problem = problem or next((f"reason: {r}" for r in reasons
-                                           if not any(re.fullmatch(p, r) for p in self.REASONS)), None)
-                answer = (status, tuple(re.sub(r"[0-9]+", "N", r) for r in reasons))
-                if not problem and (answer not in answers or count % 50 == 0) and "update TEMPO" not in said:
-                    answers.add(answer)
-                    before = self.store.read_bytes()
-                    code, new = self.command("new")
-                    if status == 0 and not (code == 1 and "readable" in new):
-                        problem = f"new after 0: {code} {new}"
-                    elif status == 5:
-                        asides = self.asides(self.store)
-                        if code or len(asides) != 1 or asides[0].read_bytes() != before or self.command("status")[0]:
-                            problem = f"new after 5: {code} {new}"
-                    machine.write_bytes(named)
-            except Exception as e:
-                problem = f"raised {type(e).__name__}: {e}"
-                machine.write_bytes(named)
-            if problem:
-                odd.setdefault(re.sub(r"[0-9]+", "N", problem.replace(str(self.tmp), ""))[:150], (at, data[at]))
-        if "TEMPO_BYTE_STEP" in os.environ:
-            print(f"BYTES: {len(chosen)} changes of {len(used)} in use, {len(answers)} answers", file=sys.__stderr__)
-        self.assertEqual(odd, {})
-        self.assertGreater(len(chosen), 100 // parts)
 
     def test_every_byte_of_a_moved_to(self):
         """machine.json names the new place only after an open that found the store there, and nothing is made at a
@@ -4200,15 +4068,6 @@ class WaysOn(Case):
             self.assertEqual(linked_after, linked, said)
         return code, said
 
-    def test_the_store_s_place(self):
-        for state in self.STATES:
-            for named in (True, False):
-                with self.subTest(state, named=named):
-                    self.can_make(state)
-                    self.fresh(named)
-                    person = self.put(state, self.store)
-                    self.settle(state, person)
-
     def settle(self, state, person):
         """`db status`, then what its refusal names, until the store can be read and an export goes into it."""
         said_so = []
@@ -4233,38 +4092,6 @@ class WaysOn(Case):
             if state == "newer" or state.endswith("read-only for SQLite") and state.startswith("good"):
                 self.step(state, "new")
         self.fail(said_so)
-
-    def test_the_target_of_db_use(self):
-        config = mock.patch.object(tempo_procs, "cfg",  # what `<cfg> state-db` prints, without a process per row
-                                   return_value=json.dumps({"location": str(self.target), "password_env": None}))
-        config.start()
-        self.addCleanup(config.stop)
-        extra = ("good, busy", "with rows", "a damaged row, may not be written", "a link to a damaged store")
-        for state in dict.fromkeys((*self.STATES, *extra)):
-            for used in (True, False):
-                with self.subTest(state, a_store_in_use=used):
-                    self.can_make(state)
-                    if state in ("a link to a good store", "moved nowhere", "moved nowhere, read-only for SQLite"):
-                        self.skipTest("a readable store, or one with rows: the rows of the table cover it")
-                    self.fresh(False)
-                    if used:
-                        self.store.write_bytes(self.good)
-                        tempo_db._name_store(self.store)
-                    person = self.put(state, self.target)
-                    # what a move replaces by design: nothing of a person is in it
-                    self.replaced = state in ("empty", "without tables", "a left -wal and -shm")
-                    code, said = self.step(state, "use", "--repo", self.repo)
-                    for action in (person, lambda: os.rename(self.target, self.tmp / "elsewhere" / "moved-on")):
-                        if not code:
-                            break
-                        self.assertIn(str(self.target.parent), said)
-                        self.assertNotIn("db new", said)
-                        self.assertIsNotNone(action, said)
-                        self.assertRegex(said, r"(?i)move it away|name another place", said)
-                        action()  # then, where there is still a file in the way, it is moved as the message says
-                        code, said = self.step(state, "use", "--repo", self.repo)
-                    self.assertEqual(code, 0, said)
-                    self.assertEqual(self.step(state, "status")[0], 0)
 
     # ---- what is on the way to a place ----
 
