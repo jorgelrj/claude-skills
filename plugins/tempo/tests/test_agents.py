@@ -367,9 +367,8 @@ class ReviewDisciplineTest(unittest.TestCase):
 
     def test_every_pr_base_of_a_base_run_is_the_state_pr_base(self):
         orch = self.read("skills/orchestrator/SKILL.md")
-        for needle in ("`<ci> approvals --base <pr.base>", "commits/<pr.base>/check-runs", "fail on <pr.base> too"):
-            line = next(l for l in orch.splitlines() if needle in l)
-            self.assertIn("the PR base in `<state> show <dir>` §1 when the run set `--base`", line, needle)
+        line = next(l for l in orch.splitlines() if "`<ci> approvals --base <pr.base>" in l)
+        self.assertIn("the PR base in `<state> show <dir>` §1 when the run set `--base`", line)
 
     def test_a_bug_flow_judges_costly_questions_again_at_handoff(self):
         """The bug flow has no SPEC at any lane: an autopilot GATE-CLARIFY's COSTLY-tagged assumption is judged again

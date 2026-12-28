@@ -4,7 +4,7 @@
 It asks GitHub one thing: whether each recorded PR merged. It never reads checks, uses no model and needs no session.
 Merged means that the merge commit is in the FINAL base branch: a PR merged into the PR below it lands once that one
 is in the base too. Once a task's main PR landed, its staged local docs are applied. Once no PR and no follow-up of the
-task is open, its ticket moves to `sync.merged`, a task still parked at its merge ends DONE, and
+task is open, its ticket moves to `sync.merged`, a task an older TEMPO left waiting on its merge ends DONE, and
 `tempo_branches.py finish` removes its worktrees and branches. A workspace task lands as a whole: each child in its own
 repo, the ticket and the workspace docs once every child landed.
 
@@ -14,8 +14,8 @@ goes on where it was. One landing runs at a time on a machine.
 
 Usage: tempo_land.py <command> [args]
   run    [--repo R] [--task DIR]... [--dry-run] [--docs-only]
-                                   --repo (default: this checkout): every task of it that is DONE or parked at its
-                                   merge, tasks without a PR too: their worktrees and branches whose work is safe go.
+                                   --repo (default: this checkout): every task of it that is DONE or only waits on
+                                   its merge, tasks without a PR too: their worktrees and branches whose work is safe go.
                                    --task: this one only, also while its own session is at CI-WAIT. --dry-run changes
                                    nothing. --docs-only applies the docs of a task that was dropped, nothing else.
   run    --scheduled               every task of this machine that waits on a merge, and nothing else. It leaves a
@@ -33,7 +33,7 @@ Lines of `run`, each `<WORD>: <project>/<task> ...`:
   OPEN: <url> | CLOSED: <url>          not merged; a main PR that closed unmerged lands nothing
   HOLD: <why>                          merged but not in the final base yet, a follow-up is open, or the like
   DOCS: | TICKET: | CLEANUP: <line>    what tempo_docs.py apply, tempo_config.py sync and tempo_branches.py finish said
-  ENDED: DONE                          a task that was parked at its merge
+  ENDED: DONE                          a task that still waited on its PR
   RETRY: <what failed>                 the next run tries it again
   LEFT: <what>                         a person has to look: a local doc they changed or that conflicts, a ticket that
                                        could not be moved, work that never shipped
@@ -259,7 +259,8 @@ def name_of(d):
 
 
 def parked(st):
-    """A task that only waits for its merge: at CI-WAIT with a green PR or its watch, or at a GATE-PR."""
+    """A task that nothing but its PR holds: at CI-WAIT with its watch, or on pr.md, where TEMPO 0.54.0 or older left a
+    merge wait or a GATE-PR."""
     if st.get("status") == "WAITING-ON-JORGE":
         return st.get("stage") in ("SHIP", "CI-WAIT") and Path(st.get("waiting") or "").name == "pr.md"
     return st.get("status") == "RUNNING" and st.get("stage") == "CI-WAIT" and bool(WATCHING.match(st.get("next") or ""))

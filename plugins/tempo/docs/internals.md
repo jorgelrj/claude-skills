@@ -46,7 +46,7 @@ A task is found by its folder. The `.task` file in the folder holds the task's i
 
 A task ends as DONE, FAILED, ABORTED or DROPPED. DROPPED is written only by `tempo_state.py drop` (through `tempo_stale.py drop`): the task is given up on, its folder stays until it is archived, and `tempo_state.py wait` refuses it. Its `dropped` field holds `at`, `why`, `by`, the `evidence` and `guards` the scan found, the `followups` it carried and the `children` dropped with it. A `drop` and a `revive` event are added; `revive` (only through `/tempo:resume <task> revive`) clears the field and sets the task RUNNING again.
 
-Keys added in 0.44.0: `pr_base` and `draft` (`--base`, `--draft`), `from` (`--from <inv-id>`), `fleet` (the fleet key, copied from `$TEMPO_FLEET` at `init`), and `review_audit` (`result` OK, FAIL or ACCEPTED, `missing`, `unreviewed`, `head`, `at`), written by `reviews --record`. Flows `QA` and `INV` start at QA and INVESTIGATE and may move only to DONE; they refuse `--parent`, `--mode PLAN-ONLY`, `--explain`, `--draft`, `--pr-base` and `--from`, and a QA FAIL prints no LOOP-LIMIT line. A `--draft` task is refused CI-WAIT.
+Keys added in 0.44.0: `pr_base` and `draft` (`--base`, `--draft`), `from` (`--from <inv-id>`), `fleet` (the fleet key, copied from `$TEMPO_FLEET` at `init`), and `review_audit` (`result` OK, FAIL or ACCEPTED, `missing`, `unreviewed`, `head`, `at`), written by `reviews --record`. Flows `QA` and `INV` start at QA and INVESTIGATE and may move only to DONE; they refuse `--parent`, `--mode PLAN-ONLY`, `--explain`, `--draft`, `--pr-base` and `--from`, and a QA FAIL prints no LOOP-LIMIT line. A PR entry's `quiet` (`at`, `head`, `notes`, `base_red`) is what the watch found when the PR was green and quiet.
 
 ### The review audit's agent check
 
@@ -90,7 +90,7 @@ Keys added in 0.44.0: `pr_base` and `draft` (`--base`, `--draft`), `from` (`--fr
 | `agents/builder.md` | Builds one Work Order in its own worktree: preflight, stop on anything unclear, test-first build, report; fixes findings. |
 | `agents/integrator.md` | Resolves a merge conflict or places a failure when `tempo_integrate.py` hands one over, then runs the script again; does a rebase the script gave up on. |
 | `agents/reviewer.md` | Reviews the diff through one lens, or pre-checks a Spec; writes candidate findings only. |
-| `agents/verifier.md` | Checks, dedupes, ranks and assigns findings; judges a changed repro test; audits the run before GATE-PR. |
+| `agents/verifier.md` | Checks, dedupes, ranks and assigns findings; judges a changed repro test; audits the run before the PR opens. |
 | `agents/qa.md` | Runs the product and checks each criterion at its depth, with evidence; in JOINT mode checks a workspace task's branches together; in STANDALONE mode runs `/tempo:qa` on any PR and sends failures to its author. |
 
 ## Skills
@@ -127,14 +127,14 @@ All are Python, standard library only, except `tempo_config.py` (PyYAML, jsonsch
 | `orchestrator/scripts/tempo_audit.py` | the audit checks before the PR that a script can decide; passes or hands over to the verifier |
 | `orchestrator/scripts/tempo_base.py` | fetches the base and fast-forwards the local branch, or stops; `moved` lists the files a task and its new base both changed; `carry` keeps a QA pass over a base update |
 | `orchestrator/scripts/tempo_baseline.py` | which tests and checks already fail on the base commit; reads the failing names from a log |
-| `orchestrator/scripts/tempo_ci.py` | CI-WAIT: watches a PR's checks, reviews and comments, collects what a red check says, reads approvals, settles several PRs; `snapshot` takes one read-only look at each PR |
+| `orchestrator/scripts/tempo_ci.py` | CI-WAIT: watches a PR until it is green and quiet, keeps which checks are red on the base (`.tempo/baselines/base-red.json`, shared by the repo's tasks), collects what a red check says, reads approvals, settles several PRs; `snapshot` takes one read-only look at each PR |
 | `orchestrator/scripts/tempo_stack.py` | GitHub stacks of pull requests: `status` shows a PR's stack, `link` puts PRs into one, `merge` merges a PR and the open ones below it, only when a person says merge; nothing in TEMPO calls it yet |
 | `orchestrator/scripts/tempo_evidence.py` | posts the QA report a push rests on as a PR comment, screenshots attached through gh; `render --standalone` for a `/tempo:qa` report |
 | `orchestrator/scripts/tempo_report.py` | collects a run's context and files a TEMPO issue |
 | `orchestrator/scripts/tempo_notify.py` | the notifier: `wait` starts its `alert`; a scheduler runs `tick` (reminders, quiet hours, the daily digest, one per Slack destination and one Pushover digest for the machine); `relay` alerts a held worker question at once, `hold` is the timer that alerts it when the hold ends; `test`, `list`, `dismiss`, `preview`, and `install`, `uninstall`, `status` for the scheduler |
 | `orchestrator/scripts/tempo_notify_channels.py` | the channels the notifier sends through: Pushover, Slack (webhook or bot), the desktop banner; redacts secrets from what it prints |
 | `orchestrator/scripts/tempo_notify_install.py` | installs, removes and reports the scheduled `tick` (launchd, systemd, cron or schtasks), and tests `gh` and the ticket tool from the job itself |
-| `orchestrator/scripts/tempo_land.py` | after a merge, with no session: moves the ticket, applies the staged local docs, ends a parked task, removes its worktrees and branches; run by `tick` and `/tempo:cleanup` |
+| `orchestrator/scripts/tempo_land.py` | after a merge, with no session: moves the ticket, applies the staged local docs, ends a task an older version left waiting, removes its worktrees and branches; run by `tick` and `/tempo:cleanup` |
 | `orchestrator/scripts/tempo_ticket.py` | the ticket ledger, and which cards the tracker sync may move |
 | `orchestrator/scripts/tempo_dash.py` | the dashboard's local, read-only server; serves `dashboard.html`, `/api/tasks` and `/api/prs`; `list` and `prs` in the terminal |
 | `orchestrator/scripts/tempo_inv.py` | `find` lists a ticket's investigations; `check` says which answers are stale at a run's head. Writes nothing |

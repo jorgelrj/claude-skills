@@ -125,8 +125,8 @@ Commands:
                                          links [{kind blocks|blocked_by|other, rel, key}], labels, priority,
                                          description}. Bad flags: TICKETS: FAILED <why>, exit 1; the tracker
                                          or its tool fails: TICKETS: FAILED <why>. Fix: <how>, exit 2
-  ci-rules [--out FILE]                  the repo's pr.ignored_checks, pr.reviewers, pr.reviewer_wait_minutes and
-                                         pr.open_findings as JSON, for `tempo_ci.py --rules FILE`. --out writes
+  ci-rules [--out FILE]                  the repo's pr.ignored_checks, pr.required_checks, pr.reviewers,
+                                         pr.reviewer_wait_minutes and pr.open_findings as JSON, for `tempo_ci.py --rules FILE`. --out writes
                                          FILE and prints CI-RULES: FILE  reviewers <n>  ignored <n>
   ticket-news KEY --task DIR [--start | --ack]
                                          what changed on the ticket since the task read it. --start saves its
@@ -1389,7 +1389,7 @@ def ticket_comment(cfg, cwd, key, task, body_file):
 
 def ci_rules(cfg):
     pr = cfg.get("pr") or {}
-    return {k: pr.get(k) for k in ("ignored_checks", "reviewers", "reviewer_wait_minutes", "open_findings") if pr.get(k) is not None}
+    return {k: pr.get(k) for k in ("ignored_checks", "required_checks", "reviewers", "reviewer_wait_minutes", "open_findings") if pr.get(k) is not None}
 
 
 # ---------- listing a source's tickets (tickets, for /tempo:campaign) ----------
@@ -2762,12 +2762,8 @@ def link_gaps(repo, cfg):
 # ---------- platform targets ----------
 
 def ci_gaps(cfg):
-    """Settings that make CI-WAIT a trap."""
+    """Settings that make CI-WAIT wait for nothing, or for the wrong thing."""
     out, rounds = [], (cfg.get("limits") or {}).get("ci_rounds") or 0
-    if rounds and (cfg.get("pr") or {}).get("draft"):
-        out.append("limits.ci_rounds waits for the PR to merge, and a draft PR never merges; set pr.draft: false")
-    if rounds and (cfg.get("pr") or {}).get("tool") == "none":
-        out.append("limits.ci_rounds is set but pr.tool is none: there is no PR to wait on")
     both = sorted(set((cfg.get("pr") or {}).get("required_checks") or []) & set((cfg.get("pr") or {}).get("ignored_checks") or []))
     if both:
         out.append(f"pr.ignored_checks and pr.required_checks both name {', '.join(both)}: a check CI-WAIT ignores is not waited for")
@@ -2787,6 +2783,9 @@ def setting_notes(cfg):
                    "runs the whole suite. Remove it when it suits you; a target only CI should run takes run: ci")
     if (cfg.get("gates") or {}).get("fast_lane"):
         out.append("NOTE: gates.fast_lane: for the next version of TEMPO; this one does not use it")
+    if (cfg.get("limits") or {}).get("merge_wait_minutes") is not None:
+        out.append("NOTE: limits.merge_wait_minutes is not used any more: a task ends when its PR is green and quiet, and "
+                   "never waits for the merge. Remove it when it suits you")
     return out
 
 

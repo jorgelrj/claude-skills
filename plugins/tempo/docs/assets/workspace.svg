@@ -1,6 +1,6 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1000 380" width="1000" height="380" role="img" aria-labelledby="t d">
 <title id="t">A TEMPO workspace task</title>
-<desc id="d">Run from a folder of repos that has .tempo/workspace.yaml. Triage reads the repo list, one cross-repo scout per repo reports what it must change and the contracts it shares, and the architect writes plan.md with one slice per repo and typed dependencies. The run stops at the PLAN gate. Then one child task per repo runs its own build, review and QA and opens a draft PR; a blocks-start dependency makes a child wait until its source integrates. Joint QA checks all task branches together, then the PRs are marked ready in blocks-merge order and you merge them.</desc>
+<desc id="d">Run from a folder of repos that has .tempo/workspace.yaml. Triage reads the repo list, one cross-repo scout per repo reports what it must change and the contracts it shares, and the architect writes plan.md with one slice per repo and typed dependencies. The run stops at the PLAN gate. Then one child task per repo runs its own build, review and QA and opens a draft PR; a blocks-start dependency makes a child wait until its source integrates. Joint QA checks all task branches together, then the PRs are marked ready, except one that must merge after another, and you merge them in that order.</desc>
 <style>text{font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Helvetica,Arial,sans-serif;fill:#1f2328}.box{fill:#f6f8fa;stroke:#57606a;stroke-width:1.2}.name{font-size:13px;font-weight:600}.sub{font-size:10.5px;fill:#57606a}.flow{stroke:#57606a;stroke-width:1.4;fill:none}.dep{stroke:#0969da;stroke-width:1.4;fill:none;stroke-dasharray:5 3}.gate{fill:#fff8c5;stroke:#9a6700;stroke-width:1.2}.gtext{font-size:11px;font-weight:600;fill:#7d4e00}.tie{stroke:#9a6700;stroke-width:1;stroke-dasharray:3 3}.note{font-size:10.5px;fill:#0969da}.small{font-size:11px;fill:#57606a}.head{font-size:12px;fill:#57606a}</style>
 <defs><marker id="ar" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="#57606a"/></marker><marker id="ab" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="#0969da"/></marker></defs>
 <rect x="0" y="0" width="1000" height="380" rx="10" fill="#ffffff"/>
@@ -58,8 +58,8 @@
 <text class="gtext" x="918.0" y="60" text-anchor="middle">PR: you merge</text>
 <text class="note" x="490" y="300">dashed blue: blocks-start, web starts once api has integrated</text>
 <text class="small" x="490" y="318">up to limits.max_parallel_children children at once; tracker.md holds each one's stage</text>
-<text class="small" x="978" y="214" text-anchor="end">a blocks-merge target is ready</text>
-<text class="small" x="978" y="228" text-anchor="end">only after its source merged</text>
+<text class="small" x="978" y="214" text-anchor="end">a blocks-merge target stays a draft</text>
+<text class="small" x="978" y="228" text-anchor="end">until its source merged</text>
 <rect class="gate" x="26" y="342" width="30" height="16" rx="8"/>
 <text class="small" x="64" y="355">stops for you</text>
 <text class="small" x="160" y="355">Each repo's child task lives in &lt;repo&gt;/.tempo/&lt;task-id&gt;/; the workspace task folder holds plan.md and tracker.md.</text>
