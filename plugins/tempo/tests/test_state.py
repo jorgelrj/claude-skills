@@ -657,8 +657,16 @@ class OldState(Base):
         self.state("set", "--ci-limit", "3")
         self.assertNotIn("LIMIT", self.state("bump", "ci"))  # `ci-limit <old + 1>` gives one more round
         self.state("log", "CI-WAIT", "ci/round-3.md", "PASS")
+        self.state("pr", "quiet", "1", "--data", '{"head": "a1", "base_red": ["lint"]}')
         self.state("set", "--stage", "DONE")
         self.assertEqual(self.json()["status"], "DONE")
+        # `--onto` opens it again: no round is used, the round files' numbers go on, and the old GREEN is gone
+        self.state("set", "--status", "RUNNING", "--stage", "CI-WAIT", "--ci-limit", "1")
+        self.assertNotIn("quiet", self.json()["prs"][0])
+        self.assertIn("CI rounds: 0 of 1", self.state("show"))
+        self.assertNotIn("LIMIT", self.state("bump", "ci", "--next", "CI round {n}: collect"))
+        self.assertEqual(self.json()["next"], "CI round 4: collect")
+        self.assertIn("LIMIT: ci rounds 2 of 1", self.state("bump", "ci", code=1))
 
     def test_init_with_a_ci_limit(self):
         self.init("--ci-limit", "3")

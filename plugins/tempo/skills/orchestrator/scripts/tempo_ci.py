@@ -39,7 +39,7 @@ settings, which they read again with `tempo_config.py ci-rules`. A flag you give
                                           ERROR: <gh error>        gh gave no answer for --stuck seconds (or the whole --max
                                                                    window, two polls or more), or 3 polls in a row failed
                                                                    with a cause no retry heals: not a git repository, Could
-                                                                   not resolve to a ..., HTTP 401 or HTTP 404
+                                                                   not resolve to a ..., HTTP 401, 403 (no rate limit) or 404
                                         A draft is watched as a draft. No check at all is an answer of its own, not a green
                                         one: GitHub calls such a PR CLEAN, so it ends `GREEN: ...; no checks ran` only once
                                         the head was seen for --settle seconds (default 120). A name that --require or the
@@ -50,7 +50,10 @@ settings, which they read again with `tempo_config.py ci-rules`. A flag you give
                                         started again goes on counting (--task: DIR/ci/watch.json).
                                         Red on the base too: each red check is compared with the last run of the same name on
                                         the head of the PR's base branch. When that one failed as well, and the PR's log names
-                                        no failure the base's log lacks, it is named in the GREEN line and not fixed. What was
+                                        no failure the base's log lacks, it is named in the GREEN line and not fixed. Failing
+                                        tests are compared by name, any other step by all its lines; a commit status has no
+                                        log, and the note says `only its result could be compared`. While the base's run
+                                        still goes, the check counts as pending, for --stuck seconds at most. What was
                                         found is kept in <checkout>/.tempo/baselines/base-red.json for every task of the
                                         repo, until the base branch moves or the check passes there (see `base-red`).
                                         A cancelled check is excused (read as skipped) when another entry of the same name was
@@ -232,6 +235,14 @@ BLOCKING = ("CRITICAL", "HIGH")
 PR_ARG = re.compile(r"#?[0-9]+|https?://[^/\s]+/[^/\s]+/[^/\s]+/pull/[0-9]+(?:[/?#]\S*)?")
 # gh causes that the next poll cannot heal; anything else (timeout, network, 5xx, rate limit) is worth another try
 PERMANENT = ("not a git repository", "Could not resolve to a", "HTTP 401", "HTTP 404")
+
+
+def permanent(e):
+    """A gh failure of a read that no later poll heals: PERMANENT, or a 403 that is no rate limit (a token without access)."""
+    text = str(e)
+    return any(c in text for c in PERMANENT) or ("HTTP 403" in text and not re.search(r"rate limit|abuse", text, re.I))
+
+
 MARKER = re.compile(r"sha=([0-9a-f]{40})(?![0-9a-f])", re.IGNORECASE)  # the commit a reviewer's comment speaks about
 RUN_LINK = re.compile(r"/actions/runs/(\d+)(?:/job/(\d+))?")
 
@@ -809,9 +820,18 @@ def write_base_red(path, key, record):
         tmp.unlink(missing_ok=True)
 
 
+# what every failed step prints whatever went wrong: it says nothing about the failure
+EXIT_LINE = re.compile(r"(?:##\[error\]|\W*(?:error|elifecycle)\W*)?\s*(?:process completed with |command failed with )?"
+                       r"exit(?:ed)?(?: with)?(?: code| status):? -?\d+\.?|make(?:\[\d+\])?: \*\*\* .*\bError \d+", re.I)
+STEP_HEAD = re.compile(r"^##\[group\]Run .*?^##\[endgroup\]$", re.M | re.S)  # the step's command and environment
+VARIES = re.compile(r"\b[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}\b|\b(?=[a-f]*\d)[0-9a-f]{7,}\b|\b\d+(?:\.\d+)? ?m?s\b")  # a UUID, a hash, a time
+LOG_LINES_MAX = 5000  # a longer log is not compared
+
+
 def log_failures(cwd, slug, link):
-    """The failures an Actions job's log names: its failing tests, else its error lines. None when `link` is no Actions job
-    (a commit status has no log) and [] when the log could not be read or names nothing."""
+    """What an Actions job's log says failed: its failing tests, else every line of the failed step but the ones any failed
+    step has (a linter often names a problem without the word `error`). None when `link` is no Actions job (a commit
+    status has no log) and [] when the log could not be read or says nothing."""
     import tempo_baseline
     m = RUN_LINK.search(link or "")
     if not m or not m.group(2):
@@ -822,12 +842,21 @@ def log_failures(cwd, slug, link):
         return []
     lines = [row.split("\t", 2)[-1].lstrip("\ufeff") for row in log.splitlines()]
     text = "\n".join(re.sub(r"^\d{4}-\d\d-\d\dT[\d:.]+Z ?", "", x) for x in lines)
-    return sorted(tempo_baseline.failed_names(text) or tempo_baseline.problems(text))
+    text = tempo_baseline.ANSI.sub("", text)
+    names = {n for n in tempo_baseline.failed_names(text)  # ESLint's `\u2716 3 problems` is a total, not a test
+             if not tempo_baseline.TOTAL.match(re.sub(r"\b\d+", "#", n))}
+    if names:
+        return sorted(names)
+    text = VARIES.sub("0", STEP_HEAD.sub("", text))
+    said = tempo_baseline.problems("\n".join(x for x in text.splitlines()
+                                             if not EXIT_LINE.fullmatch(x.strip())), every=True)
+    return sorted(said, key=lambda x: (not tempo_baseline.WRONG.search(x), x)) if len(said) <= LOG_LINES_MAX else []
 
 
 def on_base(cwd, head, check):
     """(whether the red `check` of the PR is the base branch's, why not). It is when the last run on the base failed too and
-    the PR's log names no failure that run lacks. What the base showed is read from, and kept in, the shared record."""
+    the PR's log names no failure that run lacks. None instead of yes or no: the base's run is still going. A yes with a
+    text says how little was compared. What the base showed is read from, and kept in, the shared record."""
     slug = (PR_SLUG.search(head.get("url") or "") or [None, None])[1]
     base, name, path = head.get("baseRefName"), check.get("name"), base_red_file(cwd)
     if not slug or not base:
@@ -848,12 +877,12 @@ def on_base(cwd, head, check):
             record = {"sha": sha, "at": now, "why": why, "failures": log_failures(cwd, slug, link)}
             write_base_red(path, key, record)
         elif not by_hand:
-            return False, why
+            return (None if result == "pending" else False), why
     here, there = log_failures(cwd, slug, check.get("link")), record.get("failures")
     if by_hand and not there:
         return True, ""  # the whole check was shown to fail there
     if here is None:
-        return True, ""  # no log to compare: a commit status, judged by its result
+        return True, "only its result could be compared"  # a commit status has no log
     if not here or not there:
         return False, f"fails on {base} too, but the two logs could not be compared"
     # a name given by hand may carry more of its path than the one the log gives
@@ -863,20 +892,27 @@ def on_base(cwd, head, check):
     return True, ""
 
 
-def excuse_base_red(cwd, head, checks, cache):
+def excuse_base_red(cwd, head, checks, cache, wait=False):
     """(checks, names, why): with no check pending, each red one that is the base branch's own (on_base) read as passed, the
-    names of those, and what to say of the others. `cache` holds the answers for this head."""
+    names of those, and what to say of a check, excused or not. Two entries of one name are excused only together. With
+    `wait`, a check whose run on the base is still going is pending, unless another red one is surely the PR's.
+    `cache` holds the answers for this head."""
     red = [c for c in checks if c.get("bucket") in ("fail", "cancel")]
     if not red or any(c.get("bucket") == "pending" for c in checks):
         return checks, [], {}
     said = {}
     for c in red:
         key = (head.get("headRefOid"), c.get("name"), c.get("link"))
-        if key not in cache:
-            cache[key] = on_base(cwd, head, c)
-        said[c.get("name")] = cache[key]
-    names = [n for n, (yes, _) in said.items() if yes]
-    return known_red_pass(checks, names)[0], names, {n: why for n, (yes, why) in said.items() if why and not yes}
+        got = cache.get(key) or on_base(cwd, head, c)
+        if got[0] is not None:  # a run that still goes is asked for again
+            cache[key] = got
+        said.setdefault(c.get("name"), []).append(got)
+    names = [n for n, got in said.items() if all(yes for yes, _ in got)]
+    why = {n: next((w for yes, w in got if w and (n in names or not yes)), "") for n, got in said.items()}
+    checks = known_red_pass(checks, names)[0]
+    if wait and not any(yes is False for got in said.values() for yes, _ in got):
+        checks = [{**c, "bucket": "pending"} if c.get("bucket") in ("fail", "cancel") else c for c in checks]
+    return checks, names, {n: w for n, w in why.items() if w}
 
 
 def base_red_command(cwd, pr, check, why, failures):
@@ -894,7 +930,7 @@ def base_red_list(cwd):
     kept = read_base_red(base_red_file(cwd))
     for key, r in kept.items():
         _, base, check = key.split(" ", 2)
-        print(f"BASE-RED: {base} {check}  {r.get('why')}" + (f"  ({len(r['failures'])} failures)" if r.get("failures") else ""))
+        print(f"BASE-RED: {base} {check}  {r.get('why')}" + (f"  ({len(r['failures'])} to compare with)" if r.get("failures") else ""))
     if not kept:
         print("BASE-RED: none")
     return 0
@@ -1003,7 +1039,9 @@ def watch(cwd, pr, poll, max_s=None, require=(), ack=None, known_red=None, rules
             checks, ignored_red = skip_ignored(with_required(reported, require), ignored)
             checks, not_required = excuse_on_base(cwd, head, checks, contexts, require, ignored)
             checks, base_red = known_red_pass(checks, known)
-            checks, more, why_red = excuse_base_red(cwd, head, checks, compared) if head.get("state") == "OPEN" else (checks, [], {})
+            # the base's run of a red check may still go: wait for it, but no longer than for a check of the PR
+            checks, more, why_red = excuse_base_red(cwd, head, checks, compared, now - clock.at["moved"] < stuck_s) \
+                if head.get("state") == "OPEN" else (checks, [], {})
             base_red += more
             if head.get("state") == "OPEN" and not any(c.get("bucket") in ("pending", "fail", "cancel") for c in checks):
                 # a name the base's rulesets require and that never reported: not green, and not "no checks" either
@@ -1012,7 +1050,9 @@ def watch(cwd, pr, poll, max_s=None, require=(), ack=None, known_red=None, rules
             if v and v[0] == "RED" and why_red:
                 v = "RED", ", ".join(n + (f" ({why_red[n]})" if n in why_red else "") for n in dict.fromkeys(
                     c.get("name") for c in checks if c.get("bucket") in ("fail", "cancel")))
-            state, answered, silent = waiting(checks), True, now
+            state, answered = waiting(checks), True
+            held = [f"{c['name']} {why_red[c['name']]}" for c in checks if c.get("bucket") == "pending" and c.get("name") in why_red]
+            state += f" ({'; '.join(dict.fromkeys(held))})" if held else ""
         except (OSError, RuntimeError, ValueError, subprocess.TimeoutExpired) as e:
             state, fails, failure = f"pending (gh did not answer: {e})", fails + 1, e  # a network blip is no verdict
         else:
@@ -1048,7 +1088,10 @@ def watch(cwd, pr, poll, max_s=None, require=(), ack=None, known_red=None, rules
                             v = v if last and v and v[0] == "REVIEW" else None
                         elif settled and not v:
                             green = True
-                            notes = quiet_notes(head, checks, reported, fb, late, wait, base_red, ignored_red, not_required)
+                            notes = quiet_notes(head, checks, reported, fb, late, wait, [n + (f" ({why_red[n]})" if n in why_red else "") for n in base_red],
+                                                 ignored_red, not_required)
+        if not failure:
+            silent = now
         if v:
             return say(*v)
         if green:
@@ -1063,7 +1106,7 @@ def watch(cwd, pr, poll, max_s=None, require=(), ack=None, known_red=None, rules
             wait_s = min(poll, SECOND_LOOK_S)
         else:
             green_since = None  # a pending check, a new comment or an unread poll starts the two looks over
-        lost = lost + 1 if failure and any(c in str(failure) for c in PERMANENT) else 0
+        lost = lost + 1 if failure and permanent(failure) else 0
         if lost >= 3:
             return say("ERROR", str(failure))
         if failure and now - silent >= stuck_s:
@@ -1141,8 +1184,8 @@ def base_result(cwd, slug, base, check):
 
 def base_run(cwd, slug, base, check):
     """How `check` ended on the head of the base branch of the repo `slug` (owner/name, from the PR's own URL, never from the
-    folder gh runs in): ('fail'|'pass', why, link of the failed run), or ('unknown', why, '') when the answer is not final or cannot be read: the base's
-    run is still going, it has no check of that name (a workflow that runs only on pull requests, so nothing says the PR's
+    folder gh runs in): ('fail'|'pass', why, link of the failed run), ('pending', why, '') while the base's
+    run is still going, or ('unknown', why, '') when the answer cannot be read: the base has no check of that name (a workflow that runs only on pull requests, so nothing says the PR's
     red check is not new), or the lookup failed."""
     if not slug:
         return "unknown", "the PR's repository is unknown", ""
@@ -1156,7 +1199,7 @@ def base_run(cwd, slug, base, check):
         hit = [r for r in runs if r.get("name") == check]
         if hit:
             if any(r.get("status") != "completed" or not r.get("conclusion") for r in hit):
-                return "unknown", f"still running on {base}", ""
+                return "pending", f"still running on {base}", ""
             bad = next((r for r in hit if r.get("conclusion") in ("failure", "timed_out", "startup_failure")), None)
             if bad:
                 return "fail", f"fails on {base}", str(bad.get("details_url") or bad.get("html_url") or "")
@@ -1169,7 +1212,7 @@ def base_run(cwd, slug, base, check):
             state = hit[0].get("state")
             if state in ("failure", "error"):
                 return "fail", f"fails on {base}", ""
-            return ("pass", f"passes on {base}", "") if state == "success" else ("unknown", f"still {state} on {base}", "")
+            return ("pass", f"passes on {base}", "") if state == "success" else ("pending", f"still {state} on {base}", "")
         return "unknown", f"{base} has no check named {check}, so it cannot be compared", ""
     except (OSError, RuntimeError, ValueError, subprocess.TimeoutExpired) as e:
         return "unknown", f"could not read {base}: {e}", ""

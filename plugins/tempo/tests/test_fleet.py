@@ -2502,8 +2502,14 @@ class Headless(Base):
         self.assertNotEqual(st["prs"][0]["url"], "https://github.com/o/r/pull/7")
         (d / "ci" / "o-lib-3").mkdir(parents=True)
         (d / "ci" / "o-lib-3" / "rules.json").write_text('{"ignored_checks": ["web"]}')
-        next(e for e in st["prs"] if e["number"] == 3)["quiet"] = {"base_red": ["lint"]}  # what its watch found
-        self.assertEqual(tempo_fleet.ignored_checks(st, d), {"https://github.com/o/r/pull/7": [], "https://github.com/o/lib/pull/3": ["web", "lint"]})
+        next(e for e in st["prs"] if e["number"] == 3)["quiet"] = {"head": "a1", "base_red": ["lint"]}  # what its watch found
+        self.assertEqual(tempo_fleet.ignored_checks(st, d), {"https://github.com/o/r/pull/7": [], "https://github.com/o/lib/pull/3": ["web"]})
+        quiet = tempo_fleet.quiet_of(st)["https://github.com/o/lib/pull/3"]
+        red = [{"name": "lint", "bucket": "fail"}]
+        for head, word in (("a1", "green"), ("b2", "red")):  # a push makes what the watch saw an old answer
+            with mock.patch.object(tempo_fleet.tempo_os, "which", lambda n: n), mock.patch.object(tempo_fleet.tempo_ci, "pr_checks", lambda *a, **k: red), \
+                    mock.patch.object(tempo_fleet.tempo_ci, "pr_view", lambda *a, **k: {"state": "OPEN", "headRefOid": head}):
+                self.assertEqual(tempo_fleet.pr_look("u", (), quiet)["ci"], word)
         rec = self.record(backend="headless", status="CI-WAIT", task_dir=str(d), runs=[{"start": 1, "end": 2}])
         woken = []
         with mock.patch.object(tempo_fleet, "CI_PY", fake_ci), \
@@ -2530,6 +2536,16 @@ class Headless(Base):
             tempo_fleet.ci_step(rec, tempo_state.read(d))
         lib, main = "https://github.com/o/lib/pull/3", "https://github.com/o/r/pull/7"
         self.assertEqual(woken, [f"ci-verdict: PR {main}: GREEN: {main} | PR {lib}: GREEN: {lib}"])
+        # the library's GREEN got old while the main PR's checks ran: one more look finds the review that came since
+        fake_ci.write_text("import os, sys, time\nu = sys.argv[sys.argv.index('--pr') + 1]\nf = os.path.join(os.environ['FAKE'], 'seen')\n"
+                           "again = os.path.exists(f)\nif u.endswith('/3'): open(f, 'w').close()\nelse: time.sleep(1.5)\n"
+                           "print(('REVIEW: ' if again and u.endswith('/3') else 'GREEN: ') + u)\n")
+        woken.clear()
+        tempo_fleet.update(rec["key"], status="CI-WAIT")
+        with mock.patch.object(tempo_fleet, "CI_PY", fake_ci), mock.patch.object(tempo_fleet, "GREEN_FRESH_S", 0.7), \
+                mock.patch.object(tempo_fleet, "wake", lambda r, words=None, only_from=None: woken.append(words)):
+            tempo_fleet.ci_step(rec, tempo_state.read(d))
+        self.assertEqual(woken, [f"ci-verdict: PR {lib}: REVIEW: {lib}"])
 
     def slow_red_ci(self, delay):
         fake_ci = self.tmp / "slow_ci.py"
@@ -4717,7 +4733,7 @@ class UnreadableAfterAnAction(Base):
 
     def start(self, after):
         with mock.patch.object(tempo_fleet, "resolve_config",
-                               lambda repo: (dict(tempo_fleet.DEFAULTS), 3)), \
+                               lambda repo: (dict(tempo_fleet.DEFAULTS), 3, [])), \
                 mock.patch.dict(os.environ, TEMPO_FLEET_HANDSHAKE="1"):
             return self.run_main("start", "K-2", "--repo", self.repo, "--", "add a thing", after=after)
 

@@ -139,7 +139,7 @@ Every test, build and lint command runs through `tempo_run.py`: in the foregroun
 
 A task is done when its PR is **green and quiet**: no check is queued or running, no check is red because of this change, each configured reviewer has answered the last push, and no comment or changes request is left unhandled. The PR may be a draft, and it need not be merged or approved.
 
-While it watches, TEMPO fixes a red check, a conflict with the base or a review comment. Each failing test is reproduced locally first, and one that passes twice locally gets one re-run. Each fix runs the affected tests and a review of the fix, goes out as one push, and the watch starts again: at most `limits.ci_rounds` times (default 3; 0 turns the watch off).
+While it watches, TEMPO fixes a red check, a conflict with the base or a review comment. Each failing test is reproduced locally first, and one that passes twice locally gets one re-run. Each fix runs the affected tests and a review of the fix, goes out as one push, and the watch starts again: at most `limits.ci_rounds` times (default 3; 0 turns the watch off), a conflict counted like any other fix. A finished task you change with `--onto` starts with no rounds used. With several PRs, one that went green more than 5 minutes before the last is looked at once more before the task ends.
 
 The watch always ends:
 
@@ -149,7 +149,7 @@ The watch always ends:
 | a reviewer does not answer | `pr.reviewer_wait_minutes` (30) after the last check ended; the final message says so |
 | no check moves for an hour, or the rounds run out | one CI-STUCK item on the waiting list (`/tempo:waiting`), and no open session |
 
-**A check that is red on the base too** is named and not fixed. TEMPO compares the failing tests with the base branch's last run: a check with a failure the base does not have stays yours. What one task finds is kept in `.tempo/baselines/base-red.json`, so the next task of the repo does not look again; it counts until the base branch moves or the check passes there. `tempo_ci.py base-red --list` prints it.
+**A check that is red on the base too** is named and not fixed. TEMPO compares the failing tests with the base branch's last run: a check with a failure the base does not have stays yours. A step that names no test (a linter, a build) is compared by its whole output. A check without a log, such as an external CI's status, is compared by its result only, and the final message says so. While the base's own run is still going, the watch waits for it, an hour at most. What one task finds is kept in `.tempo/baselines/base-red.json`, so the next task of the repo does not look again; it counts until the base branch moves or the check passes there. `tempo_ci.py base-red --list` prints it.
 
 After that nothing is watched. A later comment, a red check or a new idea is a new session: the final message gives `/tempo:feature --onto <task-id> <change>` filled in. After you merge, the scheduled job or `/tempo:cleanup` moves the ticket and cleans up. TEMPO never merges.
 

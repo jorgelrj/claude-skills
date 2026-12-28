@@ -611,7 +611,7 @@ class Clocks(unittest.TestCase):
     def setUp(self):
         self.now = 1_000_000.0
 
-    def watch(self, checks, contexts=(), reviewers=(), rules=None, **kw):
+    def watch(self, checks, contexts=(), reviewers=(), rules=None, feedback=None, **kw):
         """(minutes the watch took, its last line). `checks` holds the answer of each poll; the last one stays."""
         fb = {"cutoff": "x", "changes": [], "stale": [], "items": [], "listed": [], "until": "", "reviewers": list(reviewers)}
         polls, begin, out = list(checks), self.now, io.StringIO()
@@ -624,6 +624,11 @@ class Clocks(unittest.TestCase):
             if isinstance(one, Exception):
                 raise one
             return one
+
+        def said(*a, **k):
+            if feedback:
+                raise feedback
+            return fb
         stamp = tempo_ci.utc(time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(begin)))
         with mock.patch.object(tempo_ci.time, "time", lambda: self.now), mock.patch.object(tempo_ci.time, "sleep", sleep), \
                 mock.patch.object(tempo_ci, "pr_checks", answer), mock.patch.object(tempo_ci, "pr_view", lambda *a, **k: self.HEAD), \
@@ -631,7 +636,7 @@ class Clocks(unittest.TestCase):
                 mock.patch.object(tempo_ci, "read_rules", lambda f: {**tempo_ci.RULES, **(rules or {})}), \
                 mock.patch.object(tempo_ci, "pushed_at", lambda *a, **k: stamp), \
                 mock.patch.object(tempo_ci, "waited", lambda since: (self.now - begin) / 60), \
-                mock.patch.object(tempo_ci, "pr_feedback", lambda *a, **k: fb), contextlib.redirect_stdout(out):
+                mock.patch.object(tempo_ci, "pr_feedback", said), contextlib.redirect_stdout(out):
             tempo_ci.watch(".", "7", 60, **kw)
         return (self.now - begin) / 60, out.getvalue().strip().splitlines()[-1]
 
@@ -669,6 +674,11 @@ class Clocks(unittest.TestCase):
         self.assertTrue(line.startswith("STUCK:"), line)
         self.assertLess(took, 35)
         self.assertFalse(clock.exists())  # the next watch, after a push or a re-run, counts anew
+
+    def test_reviews_that_cannot_be_read_end_the_watch(self):
+        for error, limit in (("HTTP 403: Resource not accessible", 5), ("HTTP 403: API rate limit exceeded", 61), ("HTTP 502", 61)):
+            took, line = self.watch([self.PASS], feedback=RuntimeError(error))
+            self.assertTrue(line.startswith("ERROR:") and took <= limit, (took, line))
 
 
 @unittest.skipIf(os.name == "nt", "the gh stub is a script with a shebang")
@@ -983,7 +993,7 @@ class BaseRed(StubBase):
         # the next task reads the record: the base's job is not read again while the base stands
         self.logs.pop("2")
         self.assertEqual(self.look(), f"GREEN: {self.URL}; red on main too: unit")
-        self.assertEqual(self.ci("base-red", "--list").strip(), "BASE-RED: main unit  fails on main  (1 failures)")
+        self.assertEqual(self.ci("base-red", "--list").strip(), "BASE-RED: main unit  fails on main  (1 to compare with)")
         self.put("commit.json", {"sha": "base2"})  # the base moved and the check passes there
         self.base("success")
         self.assertEqual(self.look(), "RED: unit")
@@ -994,6 +1004,30 @@ class BaseRed(StubBase):
         self.assertRegex(self.look(), r"^RED: unit \(fails on main too, but new here: .*test_new\)$")
         self.logs["1"] = ""
         self.assertEqual(self.look(), "RED: unit (fails on main too, but the two logs could not be compared)")
+
+    def test_a_step_without_test_names_is_compared_by_all_it_printed(self):
+        end = "\n##[error]Process completed with exit code 1."
+        self.logs = {"1": "src/old.py:1:1: F401 unused\nFound 1 error." + end, "2": "src/old.py:9:1: F401 unused\nFound 1 error." + end}
+        self.assertEqual(self.look(), f"GREEN: {self.URL}; red on main too: unit")
+        self.logs["1"] = "src/new.py:7:1: F821 undefined name\n" + self.logs["1"]
+        self.assertRegex(self.look(), r"^RED: unit \(fails on main too, but new here: src/new.py:#:#: F821 undefined name\)$")
+        self.logs["1"] = end
+        self.assertEqual(self.look(), "RED: unit (fails on main too, but the two logs could not be compared)")
+
+    def test_two_checks_of_one_name_are_excused_only_together(self):
+        self.logs["3"] = "FAILED tests/test_b.py::test_new"
+        both = [{"name": "unit", "bucket": "fail", "link": self.LINK + n} for n in ("3", "1")]
+        self.put("checks.json", both)
+        self.assertRegex(self.look(), r"^RED: unit \(fails on main too, but new here: .*test_new\)$")
+
+    def test_a_status_without_a_log_is_named_as_compared_by_its_result(self):
+        self.put("checks.json", [{"name": "unit", "bucket": "fail", "link": "https://ci.example/1"}])
+        self.assertEqual(self.look(), f"GREEN: {self.URL}; red on main too: unit (only its result could be compared)")
+
+    def test_a_run_still_going_on_the_base_is_waited_for_no_longer_than_the_stuck_limit(self):
+        self.put("base-main-runs.json", {"check_runs": [{"name": "unit", "status": "in_progress", "conclusion": None}]})
+        self.assertEqual(self.ci("watch", "--poll", "0.05", "--max", "0.4").strip(), "TIMEOUT: pending unit (unit still running on main)")
+        self.assertEqual(self.ci("watch", "--poll", "0.05", "--max", "5", "--stuck", "0.2").strip(), "RED: unit (still running on main)")
 
     def test_a_check_that_never_runs_on_the_base_is_recorded_by_hand(self):
         self.put("base-main-runs.json", {"check_runs": []})

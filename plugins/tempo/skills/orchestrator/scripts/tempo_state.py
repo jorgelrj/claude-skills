@@ -187,7 +187,8 @@ Usage: tempo_state.py <command> <task-dir> [args]
                                                    A plain review bump while the round it counted (or took held) has
                                                    not started (no reviewer `agent start`, no review/*-rN.md, no
                                                    findings-rN.md) reuses it: prints REUSED, exits 0, counts nothing.
-                                                   ci counts CI-WAIT fix rounds; past --ci-limit it exits 1 and keeps the count: raise CI-STUCK)
+                                                   ci counts CI-WAIT fix rounds; past --ci-limit it exits 1 and keeps the count: raise CI-STUCK.
+                                                   A DONE task set RUNNING again starts at no rounds used; the numbers go on)
   overlap   <dir> --head H                       (the integrate of H is still running and its review starts beside it,
                                                   orchestrator 3.9.1. Until INTEGRATE is logged PASS with a report whose
                                                   TREE lines all name H (never an integration-docs-* one), `log` of REVIEW,
@@ -673,7 +674,7 @@ def render(s):
                                  f"{'. Round counted, not yet reviewed' if c.get('review_held') else ''}",
                                  f"QA rounds: {c['qa']} of {c['qa_limit']}",
                                  f"Document re-issues: {c['reissue']}"] +
-            ([f"CI rounds: {c.get('ci', 0)} of {c['ci_limit']}"] if c.get("ci_limit") else []) +
+            ([f"CI rounds: {c.get('ci', 0) - c.get('ci_base', 0)} of {c['ci_limit']}"] if c.get("ci_limit") else []) +
             ([audit_line(s["review_audit"])] if s.get("review_audit") else []))
     section(5, "Work orders", [wo_line(k, v) for k, v in sorted(s["work_orders"].items())])
     section(6, "Waiting on Jorge", [s["waiting"]] if s.get("waiting") else [])
@@ -926,7 +927,8 @@ def past_limit(c, counter):
     """(exit code, line) when a loop counter is past its limit, else (0, None)."""
     lim = c.get(counter + "_limit")
     if counter == "ci":  # CI rounds have no extensions: past the limit, escalate
-        return (1, f"LIMIT: ci rounds {c['ci']} of {lim}; raise CI-STUCK") if lim and c["ci"] > lim else (0, None)
+        used = c["ci"] - c.get("ci_base", 0)
+        return (1, f"LIMIT: ci rounds {used} of {lim}; raise CI-STUCK") if lim and used > lim else (0, None)
     ext = c.get("review_extensions", 1) if counter == "review" else 0  # tasks from before 0.4.0 lack the key
     if lim and c[counter] > lim + ext:
         return 2, (f"HARD STOP: {counter} rounds {c[counter]} of {lim} plus {ext} extensions"
@@ -4875,6 +4877,11 @@ def _edit(a, d, st, slow, out):
             st["stage_since"] = now()
         if a.stage and a.stage != st["stage"]:
             st["stage_since"] = now()
+        if st["status"] == "DONE" and a.status == "RUNNING":  # reopened for a new change: its CI rounds start over, and
+            if st["counters"].get("ci"):  # the count itself goes on, since it numbers the round files
+                st["counters"]["ci_base"] = st["counters"]["ci"]
+            for e in st["prs"]:
+                e.pop("quiet", None)  # what the last watch saw is of the old change
         for k in ("lane", "stage", "status", "next", "mode", "title", "pr"):
             v = getattr(a, k)
             if v is not None:

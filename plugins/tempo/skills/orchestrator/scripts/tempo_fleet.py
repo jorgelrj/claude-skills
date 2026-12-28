@@ -669,14 +669,15 @@ def standing_request(reviews):
     return "changes-requested" if any(r["state"] == "CHANGES_REQUESTED" for r in latest.values()) else ""
 
 
-def pr_look(url, ignored=()):
+def pr_look(url, ignored=(), quiet=None):
     """{"url", "state", "ci"} of one PR, read now with gh through tempo_ci (as the dashboard reads it). state: OPEN,
     MERGED, CLOSED, or `?` when gh is missing, fails or times out. ci: green, pending, red or none for an OPEN PR, `-`
     for a MERGED or CLOSED one (not read), `?` when it could not be read. An OPEN PR also gets `merge` (`conflicts` for
     mergeable CONFLICTING or merge state DIRTY, `behind` for BEHIND) and `review` (`changes-requested`, `approved`,
     `review-required`) from the same `pr view` answer, each only when there is a word. With reviewDecision empty,
     `review` is `changes-requested` when the latest decisive review of any author (the `reviews` field of the same
-    call) requests changes. A check in `ignored` (pr.ignored_checks) counts as passed."""
+    call) requests changes. A check in `ignored` (pr.ignored_checks) counts as passed, and so
+    does one that the watch found red on the base too, while the PR is at the head it saw (`quiet`: {head, base_red})."""
     out = {"url": url, "state": "?", "ci": "?"}
     if not tempo_os.which("gh"):
         return out
@@ -693,6 +694,8 @@ def pr_look(url, ignored=()):
                  else "behind" if view.get("mergeStateStatus") == "BEHIND" else "")
         review = REVIEW_WORDS.get(view.get("reviewDecision") or "", "") or standing_request(view.get("reviews"))
         out.update({k: v for k, v in (("merge", merge), ("review", review)) if v})
+        if quiet and quiet.get("head") and quiet["head"] == view.get("headRefOid"):  # a push makes that answer an old one
+            ignored = [*ignored, *(quiet.get("base_red") or [])]
         try:
             out["ci"] = ci_word(tempo_ci.skip_ignored(tempo_ci.pr_checks(None, url, timeout=GH_TIMEOUT), ignored)[0])
         except gone:
@@ -702,7 +705,7 @@ def pr_look(url, ignored=()):
 
 def ignored_checks(st, task_dir):
     """{PR url: names} of the checks that count as passed: pr.ignored_checks of the PR's own repo (the rules.json CI-WAIT
-    wrote beside its files), and the ones its watch found red on the base branch too (`quiet`)."""
+    wrote beside its files)."""
     tasks = ([(Path(task_dir), st)] if task_dir else []) + child_states(st)
     out = {}
     for folder, t in tasks:
@@ -711,11 +714,13 @@ def ignored_checks(st, task_dir):
                 out[url] = list(tempo_ci.read_rules(files / "rules.json")["ignored_checks"])
             except (OSError, ValueError, AttributeError):
                 pass
-        for e in t.get("prs") or []:
-            red = (e.get("quiet") or {}).get("base_red") if isinstance(e, dict) else None
-            if red:
-                out[e.get("url")] = out.get(e.get("url"), []) + list(red)
     return out
+
+
+def quiet_of(st):
+    """{PR url: what its last GREEN watch saw}, the children's PRs included."""
+    return {e.get("url"): e["quiet"] for t in [st] + [cs for _, cs in child_states(st)] for e in t.get("prs") or []
+            if isinstance(e, dict) and isinstance(e.get("quiet"), dict)}
 
 
 def pr_status(st, task_dir=None):
@@ -725,8 +730,8 @@ def pr_status(st, task_dir=None):
         return []
     from concurrent.futures import ThreadPoolExecutor
     with ThreadPoolExecutor(max_workers=min(4, len(urls))) as pool:
-        ignored = ignored_checks(st, task_dir)
-        return list(pool.map(lambda u: pr_look(u, ignored.get(u, ())), urls))
+        ignored, quiet = ignored_checks(st, task_dir), quiet_of(st)
+        return list(pool.map(lambda u: pr_look(u, ignored.get(u, ()), quiet.get(u)), urls))
 
 
 def pr_lines(looks):
@@ -2597,11 +2602,15 @@ def ci_watches(rec, st):
             for url, number, _, _ in pr_watches(folder, cs, ".")]
 
 
+GREEN_FRESH_S = 300  # a GREEN older than this is looked at again before the task may end on it
+
+
 def ci_step(rec, st):
     """Headless CI-WAIT: the worker ended its turn at the watch (TEMPO_FLEET_CI=detach); watch every OPEN PR here, all
     at once (`tempo_ci.py watch --task`, orchestrator 3.12.1 step 0), and resume the worker with the first verdict,
     STUCK included. The other watches stop then; the next CI-WAIT starts them all again, each with its own clock. A GREEN is
-    held until the task's other PRs are green too: the task cannot end before, and a run for each would do nothing."""
+    held until the task's other PRs are green too: the task cannot end before, and a run for each would do nothing. One
+    that got old meanwhile (GREEN_FRESH_S) is watched once more: a review or a push may have come since."""
     watches = ci_watches(rec, st)
     if not watches:
         rec = update_if(rec["key"], {"CI-WAIT"}, status="STALLED", reason="CI-WAIT with no open PR in the task state")
@@ -2609,7 +2618,8 @@ def ci_step(rec, st):
             tell(rec, "STALLED", rec["reason"])
         return None
     running = []
-    for url, number, folder in watches:
+
+    def start(url, number, folder):
         cmd = [sys.executable, str(CI_PY), "watch", "--task", str(folder), "--pr", url]
         if os.environ.get("TEMPO_FLEET_CI_MAX"):
             cmd += ["--max", os.environ["TEMPO_FLEET_CI_MAX"], "--poll", "1"]
@@ -2620,7 +2630,10 @@ def ci_step(rec, st):
             proc = None
             log(rec["key"], f"CI watch of PR {number} did not start: {e}")
         running.append((url, number, proc))
-    folder_of, greens = {url: str(folder) for url, _, folder in watches}, {}
+
+    for w in watches:
+        start(*w)
+    folder_of, greens, seen = {url: str(folder) for url, _, folder in watches}, {}, {}
     try:  # no watch is left running, an unreadable record included
         if not update_if(rec["key"], {"CI-WAIT"}, reason="fleet watches PR " + ", ".join(n for _, n, _ in running)):
             for _, _, proc in running:  # taken over meanwhile (a resume, a stop): the next tick carries it out
@@ -2651,8 +2664,21 @@ def ci_step(rec, st):
                 verdict = lines[-1] if lines else f"ERROR: tempo_ci watch exited {proc.returncode}"
                 log(rec["key"], f"CI watch of PR {number}: {verdict}")
                 if verdict.startswith("GREEN:"):
-                    greens[url] = verdict
+                    greens[url], seen[url] = verdict, now()
                     if any(folder_of[u] == folder_of[url] for u, _, _ in left):
+                        continue
+                    old = [x for x in watches if folder_of[x[0]] == folder_of[url] and now() - seen.get(x[0], 0) > GREEN_FRESH_S]
+                    for x in old:
+                        greens.pop(x[0], None)
+                        start(*x)
+                        if running[-1][2] is None:
+                            found = (x[0], x[1], [f"ERROR: tempo_ci watch of PR {x[1]} did not start"])
+                            break
+                        left.append(running[-1])
+                    if found:
+                        break
+                    if old:
+                        log(rec["key"], f"CI watch: one more look at PR {', '.join(x[1] for x in old)}")
                         continue
                 if not verdict.startswith("TIMEOUT:"):
                     found = (url, number, lines or [verdict])
@@ -3339,12 +3365,12 @@ def spawn_supervisor(key):
 # ---------------------------------------------------------------- commands
 
 def resolve_config(repo):
-    """The fleet settings and the parallel cap from the repo's merged config (defaults when it has none)."""
+    """The fleet settings, the parallel cap and pr.required_checks from the repo's merged config (defaults when it has none)."""
     out = tempo_procs.cfg(repo, "resolve", "--format", "json")
     cfg = json.loads(out).get("config") or {}
     fleet = {**DEFAULTS, **(cfg.get("fleet") or {})}
     cap = (cfg.get("limits") or {}).get("max_parallel_tasks") or 3
-    return fleet, int(cap)
+    return fleet, int(cap), list((cfg.get("pr") or {}).get("required_checks") or [])
 
 
 def cmd_start(a):
@@ -3394,7 +3420,7 @@ def cmd_start(a):
         if load(k) is None:
             sys.exit(f"tempo_fleet: --after {k}: no such fleet worker")
     try:
-        fleet, cap = resolve_config(repo)
+        fleet, cap, required = resolve_config(repo)
     except Exception as e:
         sys.exit(f"tempo_fleet: the repo's TEMPO config does not resolve: {e}")
     try:
@@ -3405,7 +3431,7 @@ def cmd_start(a):
         print("WARN: gh is not on PATH; the worker cannot open its PR", file=sys.stderr)
     rec = {"key": key, "repo": str(repo), "cwd": str(cwd), "request": request, "flow": a.flow, "lane": a.lane,
            "plan_only": a.plan_only, "after": after, "stack_on": a.stack_on, "backend": backend,
-           "backend_why": why, "fleet": fleet, "cap": cap,
+           "backend_why": why, "fleet": fleet, "cap": cap, "required_checks": required,  # a campaign reads the names
            "started_by": session_id(), "repo_id": repo_id(repo), "status": "QUEUED",
            "reason": "starting", "created": now(), "runs": [], "session_id": None, "run_id": None}
     if old:  # a KEY used again is a new record; `moves` goes on, and the ended one stays
