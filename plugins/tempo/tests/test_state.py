@@ -2273,6 +2273,38 @@ Inputs: review files · Issued by: {by}
         (self.repo / "caf\u00e9.py").write_text("a = 2\n", encoding="utf-8")
         self.assertIn("UNREVIEWED: caf", self.audit(head=self.commit("a name git quotes"), code=1))
 
+    def test_a_mode_change_and_a_text_file_that_is_no_doc_are_unreviewed(self):
+        self.full_round(1)
+        self.git("update-index", "--chmod=+x", "app.py")  # the task's own file: its lines stay as reviewed
+        self.git("commit", "-q", "-m", "mode")
+        self.assertIn("UNREVIEWED: app.py", self.audit(head=self.git("rev-parse", "HEAD"), code=1))
+        self.git("reset", "-q", "--hard", self.head)
+        (self.repo / "requirements.txt").write_text("lib\n")
+        (self.repo / "README.md").write_text("docs\n")
+        out = self.audit(head=self.commit("a new dependency"), code=1)
+        self.assertIn("UNREVIEWED: requirements.txt\n", out)
+
+    def test_a_file_that_is_not_utf_8_is_named_not_a_traceback(self):
+        self.full_round(1)
+        (self.repo / "app.py").write_bytes(b"x = '\xe9'\n")
+        self.assertIn("UNREVIEWED: app.py", self.audit(head=self.commit("latin"), code=1))
+
+    def test_a_mode_change_the_round_saw_is_reviewed_after_a_rebase(self):
+        self.git("update-index", "--chmod=+x", "other.py")
+        self.git("commit", "-q", "-m", "mode")
+        self.head = self.git("rev-parse", "HEAD")
+        self.git("reset", "-q", "--hard")
+        self.full_round(1)
+        self.git("checkout", "-q", "-b", "task")
+        self.git("branch", "-f", "main", self.base)
+        self.git("checkout", "-q", "main")
+        (self.repo / "other.py").write_text("y = 2\n")
+        base = self.commit("base moved")
+        self.git("checkout", "-q", "task")
+        self.git("rebase", "-q", "main")
+        self.state("set", "--base-commit", base)
+        self.assertIn("REVIEWS: OK", self.audit(head=self.git("rev-parse", "HEAD")))
+
     def test_a_binary_file_only_the_base_changed_is_not_unreviewed(self):
         self.full_round(1)
         self.git("checkout", "-q", "-b", "task")
