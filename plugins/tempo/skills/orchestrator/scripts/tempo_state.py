@@ -265,7 +265,7 @@ import tempo_os  # noqa: E402
 import tempo_procs  # noqa: E402
 import tempo_python  # noqa: E402
 import tempo_ticket  # noqa: E402
-from tempo_db import NotImported, StoreError  # noqa: E402,F401  (callers get the errors from here)
+from tempo_db import NotImported, StoreError, utc_text  # noqa: E402,F401  (callers get them from here)
 
 if __name__ == "__main__":  # tempo_import imports this module by name: it must get this one, not a second copy
     sys.modules.setdefault("tempo_state", sys.modules[__name__])
@@ -1082,6 +1082,21 @@ def say_guards_off():
               file=sys.stderr)
     except Exception:
         pass
+
+
+def note_runs(d):
+    """Record the task's agent runs, and print their total once it is DONE. It never fails the command it follows, and
+    stops reading after a second (three at the end); the next look goes on from there."""
+    try:
+        import tempo_usage  # inside: it imports this module
+        with short_waits():
+            status = load(d)["status"]
+            tempo_usage.look(d, 3.0 if status in ENDED else 1.0)
+            if status == "DONE":
+                for task in tempo_usage.totals(d):
+                    print(tempo_usage.total_line(task))
+    except Exception as e:
+        print(f"RUNS: not recorded, the next look does it: {tempo_db.shown(str(e))}", file=sys.stderr)
 
 
 def section(text, n):
@@ -2928,6 +2943,43 @@ def add_event(dir, /, **fields):
             _add_event(db, row["uid"], fields)
 
 
+def agent_runs(dir=None):
+    """[{"label", "folder", "events", "runs"}] of the task in `dir`, or of every task with a recorded agent run, one whose
+    folder is archived or gone too. `runs`: its rows of agent_runs as dicts, by start."""
+    _require_import()
+    where, args = "", ()
+    if dir is not None:
+        _, row = _locate(dir)
+        if not row:
+            return []
+        where, args = " WHERE task_uid = ?", (row["uid"],)
+    with _backend().read() as db:
+        found = {}
+        for r in db.all(f"SELECT * FROM agent_runs{where} ORDER BY started_at, agent_id", args):
+            found.setdefault(r["task_uid"], []).append(r)
+        out = []
+        for uid, runs in found.items():
+            row = {**_row(db, uid), **db.one("SELECT label FROM tasks WHERE uid = ?", (uid,))}
+            events = db.all("SELECT value FROM events WHERE task_uid = ? ORDER BY position", (uid,))
+            out.append({"label": row["label"], "folder": _folder_of(row), "runs": runs,
+                        "events": [_loads(e["value"]) for e in events]})
+    return out
+
+
+def keep_agent_runs(dir, runs):
+    """Store {agent id: {column: value}} for the task in `dir`: a new row, or the one that is there brought up to date."""
+    _, row = _locate(dir)
+    if not row or not runs:
+        return
+    with _backend().write() as db:
+        for aid, values in runs.items():
+            where = {"task_uid": row["uid"], "agent_id": aid}
+            if db.one("SELECT agent_id FROM agent_runs WHERE task_uid = ? AND agent_id = ?", tuple(where.values())):
+                _update(db, "agent_runs", where, values)
+            else:
+                _insert(db, "agent_runs", {**where, **values})
+
+
 def touched(dir, procs=False):
     """Epoch seconds of the last write of the state or event, with `procs` also of a process row; 0.0 for no task."""
     _require_import()
@@ -4035,6 +4087,7 @@ def db_status(a):
     if found["exists"]:
         with _backend().read() as db:
             print(f"GONE: {sum(map(_is_gone, _rows_in_use(db)))} tasks whose folder is gone")
+            print(f"AGENT RUNS: {db.one('SELECT COUNT(*) AS n FROM agent_runs')['n']} recorded")
     import tempo_import
     for line in tempo_import.status_lines(None if found["exists"] else os.path.dirname(found["location"])):
         print(line)
@@ -5505,6 +5558,8 @@ def _run(argv, importing):
             code = _command(a, d)
         except ChangedMeanwhile:
             continue
+        if importing and not code and (a.cmd == "set" and (a.stage or a.status) or a.cmd == "log" and a.to or a.cmd == "drop"):
+            note_runs(d)
         if importing and (a.cmd == "set" and a.stage or a.cmd == "log" and a.to):
             say_guards_off()
         return code

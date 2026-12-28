@@ -1,4 +1,4 @@
-"""The store of TEMPO's control state: the backend, schema 1, its migrations and its refusals. Standard library only.
+"""The store of TEMPO's control state: the backend, the schema, its migrations and its refusals. Standard library only.
 
 A private part of the access module: callers get the control state from its functions, not from here.
 """
@@ -23,7 +23,7 @@ import tempo_python
 
 sqlite3 = tempo_python.sqlite3  # imported when a store is opened, not when this module is
 
-SCHEMA = 1  # the newest schema this plugin knows
+SCHEMA = 2  # the newest schema this plugin knows
 _EPOCH = datetime(1970, 1, 1)
 
 
@@ -123,8 +123,18 @@ _SCHEMA_1 = (
     "CREATE INDEX tasks_parent ON tasks (parent_uid)",
 )
 
-# Schema 1 is not additive: it is the lowest schema a plugin must know to use a store at all.
-MIGRATIONS = [Migration(1, _SCHEMA_1, False)]
+# One row per agent of a task, from its transcript (tempo_usage.py): numbers and names, never text of a prompt or reply.
+# Tokens are null while no transcript was read; `ended_at` is null until the agent ended; `read_bytes` is the size of the
+# transcript at the last look.
+_SCHEMA_2 = (
+    _table("agent_runs", "task_uid TEXT NOT NULL REFERENCES tasks (uid) ON DELETE CASCADE", "agent_id TEXT NOT NULL",
+           "role TEXT", "stage TEXT", "lane TEXT", "model TEXT", "input_tokens INTEGER", "output_tokens INTEGER",
+           "cache_read_tokens INTEGER", "cache_write_tokens INTEGER", "started_at TEXT", "ended_at TEXT", "result TEXT",
+           "read_bytes INTEGER", "PRIMARY KEY (task_uid, agent_id)"),
+)
+
+# Schema 1 is not additive: it is the lowest schema a plugin must know to use a store at all. Every later one only adds.
+MIGRATIONS = [Migration(1, _SCHEMA_1, False), Migration(2, _SCHEMA_2, True)]
 
 
 class Table(NamedTuple):
@@ -141,6 +151,7 @@ TABLES = {
     "tasks": Table(("uid",), ((("checkout_uid", "folder"), "replaced_at"),)),
     "task_items": Table(("task_uid", "kind", "item_key")),
     "events": Table(("task_uid", "position")),
+    "agent_runs": Table(("task_uid", "agent_id")),
     "fleets": Table(("uid",), ((("machine_id", "name"), "replaced_at"),)),
     "campaigns": Table(("uid",), ((("machine_id", "label"), "replaced_at"),)),
     "campaign_nodes": Table(("campaign_uid", "node_key")),

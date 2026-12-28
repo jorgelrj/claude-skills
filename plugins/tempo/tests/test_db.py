@@ -24,15 +24,17 @@ import tempo_python  # noqa: E402
 
 TABLES = {"schema_info", "machines", "repos", "checkouts", "tasks", "task_items", "events", "fleets", "campaigns",
           "campaign_nodes", "attrs", "sessions", "session_tasks", "procs", "claims", "waits", "held_events",
-          "digests", "usage", "worker_usd", "fleet_ledger", "watchers", "leases", "imports", "imported_files"}
+          "digests", "usage", "worker_usd", "fleet_ledger", "watchers", "leases", "imports", "imported_files", "agent_runs"}
+# Schema 1 is in every store there is: an edit of it reaches none of them. A change is a migration of its own.
+SCHEMA_1 = "e0e484177a982a4a7fd62babbee534236cda0fbc69601cd0dd12a5ddedbbd4b9"
 TASK = "INSERT INTO repos (uid, repo_key, machine_id, updated_at, revision) VALUES ('r', 'host/p', 'm', '2026-12-23T14:26:40.000000Z', 1)", \
     "INSERT INTO checkouts (uid, repo_uid, path, machine_id, updated_at, revision) VALUES ('c', 'r', '/x', 'm', '2026-12-23T14:26:40.000000Z', 1)", \
     "INSERT INTO tasks (uid, checkout_uid, folder, label, status, machine_id, updated_at, revision) " \
     "VALUES ('t', 'c', '.tempo/T-001', 'T-001', 'RUNNING', 'm', '2026-12-23T14:26:40.000000Z', 1)"
 UTC = r"\A\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d{6}Z\Z"
-NEWER_TABLE = tempo_db.Migration(2, ("CREATE TABLE later (uid TEXT PRIMARY KEY, note TEXT)",
+NEWER_TABLE = tempo_db.Migration(tempo_db.SCHEMA + 1, ("CREATE TABLE later (uid TEXT PRIMARY KEY, note TEXT)",
                                      "ALTER TABLE tasks ADD COLUMN extra TEXT"), True)
-BREAKING = tempo_db.Migration(2, ("ALTER TABLE tasks ADD COLUMN owner TEXT NOT NULL DEFAULT ''",), False)
+BREAKING = tempo_db.Migration(tempo_db.SCHEMA + 1, ("ALTER TABLE tasks ADD COLUMN owner TEXT NOT NULL DEFAULT ''",), False)
 
 
 def setUpModule():
@@ -236,7 +238,7 @@ class Connection(Case):
             err = p.communicate(timeout=60)[1]
             self.assertEqual(p.returncode, 0, err)
         self.assertEqual(self.raw("SELECT COUNT(*) FROM claims"), [(8,)])
-        self.assertEqual(self.raw("SELECT version FROM schema_info"), [(1,)])
+        self.assertEqual(self.raw("SELECT version FROM schema_info"), [(tempo_db.SCHEMA,)])
 
     def test_a_missing_store_reads_as_empty_and_is_not_made(self):
         store = self.open(self.dir / "sub" / "tempo.db")
@@ -253,13 +255,13 @@ class Connection(Case):
         with self.open(path).write():
             pass
         self.assertTrue(path.is_file())
-        self.assertEqual((self.open(path).version(), self.open(path).min_plugin()), (1, 1))
+        self.assertEqual((self.open(path).version(), self.open(path).min_plugin()), (tempo_db.SCHEMA, 1))
 
     def test_an_empty_file_is_made_into_a_store(self):
         self.path.touch()
         self.assertEqual(self.open().version(), 0)
         self.open().migrate()
-        self.assertEqual(self.open().version(), 1)
+        self.assertEqual(self.open().version(), tempo_db.SCHEMA)
 
     def test_a_damaged_file_and_another_database_are_refused_unchanged(self):
         for name, make in (("damaged", lambda: self.path.write_bytes(b"not a database " * 100)),
@@ -281,7 +283,7 @@ class Connection(Case):
         with store.write() as db:
             db.run("UPDATE tasks SET status = 'DONE'")
         status = store.status()
-        self.assertEqual(status, {"location": str(self.path), "exists": True, "version": 1, "min_plugin": 1,
+        self.assertEqual(status, {"location": str(self.path), "exists": True, "version": tempo_db.SCHEMA, "min_plugin": 1,
                                   "journal_mode": "wal", "interpreter": sys.executable,
                                   "sqlite": sqlite3.sqlite_version, "wal_size": status["wal_size"]})
         self.assertGreater(status["wal_size"], 0)
@@ -693,7 +695,7 @@ class Partial(Case):
         self.assertEqual([g["key"] for g in left], ["t/1"])
 
     def test_what_is_refused_as_before(self):
-        for name, sql, said in (("newer", "UPDATE schema_info SET version = 2", "update TEMPO"),
+        for name, sql, said in (("newer", "UPDATE schema_info SET version = version + 1", "update TEMPO"),
                                 ("its own row", "UPDATE schema_info SET store_uid = x'00'", "damaged")):
             with self.subTest(name):
                 self.path.unlink(missing_ok=True)
@@ -746,10 +748,9 @@ class Schema(Case):
     def columns(self, table):
         return {r[1]: r for r in self.raw(f"PRAGMA table_info({table})")}
 
-    def test_the_tables_of_schema_1(self):
+    def test_the_tables_of_the_schema(self):
         self.open().migrate()
-        self.assertEqual(tempo_db.SCHEMA, 1)
-        self.assertEqual([m.version for m in tempo_db.MIGRATIONS], [1])
+        self.assertEqual([m.version for m in tempo_db.MIGRATIONS], list(range(1, tempo_db.SCHEMA + 1)))
         found = {r[0] for r in self.raw("SELECT name FROM sqlite_master WHERE type = 'table'")}
         self.assertEqual(found, TABLES)
         for table in TABLES:
@@ -760,7 +761,7 @@ class Schema(Case):
         self.assertEqual(self.columns("waits")["uid"][5], 1)  # its own key
         self.assertLessEqual({"path", "import_group", "hash", "state", "backup_path", "backup_hash"},
                              set(self.columns("imported_files")))
-        self.assertEqual(self.raw("SELECT version, min_plugin FROM schema_info"), [(1, 1)])
+        self.assertEqual(self.raw("SELECT version, min_plugin FROM schema_info"), [(tempo_db.SCHEMA, 1)])
         self.assertTrue(self.raw("SELECT store_uid FROM schema_info")[0][0])
 
     def test_every_table_has_the_shared_columns(self):
@@ -856,14 +857,14 @@ class Schema(Case):
             with self.assertRaises(tempo_db.StoreError) as raised:
                 call()
             line = str(raised.exception)
-            for said in (str(path), "schema 2", "schema 1", "update TEMPO"):
+            for said in (str(path), f"schema {tempo_db.SCHEMA + 1}", f"schema {tempo_db.SCHEMA}", "update TEMPO"):
                 self.assertIn(said, line)
             self.assertNotIn("\n", line)
 
     def test_a_breaking_newer_store_is_refused(self):
         with plugin(BREAKING):
             self.open().migrate()
-        self.assertEqual(self.raw("SELECT version, min_plugin FROM schema_info"), [(2, 2)])
+        self.assertEqual(self.raw("SELECT version, min_plugin FROM schema_info"), [(tempo_db.SCHEMA + 1,) * 2])
         before = digest(self.path)
         self.refused(self.path, self.open())
         self.assertEqual(digest(self.path), before)  # a reader may leave an empty -wal and a -shm beside it
@@ -899,14 +900,24 @@ class Schema(Case):
         with self.open().write() as db:
             self.assertEqual(db.run("UPDATE tasks SET status = 'DONE' WHERE uid = 't'"), 1)
         self.open().migrate()
-        self.assertEqual((self.open().version(), self.open().min_plugin()), (2, 1))
+        self.assertEqual((self.open().version(), self.open().min_plugin()), (tempo_db.SCHEMA + 1, 1))
         self.assertEqual(self.raw("SELECT status, extra FROM tasks"), [("DONE", "kept")])
         self.assertEqual(self.raw("SELECT uid, note FROM later"), [("l", "kept")])
 
-    def test_additive_migrations_have_an_allowed_form(self):
-        for m in tempo_db.MIGRATIONS:
-            if m.additive:
-                self.assertEqual(not_additive(m.sql), [], m.version)
+    def test_the_schema_before_this_one_still_opens_the_store(self):
+        self.seed()
+        with mock.patch.multiple(tempo_db, MIGRATIONS=tempo_db.MIGRATIONS[:1], SCHEMA=1):
+            with self.open().write() as db:
+                self.assertEqual(db.run("UPDATE tasks SET status = 'DONE' WHERE uid = 't'"), 1)
+            self.assertEqual(self.open().status()["version"], NEWER_TABLE.version - 1)
+
+    def test_schema_1_is_never_edited(self):
+        self.assertEqual(hashlib.sha256("\n".join(tempo_db.MIGRATIONS[0].sql).encode()).hexdigest(), SCHEMA_1)
+
+    def test_every_later_migration_only_adds(self):
+        for m in tempo_db.MIGRATIONS[1:]:
+            self.assertTrue(m.additive, m.version)
+            self.assertEqual(not_additive(m.sql), [], m.version)
         self.assertEqual(not_additive(NEWER_TABLE.sql), [])
         self.assertEqual(not_additive((
             "CREATE TABLE a (b TEXT UNIQUE, c TEXT REFERENCES tasks (uid) ON DELETE CASCADE)",
@@ -925,25 +936,26 @@ class Schema(Case):
 
     def test_migrates_in_one_transaction(self):
         self.seed()
-        later = (NEWER_TABLE, tempo_db.Migration(3, ("UPDATE tasks SET extra = 'moved'",), False))
+        last = NEWER_TABLE.version + 1
+        later = (NEWER_TABLE, tempo_db.Migration(last, ("UPDATE tasks SET extra = 'moved'",), False))
         with plugin(*later):
             with self.open().read() as db:
                 self.assertEqual(db.one("SELECT extra FROM tasks"), {"extra": "moved"})
-                self.assertEqual(db.one("SELECT version, min_plugin FROM schema_info"), {"version": 3, "min_plugin": 3})
+                self.assertEqual(db.one("SELECT version, min_plugin FROM schema_info"), {"version": last, "min_plugin": last})
             self.open().migrate()
-            self.assertEqual(self.open().version(), 3)
+            self.assertEqual(self.open().version(), last)
 
     def test_a_failed_migration_changes_nothing(self):
         self.seed()
         before = self.raw("SELECT * FROM schema_info"), self.raw("SELECT * FROM tasks")
-        failing = tempo_db.Migration(3, ("UPDATE tasks SET label = 'x'", "CREATE TABLE tasks (a TEXT)"), False)
+        failing = tempo_db.Migration(NEWER_TABLE.version + 1, ("UPDATE tasks SET label = 'x'", "CREATE TABLE tasks (a TEXT)"), False)
         with plugin(NEWER_TABLE, failing):
             for call in (self.open().migrate, lambda: self.open().read().__enter__()):
                 with self.assertRaises(tempo_db.StoreError):
                     call()
         self.assertEqual((self.raw("SELECT * FROM schema_info"), self.raw("SELECT * FROM tasks")), before)
         self.assertEqual(self.raw("SELECT name FROM sqlite_master WHERE name = 'later'"), [])
-        self.assertEqual(self.open().version(), 1)
+        self.assertEqual(self.open().version(), tempo_db.SCHEMA)
 
 
 def not_additive(statements):

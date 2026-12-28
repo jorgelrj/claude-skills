@@ -672,6 +672,10 @@ def lint(data, path):
             if isinstance(val, str) and "{package}" not in val:
                 out.append(f"{path}: {loc + '.' if loc else ''}commands.{key}: '{val}' has no {{package}}; it would run "
                            f"the same command for every touched package. Add {{package}} or use commands.{key[:-7]}.")
+        related = (block.get("commands") or {}).get("test_related")
+        if isinstance(related, str) and "{files}" not in related:
+            out.append(f"{path}: {loc + '.' if loc else ''}commands.test_related: '{related}' has no {{files}}; it would "
+                       "run the same tests for every change. Add {files} or use commands.test.")
         seen = set()
         for sf in (block.get("qa") or {}).get("surfaces") or []:
             for dep in sf.get("needs") or []:
@@ -2805,6 +2809,14 @@ def ci_gaps(cfg):
     return out
 
 
+def later_keys(cfg):
+    """The settings of the next version that are set: this one checks their shape and does nothing with them."""
+    named = [f"{block}.{key}" for block, key in (("commands", "test_related"), ("tests", "when"), ("gates", "fast_lane"))
+             if (cfg.get(block) or {}).get(key)]
+    return [f"NOTE: {', '.join(named)}: for the next version of TEMPO; this one does not use "
+            f"{'it' if len(named) == 1 else 'them'}"] if named else []
+
+
 def tracked_files(repo, ref=None):
     args = ["git", "-C", str(repo), "ls-tree", "-r", "--name-only", ref] if ref else ["git", "-C", str(repo), "ls-files"]
     out = subprocess.run(args, capture_output=True, text=True)
@@ -3272,7 +3284,7 @@ def main(argv=None):
                 print("WARN: " + moved)
             for w in info["_notify_warns"]:  # already carry their WARN: prefix
                 print(w)
-            print("PASS: " + ", ".join(info["files"])); return 0
+            print("".join(n + "\n" for n in later_keys(cfg)) + "PASS: " + ", ".join(info["files"])); return 0
 
         if a.cmd == "tickets":
             why = tickets_usage(a)

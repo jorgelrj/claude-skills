@@ -56,6 +56,10 @@
           "$ref": "#/$defs/command",
           "description": "The local tier's test-one command, with the same placeholders as test_one, pointed at a runner that skips what only CI runs (widget or browser tests, for example). Under gates.full_bars: ci, `cmd test_one` prints it. null: test_one."
         },
+        "test_related": {
+          "$ref": "#/$defs/command",
+          "description": "Runs the tests related to the changed files, named by {files}. Read by the next version of TEMPO; this one checks it and does not use it."
+        },
         "build": {
           "$ref": "#/$defs/command"
         },
@@ -284,6 +288,10 @@
           "type": "array",
           "items": {"type": "string"},
           "description": "Globs added to the built-in no-code set (*.md; .rst, .txt and .adoc under docs/; images; LICENSE). Any other file under docs/ (a docs site's config, components, .mdx) is code. When every changed path matches one and none matches full_paths, bars prints BARS: NONE: the integrate merges and runs no build, lint or test command, whatever full_bars says."
+        },
+        "fast_lane": {
+          "type": "boolean",
+          "description": "Whether small changes take a shorter path. Read by the next version of TEMPO; this one checks it and does not use it."
         }
       }
     },
@@ -301,6 +309,25 @@
           "type": "array",
           "items": {"type": "string"},
           "description": "Files too slow to run whole on every change. Builders and QA run them filtered to the groups a change touches; the integrate after the last wave runs each one the change touches or mirrors whole, once."
+        },
+        "when": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["paths", "run"],
+            "properties": {
+              "paths": {"type": "array", "minItems": 1, "items": {"type": "string", "minLength": 1}, "description": "Globs. The entry counts for a change to a matching file."},
+              "run": {
+                "description": "The test files to run then: one, or a list.",
+                "anyOf": [
+                  {"type": "string", "minLength": 1},
+                  {"type": "array", "minItems": 1, "items": {"type": "string", "minLength": 1}}
+                ]
+              }
+            }
+          },
+          "description": "Test files to run when a change touches given paths. Read by the next version of TEMPO; this one checks it and does not use it."
         }
       }
     },

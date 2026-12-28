@@ -1,5 +1,6 @@
 // The TEMPO panel: a pane beside the chat with the TEMPO tasks on this machine (NEEDS YOU, RUNNING, DONE), a status
-// line count, notifications for changes seen while it watches, and a read-only `tasks` tool for the model.
+// line count, notifications for changes seen while it watches, one line under each answer while something waits on the
+// person (turn.complete), and a read-only `tasks` tool for the model.
 //
 // It reads only: `tempo_dash.py list --json --lite` and `tempo_dash.py campaigns --json` every 20 s (or the dashboard's
 // /api/tasks and /api/campaigns when one runs), and `tempo_dash.py prs --json` while its PRs view is on screen (the one read that asks GitHub, cached 120 s by the
@@ -50,14 +51,17 @@ import {
   statusText,
   toPrs,
   toTasks,
+  toWaits,
   topLevel,
+  waitLine,
 } from './logic'
-import type { Fact, Seen, Tone } from './logic'
+import type { Fact, Seen, Tone, Waits } from './logic'
 
 const PANE = 'tempo'
 const TITLE = 'TEMPO'
 const TICK_MS = 20_000
 const PRS_MS = 180_000
+const FRESH_MS = 1_500
 
 const tasksAtom = atom({ plugin: 'tempo', key: 'tasks' } as const, [], { shape: 'tasks-2' })
 const metaAtom = atom(
@@ -86,6 +90,9 @@ type Shell = EngineInterface
 const run = { isOn: false, isBusy: false, isPrsBusy: false, prsSeenAt: 0, script: '' }
 let prev: Record<string, Seen> | null = null
 let prevNeeds: Set<string> | null = null
+// What waits on the person, of the last good read; and the failed read that was already said under an answer.
+let waits: Waits | null = null
+let saidError = ''
 
 async function python($: Shell, args: string[]) {
   for (const exe of ['python3', 'python']) {
@@ -215,6 +222,7 @@ async function refresh($: Shell) {
       void $.ui.notify(n.text, { title: TITLE, key: `tempo-${n.key}` }).catch(() => undefined)
     }
     prev = seenOf(tasks)
+    waits = toWaits(body)
     await update($, tasksAtom, () => tasks)
     await update($, metaAtom, () => ({ at: now, error: '', isMissing: false, source, here }))
     $.ui.status(statusText(tasks))
@@ -300,6 +308,23 @@ export const register: Register = on => {
     })
     return started
   })
+
+  // One line under each answer of the main conversation: what waits on the person, campaign questions included, so that a
+  // question asked many messages ago stays on screen. It reads again first (an answer just given is then gone), for
+  // FRESH_MS at most, else it says the last read. It is drawn only: the transcript and the model do not get it.
+  on('turn.complete', async ($, e, next) => {
+    const done = await next(e)
+    if (!run.isOn || e.agentId || e.reason !== 'answer') return done
+    await Promise.race([refresh($).catch(() => undefined), $.clock.sleep(FRESH_MS)])
+    const error = (await read($, metaAtom)).error
+    let line = waitLine(waits, (await $.clock.now()) / 1000)
+    if (error) {
+      if (error !== saidError) line = `what waits on you could not be read: ${error}`
+      saidError = error
+    } else saidError = ''
+    if (!line) return done
+    return { ...done, text: done.text && done.text !== e.answer ? `${done.text}\n${line}` : line }
+  }).catch(($, e, next) => next(e))
 
   // /tempo:panel is commands/panel.md, so it is named like every other TEMPO command (a mod's own command cannot hold a
   // colon). Where the panel runs, this answers it without `next`: the pane opens and no prompt reaches the model. Where it

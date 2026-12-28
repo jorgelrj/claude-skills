@@ -51,6 +51,8 @@ With uv, the script installs PyYAML and jsonschema by itself. Without it, run it
 | `campaign` | How `/tempo:campaign` schedules its nodes: weights, machine holds, retries and caps ([below](#campaign)). |
 | `state` | `db`: where the control state database lies ([below](#state-database)). |
 
+Three settings belong to the next version: `tests.when` (a list of `{paths, run}`: test files to run when a change touches those paths), `commands.test_related` (a command with `{files}`) and `gates.fast_lane` (true or false). This version checks their shape, says so with a `NOTE:` line in `check`, and does not use them.
+
 ## Fleet
 
 Read by `tempo_fleet.py` from the repo a worker starts in, when it starts. Most describe this machine, so they belong in `config.local.yaml`. The exact rules are in `skills/config/SKILL.md` §2.11; the fleet itself is in [fleet.md](fleet.md).
