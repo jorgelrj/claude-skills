@@ -198,6 +198,8 @@ if a[0] == "capture-pane":
     if target() not in s["sessions"]:
         sys.exit(1)
     print(s["sessions"][target()]["screen"]); sys.exit(0)
+if a[0] == "display-message":
+    print(s["sessions"].get(target(), {}).get("pid", "")); sys.exit(0)
 if a[0] == "send-keys":
     s["sent"].append([target()] + a[a.index("-t") + 2:]); save(); sys.exit(0)
 if a[0] == "kill-session":
@@ -3576,6 +3578,11 @@ class Tmux(Base):
         self.fleet("answer", "PD-8", "--", "yes")
         sent = json.loads((self.fake / "tmux.json").read_text())["sent"]
         self.assertEqual(sent, [["tempo-fleet-PD-8", "-l", "/tempo:resume T-001 yes"], ["tempo-fleet-PD-8", "Enter"]])
+        for pid, want in (("", None), (4242, 4242)):
+            data = json.loads((self.fake / "tmux.json").read_text())
+            data["sessions"]["tempo-fleet-PD-8"]["pid"] = pid
+            put(self.fake / "tmux.json", json.dumps(data))
+            self.assertEqual(tempo_fleet.Tmux().probe(tempo_fleet.load("PD-8"))["pid"], want)
         self.fleet("stop", "PD-8")
         self.assertEqual(json.loads((self.fake / "tmux.json").read_text())["sessions"], {})
 
@@ -4573,10 +4580,10 @@ class CannotBeRead(Base):
 class StateMachine(Base):
     """Status x command x backend edges of the worker state machine."""
 
-    def term(self, status="idle", screen="", state="live", key="K-1"):
+    def term(self, status="idle", screen="", state="live", key="K-1", pid=None):
         put(self.fake / "hc.json", json.dumps({"next": 2, "sent": [], "terms": {"t1": {
             "address": "t1", "labels": {"tempo-fleet": key, "tempo-fleet-run": "run1"}, "state": state,
-            "status": status, "turn": 4, "screen": screen}}}))
+            "status": status, "turn": 4, "screen": screen, "pid": pid}}}))
 
     def workspace(self, child_next="CI-WAIT: watch PR 5", parent_next="CI-WAIT: children watch their PRs (6.8.1)"):
         """A workspace parent at 6.8.1 with one child in another repo at its watch."""
@@ -4874,6 +4881,123 @@ class StateMachine(Base):
         tempo_fleet.update("K-1", status="RUNNING")  # an old record in another status without a session
         self.assertIsNone(tempo_fleet.tick(tempo_fleet.load("K-1")))
         self.assertEqual(tempo_fleet.load("K-1")["status"], "STALLED")
+
+
+class DeadWorker(Base):
+    """#345: the Claude process of a worker ends and its terminal stays open."""
+
+    TERM, CLAUDE = 900001, 900002
+    term, look, status_now = StateMachine.term, StateMachine.look, StateMachine.status_now
+
+    def table(self, *claudes, term="zsh"):
+        """A process listing: this process, the terminal's own one, and (pid, parent) for each Claude."""
+        rows = [(os.getpid(), 1, "python"), (self.TERM, 1, term), *((p, up, "claude --session-id sid") for p, up in claudes)]
+        return {p: {"pid": p, "ppid": up, "start": f"s{p}", "command": cmd} for p, up, cmd in rows}
+
+    def looks(self, *tables):
+        """One look for each process listing; an exception is a listing that fails."""
+        out = []
+        for t in tables:
+            with mock.patch.object(tempo_procs, "snapshot", side_effect=[t]):
+                self.look()
+            out.append(self.status_now())
+        return out
+
+    def worker(self, d=None):
+        """A worker the backend calls `working`: (its task folder, a listing with its Claude, one without)."""
+        self.term(status="working", pid=self.TERM)
+        d = d or self.task("K-1")
+        self.record(terminal="t1", task="T-001", task_dir=str(d), runs=[{"start": time.time() - 60}])
+        return d, self.table((self.CLAUDE, self.TERM)), self.table()
+
+    def command(self, *args):
+        with contextlib.redirect_stdout(io.StringIO()), mock.patch.object(tempo_fleet, "ensure_supervisor"), \
+                mock.patch.object(tempo_procs, "snapshot", return_value=self.table()) as listed:
+            tempo_fleet.main(list(args))
+        self.assertEqual(listed.call_count, 2)  # its own two looks
+        self.assertEqual(self.hc()["sent"], [])
+        return tempo_fleet.load("K-1")
+
+    def test_a_killed_worker_is_stalled_at_the_second_look(self):
+        for stage in ("BUILD", "CI-WAIT"):
+            with self.subTest(stage):
+                p = subprocess.Popen(["bash", "-c", "(exec -a claude sleep 99) & echo $!; wait; exec sleep 99"],
+                                     stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True)
+                self.addCleanup(p.stdout.close)
+                self.addCleanup(p.wait)
+                self.addCleanup(p.kill)
+                claude = int(p.stdout.readline())
+                self.term(status="working" if stage == "BUILD" else "idle", pid=p.pid)
+                d = self.task("K-1") if stage == "BUILD" else d
+                self.state("set", d, "--stage", stage, "--next", "CI-WAIT: watch PR 7")
+                self.record(terminal="t1", task="T-001", task_dir=str(d), runs=[{"start": time.time() - 60}])
+                deadline = time.time() + 10
+                while not (tempo_fleet.load("K-1").get("claude_seen") or {}).get("pid") and time.time() < deadline:
+                    self.look()
+                self.assertEqual(tempo_fleet.load("K-1")["claude_seen"]["pid"], claude)
+                before = self.status_now()
+                os.kill(claude, signal.SIGKILL)
+                while tempo_procs.alive(claude) and time.time() < deadline:
+                    time.sleep(0.02)
+                self.look()
+                self.assertEqual(self.status_now(), before)
+                self.look()
+                rec = tempo_fleet.load("K-1")
+                self.assertEqual(rec["status"], "STALLED")
+                self.assertRegex(rec["reason"], rf"^its Claude process ended about \d\d:\d\d at {stage} while the terminal")
+
+    def test_words_for_a_dead_worker_start_a_new_session(self):
+        _, alive, dead = self.worker()
+        self.assertEqual(self.looks(alive, dead, dead), ["RUNNING", "RUNNING", "STALLED"])
+        rec = self.command("resume", "K-1", "--", "go on")
+        self.assertEqual((rec["status"], rec["pending"]), ("RELAUNCH", "/tempo:resume T-001 go on"))
+
+    def test_an_open_question_keeps_a_dead_worker_waiting_and_a_lost_answer_comes_back(self):
+        d, alive, dead = self.worker()
+        (d / "esc-1.md").write_text("# Escalation\n")
+        self.state("wait", d, "esc-1.md")
+        with mock.patch.object(tempo_fleet, "tell", side_effect=lambda rec, *a, **k: rec) as told:
+            self.assertEqual(self.looks(alive, dead, dead), ["WAITING"] * 3)
+            self.assertNotIn("Claude process", str(told.call_args_list))
+            rec = self.command("answer", "K-1", "--", "take b")
+            self.assertEqual((rec["status"], rec["pending"]), ("RELAUNCH", "/tempo:resume T-001 take b"))
+            # the same answer, typed into a session that was killed before it used it
+            tempo_fleet.update("K-1", status="RUNNING", reason=None)
+            told.reset_mock()
+            self.assertEqual(self.looks(alive, dead, dead, dead), ["RUNNING", "RUNNING", "WAITING", "WAITING"])
+            self.assertEqual(told.call_count, 1)
+        self.assertIn("its Claude process ended before it used your answer", tempo_fleet.load("K-1")["reason"])
+        self.assertEqual(self.command("resume", "K-1")["pending"], "/tempo:resume T-001 take b")
+
+    def test_a_worker_that_is_not_proved_dead_stays_running(self):
+        term, claude = self.TERM, self.CLAUDE
+        d, alive, dead = self.worker()
+        cases = {"the terminal's own process is Claude": [self.table(term="claude --session-id sid")] * 3,
+                 "a Claude started again in the terminal": [alive, dead, self.table((7, term)), dead],
+                 "never seen": [dead, dead, dead],
+                 "its Claude left the terminal": [alive, self.table((claude, 1)), self.table((claude, 1))],
+                 "a listing that failed or is partial": [alive, RuntimeError("ps"), {}, {os.getpid(): dead[os.getpid()]}],
+                 "seen in another run": [alive, "run2", dead, dead]}
+        for name, tables in cases.items():
+            with self.subTest(name):
+                self.worker(d)
+                if "run2" in tables:
+                    self.looks(tables[0])
+                    data = self.hc()
+                    data["terms"]["t1"]["labels"]["tempo-fleet-run"] = "run2"
+                    put(self.fake / "hc.json", json.dumps(data))
+                    tempo_fleet.update("K-1", run_id="run2")
+                    tables = tables[2:]
+                self.assertEqual(set(self.looks(*tables)), {"RUNNING"})
+
+    def test_a_failed_listing_keeps_the_first_look_and_a_write_to_the_task_starts_again(self):
+        d, alive, dead = self.worker()
+        self.assertEqual(self.looks(alive, dead, {}, dead, {}), ["RUNNING"] * 3 + ["STALLED"] * 2)
+        self.worker(d)
+        self.looks(alive, dead)
+        time.sleep(0.01)
+        self.state("set", d, "--next", "a session resumed elsewhere writes this")
+        self.assertEqual(self.looks(dead, dead), ["RUNNING", "STALLED"])
 
 
 class MachineCap(Base):

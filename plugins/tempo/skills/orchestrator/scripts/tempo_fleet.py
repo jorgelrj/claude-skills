@@ -1204,7 +1204,8 @@ class Hc:
         info = self.info(rec)
         if info is None:
             return {"alive": False}
-        return {"alive": info.get("state") == "live", "status": self.status(info), "turn": info.get("turn")}
+        return {"alive": info.get("state") == "live", "status": self.status(info), "turn": info.get("turn"),
+                "pid": info.get("pid")}
 
     def read(self, rec, lines=40, strict=False):
         """The screen; "" when the read failed, None when strict."""
@@ -1366,7 +1367,9 @@ class Tmux:
         if self.info(rec) is None:
             return {"alive": False}
         tail = "\n".join(self.read(rec, 0).splitlines()[-8:])
-        return {"alive": True, "status": "working" if WORKING_RE.search(tail) else "idle", "turn": None}
+        pid = run(["tmux", "display-message", "-p", "-t", f"={rec['terminal']}:", "#{pane_pid}"]).stdout.strip()
+        return {"alive": True, "status": "working" if WORKING_RE.search(tail) else "idle", "turn": None,
+                "pid": int(pid) if pid.isdigit() else None}
 
     def read(self, rec, lines=40, strict=False):
         r = run(["tmux", "capture-pane", "-p", "-t", f"={rec['terminal']}:", "-S", f"-{lines}"])
@@ -2288,6 +2291,11 @@ def wake(rec, words=None, only_from=None, by_you=False, lift=None, drop_mark=Fal
             # a shell where claude did not start would take the words as a command: a new run instead. A screen that
             # cannot be read proves nothing, so what the supervisor saw there still holds
             def at_a_shell():
+                if claude_look(b, rec, p, st)[0]:
+                    time.sleep(min(RELOOK_S, poll_seconds(rec)))
+                    if claude_look(b, rec, p, st)[0] is not False:
+                        log(rec["key"], f"{rec['terminal']} holds no Claude process: a new run instead")
+                        return True
                 screen = b.read(rec, 40)
                 if screen.strip():
                     return never_started(rec, p, st, screen)
@@ -2366,12 +2374,13 @@ def wait_text(rec, st):
     return "; ".join((waiting_line(rec, st) or "").splitlines()) or st.get("next") or "a question"
 
 
-def stop_for_jorge(rec, st, ended=False, again=False):
+def stop_for_jorge(rec, st, ended=False, again=False, note=""):
     """state.json waits on Jorge: report it and wait for his answer. Never resume such a task without words.
     Checked in the write's transaction against the record as it is now: an answer that came in since this step loaded
     it (wake recorded `answered` for this question, or a RELAUNCH) is on its way and is never reported over.
-    again: the answered question is still open and the run that had it ended: report it again all the same."""
-    line = wait_text(rec, st)
+    again: the answered question is still open and the run that had it ended: report it again all the same.
+    note: why it is asked again, after the line."""
+    line = wait_text(rec, st) + note
     # a PR wait asks nothing: its line already says that `resume` picks it up
     reason = line + (" (session ended; the answer starts a new one)" if ended and not pr_wait(st) else "")
     q = asked(st)
@@ -2817,13 +2826,93 @@ def _headless_step(rec):
 # Windows PowerShell's prompt as the screen's last line, behind any `(base) ` or `(.venv) ` prefix
 PS_PROMPT_RE = re.compile(r"^(?:\([^()\n]*\) )*PS [^\n]*>\s*$")
 START_GRACE_S = 60  # a launch this young may still show the prompt it was typed at
+RELOOK_S = 3.0  # between the two looks `wake` takes at a terminal that seems to hold no Claude process
+CLAUDE_ENDED = "its Claude process ended"  # the reason's start
+
+
+def at_ps_prompt(rec, screen):
+    last = next((x for x in reversed(screen.splitlines()) if x.strip()), "")
+    return bool(PS_PROMPT_RE.match(last) and now() - float(rec.get("launched") or rec["created"]) > START_GRACE_S)
 
 
 def never_started(rec, p, st, screen):
     """A live terminal at a shell prompt with no task folder and no turns: claude did not start in it."""
-    last = next((x for x in reversed(screen.splitlines()) if x.strip()), "")
-    return bool(st is None and not p.get("turn") and PS_PROMPT_RE.match(last)
-                and now() - float(rec.get("launched") or rec["created"]) > START_GRACE_S)
+    return st is None and not p.get("turn") and at_ps_prompt(rec, screen)
+
+
+def claude_look(b, rec, p, st):
+    """One look for the Claude process of a live terminal: (gone, seen). gone: True when the process the supervisor saw
+    in this run (`claude_seen`) ended and none runs at or below the terminal's own process; False when nothing says so;
+    None when it cannot be told (a process listing that failed or is partial). seen: the process found now. A run in
+    which none was ever seen is judged by a PowerShell prompt as the screen's last line, once its task exists."""
+    if p.get("pid"):
+        try:
+            table = tempo_procs.snapshot()
+        except Exception:
+            return None, None
+        if os.getpid() not in table or p["pid"] not in table:
+            return None, None
+        # the terminal's own process may be Claude (`env` becomes it); its Claude may run others below it
+        below = [(len(up), pid) for pid in table if tempo_procs.is_claude(pid, table)
+                 for up in [tempo_procs.ancestors(pid, table)] if p["pid"] in up]
+        if below:
+            pid = min(below)[1]
+            return False, {"run_id": rec.get("run_id"), "pid": pid, "start": table[pid]["start"]}
+        seen = rec.get("claude_seen") or {}
+        if seen and seen.get("run_id") == rec.get("run_id"):
+            return not tempo_procs.alive(seen["pid"], seen["start"], table), None
+    if st is None:
+        return False, None  # never_started judges it
+    screen = b.read(rec, 40)
+    return (at_ps_prompt(rec, screen) if screen.strip() else None), None
+
+
+def claude_lost(b, rec, p, st):
+    """claude_look, kept in the record: (record, lost). lost: True when the process was gone at two looks in a row
+    (`claude_gone` is the first one) and the task was not written in between, as a session resumed by hand elsewhere
+    writes it; False when it is gone and that is not proved yet; None when nothing says that it is gone."""
+    gone, seen = claude_look(b, rec, p, st)
+    mark = rec.get("claude_gone") or {}
+    if mark.get("run_id") != rec.get("run_id"):
+        mark = {}
+    fields, lost = {}, None
+    if seen and seen != rec.get("claude_seen"):
+        fields["claude_seen"] = seen
+    if gone:
+        lost = bool(mark) and not (rec.get("task_dir") and tempo_state.touched(rec["task_dir"]) > mark["at"])
+        if not lost:
+            fields["claude_gone"] = {"run_id": rec.get("run_id"), "at": now()}
+    elif gone is False and rec.get("claude_gone"):
+        fields["claude_gone"] = None
+    elif gone is None and mark and rec["status"] in ("STALLED", "WAITING"):
+        lost = False  # what was reported stands until a look can tell
+    return (update(rec["key"], **fields) or rec) if fields else rec, lost
+
+
+def claude_ended(b, rec, st, began, unseen):
+    """The worker's Claude process ended and its terminal stayed open: told once, never restarted. The supervisor keeps
+    looking: a Claude started again in that terminal is followed."""
+    if unseen and st["status"] == "DONE":
+        return finish(rec, st)  # a DONE task's bare resume writes nothing (resume 5.3)
+    if asked(st):  # answered (an open question without an answer never gets here): the answer went with the process
+        if rec["status"] != "WAITING":
+            took = "used your answer" if rec.get("answer") else "took the resume"
+            stop_for_jorge(end_run(rec), st, again=True, note=f" ({CLAUDE_ENDED} before it {took}; "
+                                                              f"`resume {rec['key']}` sends it again in a new session)")
+        return poll_seconds(rec)
+    if rec.get("pause") or unwoken(rec, st):
+        park_or_wake(rec, st)
+        return poll_seconds(rec)
+    if rec["status"] == "STALLED" and (rec.get("typed_unsure") or (rec.get("reason") or "").startswith(CLAUDE_ENDED)):
+        return poll_seconds(rec)
+    where = f"at {st['stage']}" if st else "before the task folder existed"
+    why = (f"{CLAUDE_ENDED} about {hhmm(rec['claude_gone']['at'])} {where} while the terminal stayed open: "
+           f"{b.attach(rec)}; `resume {rec['key']}` starts a new session")
+    rec = end_run(rec)
+    cur = update_if(rec["key"], (began,), status="STALLED", reason=why, limit_wake=None)
+    if cur is not None:
+        tell(cur, "STALLED", why)
+    return poll_seconds(rec)
 
 
 def judged_step(step, rec):
@@ -2994,6 +3083,10 @@ def _session_step(rec):
         rec = update(rec["key"], status="STALLED", reason=f"the session ended {where}") or rec
         tell(rec, "STALLED", rec["reason"])
         return None
+    # before the status word: a backend may go on saying `working` for a terminal whose Claude was killed
+    rec, lost = claude_lost(b, rec, p, st)
+    if lost is not None and not unanswered(rec, st):
+        return claude_ended(b, rec, st, began, unseen) if lost else poll_seconds(rec)
     if question and rec.get("answered") != question:
         if rec["status"] == "WAITING" and p.get("status") == "working":
             rec = update(rec["key"], last_working=now()) or rec
