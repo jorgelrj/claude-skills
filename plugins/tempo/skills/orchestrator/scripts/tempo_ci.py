@@ -1523,28 +1523,32 @@ def required_command(cwd, base, need):
     return 0
 
 
+def task_state(*args):
+    """A tempo_state.py command: this script itself opens no store."""
+    return subprocess.run([sys.executable, str(Path(__file__).resolve().with_name("tempo_state.py")), *map(str, args)], timeout=120,
+                          capture_output=True, text=True, encoding="utf-8", errors="replace", stdin=subprocess.DEVNULL)
+
+
 def task_pr(folder, pr=None):
-    """(url, checkout, files dir) of the task's OPEN PR to work on: `pr` (a URL or number), else the only open one."""
-    import tempo_fleet
-    import tempo_state
-    d = Path(folder).resolve()
-    st = tempo_state.read(d)
-    if not st:
-        raise ValueError(f"--task {folder} holds no task")
-    here = tempo_fleet.pr_watches(d, st, str(d.parent.parent))
-    hit = [w for w in here if not pr or w[0] == pr or pr_label(w[0]) == pr_label(pr) and "/pull/" not in str(pr)]
+    """(url, checkout, files dir, how to run tempo_config.py) of the task's OPEN PR to work on: `pr` (a URL or number),
+    else the only open one."""
+    r = task_state("pr", folder, "watches")
+    if r.returncode != 0:
+        raise ValueError(((r.stderr or r.stdout).strip().splitlines() or [f"--task {folder} cannot be read"])[-1])
+    got = json.loads(r.stdout)
+    here = got["prs"]
+    hit = [w for w in here if not pr or w["url"] == pr or ("/pull/" not in str(pr) and pr_label(w["url"]) == pr_label(pr))]
     if len(hit) != 1:
-        raise ValueError(f"{d.name} has {'no open PR' if not here else f'{len(hit)} open PRs'}"
-                         + (f" {pr}" if pr else "") + (": give one with --pr: " + ", ".join(w[0] for w in here) if here else ""))
-    return hit[0][0], hit[0][2], hit[0][3]
+        raise ValueError(f"{Path(folder).name} has {'no open PR' if not here else f'{len(hit)} open PRs'}"
+                         + (f" {pr}" if pr else "") + (": give one with --pr: " + ", ".join(w["url"] for w in here) if here else ""))
+    return hit[0]["url"], hit[0]["checkout"], Path(hit[0]["files"]), got["config"]
 
 
-def write_rules(checkout, path):
+def write_rules(config, checkout, path):
     """The settings of the PR's own repo, read again so a changed one counts. When they cannot be read, the last ones hold;
     with none, that is an error: a blocked PR must not read green because its reviewers were not known."""
-    cfg = Path(__file__).resolve().parents[2] / "config" / "scripts" / "tempo_config.py"
     try:
-        r = subprocess.run([sys.executable, str(cfg), "ci-rules", "--repo", str(checkout), "--out", str(path)], timeout=120,
+        r = subprocess.run([*config, "ci-rules", "--repo", str(checkout), "--out", str(path)], timeout=120,
                            capture_output=True, text=True, encoding="utf-8", errors="replace", stdin=subprocess.DEVNULL)
         why = "" if r.returncode == 0 else ((r.stderr or r.stdout).strip().splitlines() or [f"exit {r.returncode}"])[-1]
     except (OSError, subprocess.TimeoutExpired) as e:
@@ -1557,7 +1561,7 @@ def write_rules(checkout, path):
 
 def fill_from_task(a):
     """--task: what a watch, collect, reviewers, ack or base-red of a task's PR needs, each flag given by hand kept."""
-    url, checkout, files = task_pr(a.task, a.pr)
+    url, checkout, files, config = task_pr(a.task, a.pr)
     a.pr = url
     if a.cmd == "ack":
         a.file = a.file or str(files / "reviews-read.txt")
@@ -1567,7 +1571,7 @@ def fill_from_task(a):
         return
     if not a.rules:
         a.rules = str(files / "rules.json")
-        write_rules(a.repo, files / "rules.json")
+        write_rules(config, a.repo, files / "rules.json")
     if a.cmd == "reviewers":
         return
     a.ack = a.ack or str(files / "reviews-read.txt")
@@ -1579,19 +1583,11 @@ def fill_from_task(a):
 def record_green(folder, url):
     """The callback that keeps a GREEN verdict with the task's PR: `quiet` {at, head, notes, base_red}. The fleet and a
     campaign read from it which red checks are the base's."""
-    import tempo_state
-
     def keep(head, notes, base_red):
-        def put(st):
-            e = tempo_state.find_pr(st, url)
-            if not e:
-                return False
-            e["quiet"] = {"at": utc(datetime.now(timezone.utc).isoformat()), "head": head.get("headRefOid"),
-                          "notes": notes, "base_red": list(dict.fromkeys(base_red))}
-        try:
-            tempo_state.change(folder, put)
-        except tempo_state.StoreError as e:
-            print(f"WARN: the verdict was not recorded: {e}")
+        data = {"head": head.get("headRefOid"), "notes": notes, "base_red": list(dict.fromkeys(base_red))}
+        r = task_state("pr", folder, "quiet", url, "--data", json.dumps(data, ensure_ascii=False))
+        if r.returncode != 0:
+            print(f"WARN: the verdict was not recorded: {((r.stderr or r.stdout).strip().splitlines() or ['?'])[-1]}")
     return keep
 
 
@@ -1706,8 +1702,4 @@ def main(argv=None):
 
 
 if __name__ == "__main__":
-    if "--task" in sys.argv:  # it reads the task from the store, which needs a fixed Python
-        sys.path.insert(0, str(Path(__file__).resolve().parent))
-        import tempo_python
-        tempo_python.switch(required=not tempo_python.helps())
     sys.exit(main())

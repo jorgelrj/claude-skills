@@ -809,6 +809,18 @@ class Guard(Base):
             self.assertEqual(self.hook(cmd, TEMPO_OWNER="4242"), "", cmd)
         self.assertEqual(self.hook("python3 /p/tempo_state.py watch .tempo/T-001 --file /o", bg=True, TEMPO_OWNER="4242"), "")
 
+    def test_a_ci_watch_passes_alone_and_its_denial_gives_the_command_that_does(self):
+        self.session()
+        watch = "python3 /p/tempo_ci.py watch --task /r/.tempo/T-001"
+        for cmd in (watch, f"cd /r && {watch}", f"{watch} 2>&1", watch.replace(" --task", " \\\n  --task")):
+            self.assertEqual(self.hook(cmd, bg=True, TEMPO_OWNER="4242"), "", cmd)
+        for cmd in (f"{watch} && rm -rf /r/y", f"{watch} | tee /r/log", f"cd /r && ls && {watch}", f"cd $(ls) && {watch}",
+                    f"{watch} $ARGS", f"{watch}\nsleep 999", f"cd /r && sleep 9 && {watch}"):
+            out = self.hook(cmd, bg=True, TEMPO_OWNER="4242")
+            self.assertIn('"deny"', out, cmd)
+            self.assertIn("tempo_ci.py watch --task", out)
+            self.assertNotIn("tempo_procs.py start", out)
+
     def test_a_case_body_and_an_exported_or_absolute_value_are_still_checked(self):
         """Second review of #185: only a case pattern is skipped, never the branch body; `export C` keeps C's value; an
         absolute uv does not make a TEMPO call look like a path; the reason shows the value as the shell stores it."""

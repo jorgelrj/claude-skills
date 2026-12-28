@@ -73,6 +73,10 @@ Usage: tempo_state.py <command> <task-dir> [args]
                                                   and `pr` stays its URL. `add` is an upsert by URL; `merged` and
                                                   `closed` record what CI-WAIT saw and print each follow-up that became
                                                   ready. `list` prints one `PR:` line each. Orchestrator 3.12.3)
+  pr        <dir> watches | quiet URL --data JSON
+                                                 (for tempo_ci.py --task, as JSON: `prs`, the OPEN ones with their checkout
+                                                  and CI files, and `config`, how to run tempo_config.py; and the record `quiet` of a PR found green and quiet: at,
+                                                  head, notes, base_red)
   pr        <dir> refresh                        (one `gh pr view` per PR not recorded MERGED or CLOSED, plus `gh pr
                                                   checks` for each OPEN one (tempo_ci.py snapshot): records MERGED
                                                   or CLOSED when GitHub says so. Prints
@@ -5240,7 +5244,13 @@ def _edit(a, d, st, slow, out):
         else:
             if not e:
                 sys.exit(f"tempo_state: {a.url} is not one of the task's PRs (`pr list`)")
-            record_pr(st, e, "MERGED" if a.action == "merged" else "CLOSED")
+            if a.action == "quiet":
+                try:
+                    e["quiet"] = {"at": now(), **json.loads(a.data or "{}")}
+                except (ValueError, TypeError) as why:
+                    sys.exit(f"tempo_state: pr quiet needs --data with a JSON object: {why}")
+            else:
+                record_pr(st, e, "MERGED" if a.action == "merged" else "CLOSED")
         print(f"PR: {e['url']}  STATE: {e['state']}  PRS: {len(st['prs'])}")
         for f in st["followups"]:
             if followup_ready(st, f):
@@ -5306,6 +5316,11 @@ def _lists(a, d, st):
             print(f"tempo_state: {st['task']} waits on nothing (status {st['status']})", file=sys.stderr)
             return 1
         print(waiting_line(d, st))
+        return 0
+    if a.cmd == "pr" and a.action == "watches":
+        import tempo_fleet  # only here: it knows where each PR's CI files are
+        prs = [{"url": u, "checkout": c, "files": str(f)} for u, _, c, f in tempo_fleet.pr_watches(d, st, str(d.parent.parent))]
+        print(json.dumps({"prs": prs, "config": [*tempo_procs.config_python(), str(tempo_procs.CONFIG)]}, ensure_ascii=False))
         return 0
     if a.cmd == "pr" and a.action == "list":
         for e in sorted(st["prs"], key=lambda x: not x.get("main")):
@@ -5452,9 +5467,10 @@ def _run(argv, importing):
     ch.add_argument("--drop", action="store_true", help="mark the child dropped from the plan")
     tr = sp.add_parser("tracker"); tr.add_argument("dir")
     pz = sp.add_parser("pause"); pz.add_argument("dir"); pz.add_argument("--clear", action="store_true")
-    pr_ = sp.add_parser("pr"); pr_.add_argument("dir"); pr_.add_argument("action", choices=["add", "merged", "closed", "list", "refresh"])
+    pr_ = sp.add_parser("pr"); pr_.add_argument("dir"); pr_.add_argument("action", choices=["add", "merged", "closed", "list", "watches", "quiet", "refresh"])
     pr_.add_argument("url", nargs="?"); pr_.add_argument("--base"); pr_.add_argument("--checkout")
     pr_.add_argument("--depends-on", action="append", default=[], metavar="URL")
+    pr_.add_argument("--data", help="for quiet: the JSON of the verdict")
     fu = sp.add_parser("followup"); fu.add_argument("dir"); fu.add_argument("action", choices=["add", "done", "drop", "list"])
     fu.add_argument("id", nargs="?"); fu.add_argument("--text"); fu.add_argument("--after", action="append", default=[], metavar="URL")
     fu.add_argument("--why"); fu.add_argument("--ready", action="store_true")
@@ -5514,7 +5530,7 @@ def _run(argv, importing):
         if len(ids) != len(a.file):
             sys.exit("tempo_state: watch needs one --agent per --file")
         return watch(d, list(zip(a.file, ids)), a.idle, a.poll, a.grace)
-    reads = (a.cmd == "show" or (a.cmd in ("pr", "followup") and a.action == "list")
+    reads = (a.cmd == "show" or (a.cmd in ("pr", "followup") and a.action in ("list", "watches"))
              or (a.cmd == "wait" and a.file is None and not a.clear))
     try:  # marks this session as a TEMPO session for the hooks; a command that only reads does not wait for a busy store
         register(d, tempo_procs.find_owner(), limit=0.2 if reads else None)

@@ -183,7 +183,7 @@
         "required_checks": {
           "type": "array",
           "items": {"type": "string", "pattern": "^[^;&|`$()<>\\s,\"']+$"},
-          "description": "Checks CI-WAIT waits for before it reads a round (limits.ci_rounds above 0): until one reports it counts as pending. Name the ones that appear late, such as a commit status posted when its run ends (ai-review). No shell characters, parentheses, spaces or commas: the spawn guard allows the watcher only with plain arguments, and the watcher splits a --require value on commas and spaces, so require a gate check such as ci-gate rather than a matrix job named 'flutter (core)'."
+          "description": "Checks CI-WAIT waits for before it reads a round or calls a PR green: until one reports it counts as pending. Name the ones that appear late, such as a commit status posted when its run ends (ai-review). No shell characters, parentheses, spaces or commas: the spawn guard allows the watcher only with plain arguments, and the watcher splits a --require value on commas and spaces, so require a gate check such as ci-gate rather than a matrix job named 'flutter (core)'."
         },
         "ignored_checks": {
           "type": "array",
@@ -783,12 +783,12 @@
           "type": "integer",
           "minimum": 0,
           "maximum": 10,
-          "description": "Above 0, the task waits on the PR after SHIP (stage CI-WAIT): it fixes red checks and blocking review findings in plain commits, at most this many rounds, and ends only when the PR is merged. TEMPO never merges. 0 (default): the task ends when the PR opens."
+          "description": "After SHIP the task watches its PR (stage CI-WAIT) and ends when it is green and quiet: no check runs or fails because of this change, and every comment and reviewer answer is handled. It fixes red checks, conflicts and review comments in plain commits, at most this many rounds (default 3). It never waits for the merge, and TEMPO never merges. 0: the task ends when the PR opens."
         },
         "merge_wait_minutes": {
+          "x-removed": true,
           "type": "integer",
-          "minimum": 0,
-          "description": "Workspace tasks with limits.ci_rounds above 0: the watch of a child PR that is green, approved (or needing no review), mergeable and not behind its base ends `TIMEOUT: green` after this many minutes, and the parent then parks WAITING-ON-JORGE at pr.md until the merge (orchestrator 6.8.1). A repo whose auto-merge takes longer than this raises a merge alert the bot then answers. 0 turns it off: the watch runs to its 60-minute limit. Default 10."
+          "description": "Not used any more: no task waits for a merge."
         },
         "order_check": {
           "type": "boolean",
@@ -833,7 +833,7 @@
                   "assign": {"type": "boolean", "description": "Assign the ticket to the signed-in account (atl.py me, gh @me) when the task starts building. By design: Jorge owns the work, never an agent."},
                   "start": {"type": "string", "description": "Status (Jira: transition or target status name) when the task starts building."},
                   "pr": {"type": "string", "description": "Status when the task's PR opens."},
-                  "merged": {"type": "string", "description": "Status when CI-WAIT sees the PR merged (limits.ci_rounds above 0). Leave it out when the repo's CI moves the ticket on merge."},
+                  "merged": {"type": "string", "description": "Status when TEMPO lands the merged PR (tempo_land.py). Leave it out when the repo's CI moves the ticket on merge."},
                   "project": {"type": "string", "pattern": "^[^/\\s]+/[0-9]+$", "description": "GitHub only: owner/number of the Projects board whose Status field moves, e.g. my-org/4."},
                   "qa_comment": {"type": "boolean", "description": "Post a short QA summary on the ticket once its PR is open: the result of each of the card's criteria and the link to the QA comment on the PR. Default false: the end-of-run message says it was not posted and where the evidence is."}
                 }

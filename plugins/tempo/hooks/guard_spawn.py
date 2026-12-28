@@ -11,7 +11,9 @@ that gives the exact `tempo_procs.py start` line instead. Commands through
 tempo_procs.py or tempo_run.py pass, and so does a command with TEMPO_ALLOW_DETACH=1
 in it (something Jorge asked for outside the task). TEMPO's background watchers (tempo_state.py watch,
 tempo_ci.py watch and settle, the fleet watcher `tempo_fleet.py status --wait` or `--watch`, the campaign watcher
-`tempo_campaign.py status --wait` or `--watch`) pass only when one is the whole command.
+`tempo_campaign.py status --wait` or `--watch`) pass only when one is the whole command; a `cd <path> &&` before it, a
+`2>&1` after it and a line break escaped with a backslash do no harm and pass too. Any other command around a watcher is
+denied with the watcher's own short form.
 
 A task counts as open from its claim, before `init` writes state.json: only an ended or removed one does not.
 
@@ -75,6 +77,17 @@ WORDS = re.compile(r"(^|[;&|(\s])(nohup|setsid|disown)(\s|;|$)")
 QUOTED = re.compile(r"'[^']*'|\"(?:\\.|[^\"\\])*\"")
 AMP = re.compile(r"(?<![&>|<])&(?![&>])")
 WATCH = re.compile(r"""[^;&|`$()<>\n]*(?:tempo_state\.py["']?\s+watch|tempo_ci\.py["']?\s+(?:watch|settle)|tempo_fleet\.py["']?\s+status|tempo_campaign\.py["']?\s+status)\s[^;&|`$()<>\n]*""")
+WATCHER = re.compile(r"""tempo_(?:(ci\.py["']?\s+watch)|ci\.py["']?\s+settle|state\.py["']?\s+watch|(?:fleet|campaign)\.py["']?\s+status\b[^;&|\n]*\s--(?:wait|watch))\b""")
+CD_FIRST = re.compile(r"""cd\s+(?:'[^'\n]*'|"[^"$`\\\n]*"|[^\s;&|`$()<>'"\\*?\[]+)\s*&&\s*""")
+
+
+def only_a_watch(command):
+    """The command is one TEMPO watcher and nothing else that runs."""
+    one = re.sub(r"\\\r?\n", " ", command.strip())
+    one = re.sub(r"\s+2>&1$", "", CD_FIRST.sub("", one, count=1) if CD_FIRST.match(one) else one)
+    return bool(WATCH.fullmatch(quoted_parens_hidden(one + " ")))
+
+
 # pkill, killall, and the same thing spelled with pgrep: kill $(pgrep ...), kill `pgrep ...`, pgrep ... | xargs kill
 # Only where a command starts (line start, after ; & | ( $( or a backtick, also behind sudo or xargs): a grep for
 # the word, a file name or a message that mentions it is not a kill.
@@ -938,7 +951,7 @@ def check(raw, broke=None, limit=None):
             # fleet and campaign watchers (`tempo_fleet.py` or `tempo_campaign.py status --wait`/`--watch`) run as
             # background Bash commands; only when one is the whole command. Their supervisors are spawned by the
             # scripts, not by a Bash command.
-            if bg and not detaches(command) and WATCH.fullmatch(quoted_parens_hidden(command.strip())):
+            if bg and not detaches(command) and only_a_watch(command):
                 return None
         sys.path.insert(0, SCRIPTS)
         import tempo_state
@@ -1006,6 +1019,14 @@ def check(raw, broke=None, limit=None):
                 "Do not ask the user."
             ),
         }}
+    watcher = WATCHER.search(command)
+    if watcher:
+        short = (f"python3 {SCRIPTS}/tempo_ci.py watch --task {task}" if watcher.group(1)
+                 else "python3 <the script's path> with its arguments")
+        return _deny("TEMPO guard: a TEMPO watcher passes only when it is the whole command: no variable, pipe, redirect or "
+                     "second command, and with the Bash tool's run_in_background. Run exactly this, paths written out: "
+                     f"`{short}`" + (" (with several open PRs, add `--pr <url>`; it finds every file and setting itself)"
+                                      if watcher.group(1) else "") + ". Do not ask the user.")
     how = "run_in_background" if bg else "nohup, setsid, disown or a trailing &"
     return {"hookSpecificOutput": {
         "hookEventName": "PreToolUse",

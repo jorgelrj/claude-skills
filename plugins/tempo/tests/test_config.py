@@ -301,7 +301,7 @@ class Config(unittest.TestCase):
         new = OLD.replace("  build: cd", "  test_related: run related {files}\n  build: cd", 1) + (
             "tests:\n  when:\n    - {paths: ['app/lib/**'], run: [app/test/a_test.dart]}\n"
             "    - {paths: [app/web/**], run: app/test/b_test.dart}\n"
-            "gates:\n  fast_lane: true\nlimits:\n  ci_rounds: 2\n  merge_wait_minutes: 5\n"
+            "gates:\n  fast_lane: true\nlimits:\n  ci_rounds: 2\n"
             "campaign:\n  delivery: %s\n")
         for delivery in ("stack", "per-node"):
             self.write(new % delivery)
@@ -317,13 +317,14 @@ class Config(unittest.TestCase):
         self.write(OLD)
         self.assertNotIn("NOTE: ", self.cfg("check"))
 
-    def test_merge_wait_minutes_defaults_to_10_and_takes_0_but_not_less(self):
-        self.assertEqual(json.loads(self.cfg("resolve"))["config"]["limits"]["merge_wait_minutes"], 10)
-        self.write(OLD + "limits:\n  merge_wait_minutes: 0\n")
-        self.assertEqual(json.loads(self.cfg("resolve"))["config"]["limits"]["merge_wait_minutes"], 0)
-        self.assertIn("PASS: ", self.cfg("check"))
-        self.write(OLD + "limits:\n  merge_wait_minutes: -1\n")
-        self.assertIn("limits.merge_wait_minutes", self.cfg("check", code=1))
+    def test_a_task_watches_its_pr_by_default_and_an_old_merge_wait_is_only_noted(self):
+        limits = json.loads(self.cfg("resolve"))["config"]["limits"]
+        self.assertEqual((limits["ci_rounds"], "merge_wait_minutes" in limits), (3, False))
+        self.write(OLD.replace("draft: false", "draft: true") + "limits:\n  merge_wait_minutes: 5\n")
+        out = self.cfg("check")
+        self.assertIn("NOTE: limits.merge_wait_minutes is not used any more", out)
+        self.assertIn("PASS: ", out)
+        self.assertNotIn("draft", out)
 
     def test_campaign_keys_have_defaults_and_are_checked(self):
         cfg = json.loads(self.cfg("resolve"))["config"]["campaign"]

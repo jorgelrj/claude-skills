@@ -2762,12 +2762,8 @@ def link_gaps(repo, cfg):
 # ---------- platform targets ----------
 
 def ci_gaps(cfg):
-    """Settings that make CI-WAIT a trap."""
+    """Settings that make CI-WAIT wait for nothing, or for the wrong thing."""
     out, rounds = [], (cfg.get("limits") or {}).get("ci_rounds") or 0
-    if rounds and (cfg.get("pr") or {}).get("draft"):
-        out.append("limits.ci_rounds waits for the PR to merge, and a draft PR never merges; set pr.draft: false")
-    if rounds and (cfg.get("pr") or {}).get("tool") == "none":
-        out.append("limits.ci_rounds is set but pr.tool is none: there is no PR to wait on")
     both = sorted(set((cfg.get("pr") or {}).get("required_checks") or []) & set((cfg.get("pr") or {}).get("ignored_checks") or []))
     if both:
         out.append(f"pr.ignored_checks and pr.required_checks both name {', '.join(both)}: a check CI-WAIT ignores is not waited for")
@@ -2787,6 +2783,9 @@ def setting_notes(cfg):
                    "runs the whole suite. Remove it when it suits you; a target only CI should run takes run: ci")
     if (cfg.get("gates") or {}).get("fast_lane"):
         out.append("NOTE: gates.fast_lane: for the next version of TEMPO; this one does not use it")
+    if (cfg.get("limits") or {}).get("merge_wait_minutes") is not None:
+        out.append("NOTE: limits.merge_wait_minutes is not used any more: a task ends when its PR is green and quiet, and "
+                   "never waits for the merge. Remove it when it suits you")
     return out
 
 
