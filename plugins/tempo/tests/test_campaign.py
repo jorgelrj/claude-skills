@@ -1938,7 +1938,8 @@ class SupervisorUnreadable(Base):
     def test_the_watcher_skips_a_poll_it_cannot_read(self):
         self.campaign(self.plan([node("A")]))
         self.tick()
-        self.tick()  # A is RUNNING: the watcher has a line to print
+        self.fleet_set("A", status="STALLED", reason="quiet")
+        self.tick()  # the watcher has a line to print
         real, raised = tc.records, []
 
         def records(unreadable=None):
@@ -1951,7 +1952,7 @@ class SupervisorUnreadable(Base):
                 contextlib.redirect_stdout(out), contextlib.redirect_stderr(io.StringIO()):
             self.assertEqual(tc.watch(once=True), 0)
         self.assertEqual(raised, [1])
-        self.assertIn("NODE: camp-1/A RUNNING", out.getvalue())
+        self.assertIn("NODE: camp-1/A STALLED", out.getvalue())
 
 
 class UnreadableRecords(Base):
@@ -4002,10 +4003,52 @@ class Watcher(Base):
     def test_wait_that_printed_still_covers(self):
         self.campaign(self.plan([node("A")]))
         self.tick()
+        self.fleet_set("A", status="STALLED", reason="quiet")
         self.tick()
         with mock.patch.dict(os.environ, {"CLAUDE_CODE_SESSION_ID": "S1"}), contextlib.redirect_stdout(io.StringIO()):
             self.assertEqual(tc.watch(once=True), 0)
         self.assertEqual(tc.watch_file()["handed"], self.clock)
+
+    def test_a_quiet_hour_prints_nothing_until_a_node_stalls(self):
+        """#351: holds, starts, CI-WAIT, a skip and RUNNING again woke the session, and `--wait` ended at each one."""
+        self.campaign(self.plan([node("A"), node("B"), node("C")]))
+        pr = {"url": "https://example.test/pull/1", "number": 1, "state": "OPEN", "ci": "pending"}
+
+        def change(hold=None, state="RUNNING", reason=None, **nodes):
+            def write(r):
+                r.update(hold=hold, state=state, reason=reason)
+                for nid, fields in nodes.items():
+                    r["nodes"][nid].update(fields)
+            tc.update("camp-1", write)
+
+        def run_wait(*steps):
+            steps, out, found = list(steps), io.StringIO(), []
+            real = tc.watch_step
+
+            def look(*a):
+                lines, live = real(*a)
+                found.extend(lines)
+                return lines, live
+
+            with mock.patch.object(tc, "watch_step", look), contextlib.redirect_stdout(out), \
+                    mock.patch.object(tc, "sleep", lambda _s: change(**steps.pop(0))):
+                self.assertEqual(tc.watch(once=True, cid="camp-1"), 0)
+            self.assertEqual(steps, [])  # it did not end before the last change
+            return out.getvalue(), found
+
+        change(state="PAUSED", reason="paused by you")
+        self.assertEqual(run_wait()[0], "CAMPAIGN: camp-1 PAUSED 0/3 paused by you\n")
+        change(reason="resumed: by you")
+        said, found = run_wait(
+            {"A": {"status": "RUNNING", "started_at": self.clock}},
+            {"A": {"status": "CI-WAIT", "prs": [pr]}, "C": {"status": "SKIPPED"}},
+            *[{"hold": hold} for _ in range(5) for hold in ("memory: 5% free (min 10)", None)],
+            {"B": {"status": "STALLED", "reason": "quiet for 45 min"}})
+        self.assertEqual(said, "NODE: camp-1/B STALLED B quiet for 45 min\n")
+        self.assertEqual([" ".join(x.split()[:3]) for x in found if "HOLD" not in x][:-1],
+                         ["CAMPAIGN: camp-1 RUNNING", "NODE: camp-1/A RUNNING", "NODE: camp-1/A CI-WAIT",
+                          "PR: https://example.test/pull/1 state", "NODE: camp-1/C SKIPPED"])
+        self.assertEqual(len([x for x in found if x.startswith("HOLD: ")]), 10)
 
     def queued_pick(self, before=None, by=("--by", "session")):
         """A draft PR's wait answered while its node has no room by weight; `before(d, st)` runs ahead of the answer."""

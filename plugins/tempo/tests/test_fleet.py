@@ -3605,6 +3605,31 @@ class Watch(Base):
         self.set("A-1", reason="same status")  # a write that moves nothing counts nothing
         self.assertEqual(tempo_fleet.load("A-1")["moves"], 4)
 
+    def test_a_pause_of_yours_is_told_each_time_the_worker_parks_and_a_campaigns_is_not(self):
+        """#375: `pause` returned `pause pending`, the worker parked later and the watcher said nothing."""
+        def pause(by):
+            return lambda: self.set("A-1", pause={"at": time.time(), "by": by})
+
+        def park():
+            self.assertTrue(tempo_fleet.park("A-1", {"RUNNING"}))
+
+        def resume():
+            self.set("A-1", status="RUNNING", pause=None, reason=None)
+
+        def heads(lines):
+            return [x.split("  ")[:2] for x in lines if not x.startswith("FLEET")]
+
+        for sid in ("", "S1"):  # another session's worker, then one that this session started
+            with self.subTest(sid), mock.patch.dict(os.environ, {"CLAUDE_CODE_SESSION_ID": sid}):
+                self.record("A-1", status="RUNNING", started_by=sid or None, created=time.time() + 5)
+                steps = [pause("you"), park, lambda: None, resume, pause("campaign:c1"), park, lambda: None, resume,
+                         pause("you"), park, lambda: None, lambda: self.set("A-1", status="DONE")]
+                self.assertEqual(heads(self.run_watch(steps)), [["A-1", "PAUSED"], ["A-1", "PAUSED"], ["A-1", "DONE"]])
+                self.set("A-1", status="RUNNING", pause=None)
+                self.assertEqual(heads(self.run_watch([pause("you"), park], once=True)), [["A-1", "PAUSED"]])
+                self.assertEqual(self.run_watch([], max_s=0.000001)[0][:6], "FLEET:")  # started again: not twice
+                self.assertTrue(self.fleet("status", "--wait", "A-1").startswith("A-1  PAUSED"))
+
     def test_a_worker_started_while_the_watcher_is_about_to_end_keeps_it_running(self):
         """Review of #200: a start or resume during the watcher's last poll printed that the watcher runs, then the
         watcher ended on records read before it. It now looks again under the lock NOTIFY reads, and clears its pid

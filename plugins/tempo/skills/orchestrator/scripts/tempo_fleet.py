@@ -3594,9 +3594,11 @@ def shown_status(rec):
     return "ORPHANED" if orphaned(rec) else rec["status"]
 
 
-def tells(status):
-    """The statuses the watcher reports: the ones status --wait KEY returns at."""
-    return status in ENDED or status in NEEDS_YOU or status == "ORPHANED"
+def tells(rec, status):
+    """What the watcher reports, and status --wait KEY returns at: these statuses, and PAUSED by a pause of yours (a
+    campaign knows of its own)."""
+    return (status in ENDED or status in NEEDS_YOU or status == "ORPHANED"
+            or (status == "PAUSED" and (rec.get("pause") or {}).get("by") == "you"))
 
 
 UNREAD = "|unread"  # ends the signature of a worker whose task could not be read, which was said once
@@ -3621,10 +3623,10 @@ def worker_lines(rec, st, status=None):
 
 def watch_step(seen, since, mine=None):
     """One look at every worker in scope: the lines to print for each one whose state changed into one the watcher reports
-    (WAITING with its question, BLOCKED, STALLED, ORPHANED, DONE with its PRs, FAILED, ABORTED), and whether any
-    worker is still live. `seen` (key -> watch_sig) is updated in place. A worker the watcher never saw is reported
+    (WAITING with its question, BLOCKED, STALLED, ORPHANED, PAUSED by you, DONE with its PRs, FAILED, ABORTED), and
+    whether any worker is still live. `seen` (key -> watch_sig) is updated in place. A worker the watcher never saw is reported
     when it needs you, when this session started it, or when it was started after the watcher's memory began
-    (`since`); another one that ended is not.
+    (`since`); another one that ended or was parked before is not.
 
     A worker this session started is remembered in the session file, which this session's other watchers share, not in
     `seen`: its changes go into `mine` (key -> (sig, lines)) for record_mine to print and record. Without `mine` its
@@ -3687,14 +3689,15 @@ def _watch_one(rec, here, seen, shared, since, mine):
     if here:
         if (shared.get(key) or "").removesuffix(UNREAD) == sig:
             return []
-        got = worker_lines(rec, st, status) if tells(status) else []
+        got = worker_lines(rec, st, status) if tells(rec, status) else []
         if mine is None:
             return got
         mine[key] = (sig, got)
         return []
     prev = (seen.get(key) or "").removesuffix(UNREAD) or None
     got = []
-    if prev != sig and tells(status) and not (prev is None and status in ENDED and float(rec.get("created") or 0) < since):
+    if prev != sig and tells(rec, status) and not (prev is None and (status in ENDED or status == "PAUSED")
+                                                   and float(rec.get("created") or 0) < since):
         got = worker_lines(rec, st, status)
     seen[key] = sig  # only once its lines are made: a look that cannot read the task keeps the last one
     return got
@@ -3897,7 +3900,7 @@ def cmd_status(a):
         deadline = now() + a.max if a.max else None
         while True:
             rec = _settled(load_allowed(a.key))
-            if rec["status"] in ENDED or rec["status"] in NEEDS_YOU or orphaned(rec):
+            if tells(rec, shown_status(rec)):
                 st, unread = _state_or_why(rec)
                 rec = load(a.key) or rec  # its supervisor may have ended its own way while the state was read
                 if unread:

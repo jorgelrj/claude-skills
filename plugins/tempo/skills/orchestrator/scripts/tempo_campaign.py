@@ -3593,6 +3593,21 @@ def watch_step(mem, since, only=None):
     return lines, live
 
 
+# routine lines, which `status` shows too: a printed one would wake the session that watches (#351)
+QUIET_LINE = re.compile(r"HOLD: |NODE: \S+ (?:RUNNING|CI-WAIT|SKIPPED) |CAMPAIGN: \S+ RUNNING ")
+
+
+def waking(lines):
+    """The lines worth waking a session for: without the routine ones and the `  PR:` lines under them."""
+    out, quiet = [], False
+    for x in lines:
+        if not x.startswith("  PR: "):
+            quiet = bool(QUIET_LINE.match(x))
+        if not quiet:
+            out.append(x)
+    return out
+
+
 def watch_poll():
     env = os.environ.get("TEMPO_CAMPAIGN_POLL")
     return min(15.0, float(env) if env else 15.0)
@@ -3634,6 +3649,7 @@ def watch(once=False, max_s=None, cid=None):
                 except tempo_os.Unreadable as e:  # skip this poll; what was reported is kept
                     print(f"tempo_campaign: {e}", file=sys.stderr, flush=True)
                     lines, live = [], True
+                lines = waking(lines)
                 if lines:
                     print("\n".join(lines), flush=True)
                 w.update(seen=seen, beat=now())
