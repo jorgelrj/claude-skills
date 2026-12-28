@@ -290,6 +290,25 @@ class Config(unittest.TestCase):
         self.write(OLD + "gates:\n  full_bars: never\n")
         self.assertIn("gates.full_bars: 'never' is not one of", self.cfg("check", code=1))
 
+    def test_the_settings_of_the_next_version_pass_and_are_noted(self):
+        new = OLD.replace("  build: cd", "  test_related: run related {files}\n  build: cd", 1) + (
+            "tests:\n  when:\n    - {paths: ['app/lib/**'], run: [app/test/a_test.dart]}\n"
+            "    - {paths: [app/web/**], run: app/test/b_test.dart}\n"
+            "gates:\n  full_bars: ci\n  fast_lane: true\nlimits:\n  ci_rounds: 2\n  merge_wait_minutes: 5\n"
+            "campaign:\n  delivery: %s\n")
+        for delivery in ("stack", "per-node"):
+            self.write(new % delivery)
+            out = self.cfg("check")
+            self.assertIn("NOTE: commands.test_related, tests.when, gates.fast_lane: for the next version of TEMPO; "
+                          "this one does not use them\nPASS: ", out)
+        for bad, said in ((new.replace("{files}", "all"), "commands.test_related"),
+                          (new.replace("fast_lane: true", "fast_lane: S"), "gates.fast_lane"),
+                          (new.replace(", run: app/test/b_test.dart", ""), "tests.when.1")):
+            self.write(bad % "stack")
+            self.assertIn(said, self.cfg("check", code=1))
+        self.write(OLD)
+        self.assertNotIn("NOTE: ", self.cfg("check"))
+
     def test_merge_wait_minutes_defaults_to_10_and_takes_0_but_not_less(self):
         self.assertEqual(json.loads(self.cfg("resolve"))["config"]["limits"]["merge_wait_minutes"], 10)
         self.write(OLD + "limits:\n  merge_wait_minutes: 0\n")

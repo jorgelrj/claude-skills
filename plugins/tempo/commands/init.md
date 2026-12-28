@@ -95,6 +95,7 @@ How: `infer` comes from §5 alone; `ask` is inferred first and asked in §6 when
 | `commands.test` | commands | infer | 5.1 |
 | `commands.test_one` | commands | infer | 5.1; the worker flag goes in config.local.yaml (6.5) |
 | `commands.test_local` | ci | ask | 5.10, 6.1; only under `gates.full_bars: ci` |
+| `commands.test_related` | commands | default | for the next version of TEMPO; not used yet |
 | `commands.build` | commands | infer | 5.1 |
 | `commands.build_scoped` | commands | infer | 5.1, monorepos only |
 | `commands.typecheck` | commands | infer | 5.1 |
@@ -135,8 +136,10 @@ How: `infer` comes from §5 alone; `ask` is inferred first and asked in §6 when
 | `gates.full_bars` | ci | ask | 5.10, 6.1 |
 | `gates.full_paths` | ci | default | lockfiles and toolchain pins; add a lockfile the default lacks (5.1) |
 | `gates.no_code_paths` | ci | default | |
+| `gates.fast_lane` | ci | default | for the next version of TEMPO; not used yet |
 | `tests.always` | ci | default | set when a run shows a test every change must run |
 | `tests.slow` | ci | default | set when a run shows a slow test file |
+| `tests.when` | ci | default | for the next version of TEMPO; not used yet |
 | `limits.max_parallel_builders` | machine | ask | 5.13, 6.5 |
 | `limits.max_parallel_children` | machine | ask | 5.13, 6.5 |
 | `limits.max_parallel_tasks` | machine | default | fleet workers at once (`/tempo:fleet`); set in `config.local.yaml` when the machine runs a fleet |
