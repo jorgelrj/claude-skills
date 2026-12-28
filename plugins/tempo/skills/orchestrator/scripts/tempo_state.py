@@ -1290,25 +1290,45 @@ def review_name(e):
 
 
 def no_bars(repo, paths):
-    """Whether a change of only these paths is one no review owes: docs by file type, or `bars` prints NONE for the
-    code left. None when tempo_config.py could not say, which counts as code."""
-    code = [p for p in paths if not NO_CODE.search(p)]
-    if not code:
-        return True
+    """Whether `bars` prints NONE for a change of these paths. None when tempo_config.py could not say, which counts
+    as code."""
     try:
-        return tempo_procs.cfg(repo, "bars", "--paths", *code).startswith("BARS: NONE")
+        return tempo_procs.cfg(repo, "bars", "--paths", *paths).startswith("BARS: NONE")
     except Exception:
         return None
 
 
 def same_code(repo, accepted, head):
-    """Whether H holds the code of the accepted commit: that commit, or one that differs from it in docs only (the SHIP
-    fold rewrites the commits and keeps the tree; the docs delivery adds docs)."""
+    """Whether H holds the code of the accepted commit: that commit, or one that differs from it in nothing or only in
+    what `bars` calls no code (the SHIP fold rewrites the commits and keeps the tree; the docs delivery adds docs)."""
     if head.startswith(accepted):
         return True
     full = commit_of(repo, accepted)
-    out = git(repo, "diff", "--name-only", "--no-renames", "-z", full, head) if full else None
-    return out is not None and bool(no_bars(repo, [p for p in out.split("\0") if p]))
+    paths = changed_paths(repo, full, head) if full else None
+    return paths is not None and (not paths or bool(no_bars(repo, paths)))
+
+
+def changed_paths(repo, a, b):
+    """The paths that differ between two commits, as git holds them (no quoting, a rename as both its names); None when
+    git cannot say."""
+    out = git(repo, "diff", "--name-only", "--no-renames", "-z", a, b)
+    return None if out is None else [p for p in out.split("\0") if p]
+
+
+def entry(repo, ref, path):
+    """The mode and blob of a path at a commit, '' when it is not there."""
+    return git(repo, "ls-tree", "--full-tree", ref, "--", path) or ""
+
+
+def same_change(repo, rbase, rhead, now_base, head, path):
+    """Whether the task's change to `path` at H is the one the round reviewed, on another base. A change that has no
+    lines (a binary file, a mode, an empty file) is the reviewed one only when the task made none, then or now."""
+    was, now_ = changes(repo, rbase, rhead, path), changes(repo, now_base, head, path)
+    if was != now_:
+        return False
+    if not was:
+        return entry(repo, rbase, path) == entry(repo, rhead, path) and entry(repo, now_base, path) == entry(repo, head, path)
+    return carried(repo, rbase, rhead, now_base, head, path) is not False
 
 
 def commit_of(repo, ref):
@@ -1435,9 +1455,8 @@ def review_audit(d, st, head, repo, order_check, accepts_from=()):
             if now_base:
                 rbase = (git(repo, "merge-base", rhead, now_base) or "").strip() or rbase
         now_base = now_base or rbase
-        paths = [p for p in (git(repo, "diff", "--name-only", rhead, full_head) or "").splitlines() if p]
-        moved = [p for p in paths if not (rbase and changes(repo, rbase, rhead, p) == changes(repo, now_base, full_head, p)
-                                          and carried(repo, rbase, rhead, now_base, full_head, p) is not False)]
+        paths = changed_paths(repo, rhead, full_head) or []
+        moved = [p for p in paths if not (rbase and same_change(repo, rbase, rhead, now_base, full_head, p))]
         code = [p for p in moved if not NO_CODE.search(p)]
         if code:
             none = no_bars(repo, code)
@@ -1455,7 +1474,10 @@ def review_audit(d, st, head, repo, order_check, accepts_from=()):
             unreviewed = code
             notes.append(f"newest reviewed head: {rhead[:12]} ({tag})")
             if on_line:
-                since = (git(repo, "log", "--format=%H", f"{rhead}..{full_head}", "--", *code) or "").split()
+                try:
+                    since = (git(repo, "log", "--format=%H", f"{rhead}..{full_head}", "--", *code) or "").split()
+                except OSError:  # more paths than a Windows command line takes: the files are named, the commits not
+                    since = []
                 if since:
                     notes.append(f"unreviewed commits: {' '.join(c[:12] for c in since)}")
             classes = {p: resolution_class(repo, p, rbase, rhead, now_base, full_head) for p in code}
@@ -1490,8 +1512,10 @@ def qa_review_miss(d, st):
     if branch in (None, "", "NIL"):
         return ("tempo_state: QA needs a reviewed head, and the state names no task branch: record it with "
                 f"`set {Path(d).as_posix()} --task-branch <branch>` first")
-    # A `.tempo` that is a link names the repo of its target: then the task's repo is where the command runs.
-    repos = [review_repo(d, None), Path.cwd()]
+    # The checkout as the path spells it, then where the command runs: a `.tempo` that is a link belongs to the
+    # checkout that has it, and `review_repo` gives the one it leads to.
+    spelt = Path(os.path.abspath(d)).parent
+    repos = [*([spelt.parent] if spelt.name == ".tempo" else []), Path.cwd(), review_repo(d, None)]
     repo, head = next(((r, h) for r in repos if (h := commit_of(r, f"refs/heads/{branch}"))), (None, ""))
     if not head:
         return (f"tempo_state: QA needs a reviewed head, and {repos[0].as_posix()} has no branch {branch}: run this in "
@@ -1502,7 +1526,8 @@ def qa_review_miss(d, st):
     said = [f"MISSING: {m}" for m in missing] + ([f"UNREVIEWED: {' '.join(unreviewed)}"] if unreviewed else [])
     return "\n".join([f"tempo_state: {branch} at {head[:12]} is not reviewed, so QA does not start:", *said,
                       *(f"NOTE: {n}" for n in notes),
-                      f"Run the review round first (orchestrator 3.10; a missing lens needs a FULL one), or raise AUDIT: "
+                      f"Run the review round first (orchestrator 3.10, past the limit 3.10.6.2; a missing lens needs a FULL "
+                      f"one), or raise AUDIT: "
                       f"Jorge can accept this head with `decide {Path(d).as_posix()} --accept-audit 6 --hash {head} "
                       "--gate '<his answer>'`"])
 

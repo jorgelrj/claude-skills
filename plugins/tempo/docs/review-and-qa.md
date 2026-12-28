@@ -61,7 +61,7 @@ Reviewers write candidate findings only. The verifier checks each against the co
 
 ### No QA without a review
 
-`tempo_state.py` refuses to move a task to QA (`set --stage QA`, `log --to QA`) while a review lens it owes never ran in a full round, or code changed after the newest reviewed head. It is the review audit below, run on the task branch, without the order checks. The refusal names each missing lens (`MISSING:`), the files no review saw (`UNREVIEWED:`) and their commits. A review round clears it. Past the review limit no round runs, so TEMPO asks you (AUDIT), on autopilot too: your accept of that head counts for the audit before the PR as well. `/tempo:qa` and a workspace parent owe no review.
+`tempo_state.py` refuses to move a task to QA (`set --stage QA`, `log --to QA`) while a review lens it owes never ran in a full round, or code changed after the newest reviewed head. It is the review audit below, run on the task branch, without the order checks. The refusal names each missing lens (`MISSING:`), the files no review saw (`UNREVIEWED:`) and their commits. A review round clears it. Past the review limit, a last fix that no review saw gets one small round outside the limit; what it finds ships as a known risk and opens no new fix. Only a missing lens past the limit asks you (AUDIT), on autopilot too: (a) one more full round, or (b) accept that head, which counts for the audit before the PR as well. `/tempo:qa` and a workspace parent owe no review.
 
 ### The audit before the PR
 

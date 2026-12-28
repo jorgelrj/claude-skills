@@ -2262,6 +2262,52 @@ Inputs: review files · Issued by: {by}
         self.findings("findings-r2", kind="NARROW", lenses="CORRECTNESS", head=fix, base=self.head)
         self.to_qa()
 
+    def test_a_change_without_lines_after_the_review_is_unreviewed(self):
+        (self.repo / "logo.bin").write_bytes(b"\0\1")
+        (self.repo / "caf\u00e9.py").write_text("a = 1\n", encoding="utf-8")
+        self.head = self.commit("more files")
+        self.full_round(1)
+        (self.repo / "logo.bin").write_bytes(b"\0\2")
+        self.assertIn("UNREVIEWED: logo.bin", self.audit(head=self.commit("binary"), code=1))
+        self.git("reset", "-q", "--hard", self.head)
+        (self.repo / "caf\u00e9.py").write_text("a = 2\n", encoding="utf-8")
+        self.assertIn("UNREVIEWED: caf", self.audit(head=self.commit("a name git quotes"), code=1))
+
+    def test_a_binary_file_only_the_base_changed_is_not_unreviewed(self):
+        self.full_round(1)
+        self.git("checkout", "-q", "-b", "task")
+        self.git("checkout", "-q", "main")
+        self.git("reset", "-q", "--hard", self.base)
+        (self.repo / "logo.bin").write_bytes(b"\0\1")
+        base = self.commit("base moved")
+        self.git("checkout", "-q", "task")
+        self.git("rebase", "-q", "main")
+        self.state("set", "--base-commit", base)
+        self.assertIn("REVIEWS: OK", self.audit(head=self.git("rev-parse", "HEAD")))
+
+    def test_the_round_past_the_limit_covers_the_last_fix(self):
+        self.state("set", "--task-branch", "feat/x")
+        self.full_round(1)
+        (self.repo / "app.py").write_text("x = 3\n")
+        fix = self.commit("fixup! change")
+        self.to_qa("set", "--stage", "QA", code=1)
+        self.reviewer("qa0", "correctness")  # orchestrator 3.10.6.2
+        self.findings("findings-qa-0", kind="NARROW", lenses="CORRECTNESS", head=fix, base=self.head)
+        self.to_qa("set", "--stage", "QA")
+
+    def test_a_linked_tempo_is_judged_on_the_checkout_that_has_it(self):
+        self.state("set", "--task-branch", "feat/x")
+        self.full_round(1)
+        self.git("branch", "-f", "feat/x")
+        other = self.tmp / "other"
+        subprocess.run(["git", "clone", "-q", str(self.repo), str(other)], check=True, capture_output=True)
+        os.symlink(self.repo / ".tempo", other / ".tempo")
+        with mock.patch.object(tempo_state, "review_audit", return_value=("OK", [], [], [], {})) as audit:
+            st = {**self.json(), "flow": "FEATURE"}
+            subprocess.run(["git", "-C", str(other), "branch", "feat/x", "origin/feat/x"], check=True, capture_output=True)
+            self.assertIsNone(tempo_state.qa_review_miss(other / ".tempo" / "T-001", st))
+        self.assertEqual(audit.call_args.args[3], other)
+
     def test_an_accepted_head_goes_to_qa_and_stays_accepted_with_the_same_code(self):
         self.state("set", "--task-branch", "feat/x")
         self.full_round(1)
@@ -2275,6 +2321,8 @@ Inputs: review files · Issued by: {by}
         self.assertIn("REVIEWS: ACCEPTED", self.audit(head=folded))
         (self.repo / "README.md").write_text("docs\n")
         self.assertIn("REVIEWS: ACCEPTED", self.audit(head=self.commit("docs")))
+        (self.repo / "requirements.txt").write_text("lib\n")  # a text file `bars` runs tests for
+        self.assertIn("REVIEWS: FAIL", self.audit(head=self.commit("a new dependency"), code=1))
         (self.repo / "app.py").write_text("x = 4\n")
         self.assertIn("REVIEWS: FAIL", self.audit(head=self.commit("more"), code=1))
         self.to_qa(code=1)
