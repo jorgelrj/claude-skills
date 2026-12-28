@@ -85,11 +85,14 @@ Usage: tempo_state.py <command> <task-dir> [args]
   synced    <dir> start|pr|merged [--result TEXT]
                                                  (record that the ticket sync for the event ran, with what it
                                                   printed. tempo_config.py sync --task runs it; shown by `show` in §1)
-  watch     <dir> --file F [--agent ID] [--idle S] [--poll S]
+  watch     <dir> --file F [--agent ID] [--idle S] [--poll S] [--grace S]
                                                  (wait on a background agent: prints STALL when F, the task's events and
                                                   every tempo_run run of the task were quiet --idle seconds (default
                                                   900), GONE when F is deleted, DONE when `agent done` took ID off the
-                                                  in-flight list; then exits 0. Never stops anything)
+                                                  in-flight list; exits 0 at a STALL, and --grace seconds (default 60) after the
+                                                  last DONE or GONE. While the task waits on Jorge it holds these lines and
+                                                  its exit. It exits without a word once the task has ended or the Claude
+                                                  process that started it is gone. Never stops anything)
   decide    <dir> KIND --question Q --choice C --why W [--from FILE] [--not-a-source WHY]
             [--instead-of OTHER --if-wrong COST]
                                                  (record a decision autopilot accepted; writes decisions.md.
@@ -824,14 +827,24 @@ def activity(d, path):
     return max(times)
 
 
-def watch(d, items, idle, poll):
-    """Watch one or more (live output file, agent id or None) until one stalls or every one has ended."""
-    start, seen, left = time.time(), set(), list(items)
+def watch(d, items, idle, poll, grace=60):
+    """Watch one or more (live output file, agent id or None) until one stalls or every one has ended, then `grace`
+    seconds more. While the task waits on Jorge it prints nothing and does not end: its exit wakes the session, which
+    would write over the question. It ends without a word once the task has ended or its Claude process is gone."""
+    start, seen, left, held, ended = time.time(), set(), list(items), [], 0
+    owner = tempo_procs.find_owner()
+    owner = owner if tempo_os.alive(owner) else 0  # an inherited mark can name a process that ended long ago
     while True:
+        if owner and not tempo_os.alive(owner):
+            return 0
         try:
-            st = read(d)
+            st, asked = read(d), False
         except StoreError:
-            st = None
+            st, asked = None, True  # a question may be open
+        if st is not None:
+            if st.get("status") in ENDED:
+                return 0
+            asked = st.get("status") == "WAITING-ON-JORGE"
         flight = None if st is None else st.get("agents", {})  # unreadable for a moment: nobody is done
         waits, looked = [], time.time()  # one look for all: of items as quiet as each other the first listed stalls
         for item in list(left):
@@ -840,25 +853,37 @@ def watch(d, items, idle, poll):
                 if agent in flight:
                     seen.add(agent)
                 elif agent in seen:
-                    print(f"DONE: {path}", flush=True)
+                    held.append(f"DONE: {path}")
                     left.remove(item)
+                    ended = looked
                     continue
             try:
                 last = max(activity(d, path), start)
             except FileNotFoundError:  # only the output file's getmtime raises it
-                print(f"GONE: {path}", flush=True)
+                held.append(f"GONE: {path}")
                 left.remove(item)
+                ended = looked
                 continue
             quiet = looked - last
+            if quiet >= idle and asked:
+                waits.append(poll)
+                continue
             if quiet >= idle:
+                if held:
+                    print("\n".join(held))
                 print(f"STALL: {path} unchanged for {int(quiet)}s and no test run active")
                 rest = [p for p, _ in left if p != path]
                 if rest:
                     print(f"UNWATCHED: {' '.join(rest)}  (start a new watcher for them)")
                 return 0
             waits.append(idle - quiet)
+        if held and not asked:
+            print("\n".join(held), flush=True)
+            held = []
         if not left:
-            return 0
+            if not asked and looked - ended >= grace:
+                return 0
+            waits.append(poll if asked else grace - (looked - ended))
         time.sleep(min(poll, max(0.1, min(waits))))
 
 
@@ -5316,6 +5341,7 @@ def _run(argv, importing):
     s_.add_argument("--from", dest="from_task", help="the investigation task this one builds on (orchestrator 1.0.8)")
     wa = sp.add_parser("watch"); wa.add_argument("dir"); wa.add_argument("--file", required=True, action="append", help="an agent's live output file; repeat it, each with its --agent, to watch several")
     wa.add_argument("--idle", type=float, default=900); wa.add_argument("--poll", type=float, default=30)
+    wa.add_argument("--grace", type=float, default=60, help="seconds it stays after the last DONE or GONE")
     wa.add_argument("--agent", action="append", help="the agent id `agent start` listed: DONE when it leaves the in-flight list")
     dc = sp.add_parser("decide"); dc.add_argument("dir"); dc.add_argument("kind", nargs="?")
     for x in ("--question", "--choice", "--why"):
@@ -5413,7 +5439,7 @@ def _run(argv, importing):
         ids = a.agent or [None] * len(a.file)
         if len(ids) != len(a.file):
             sys.exit("tempo_state: watch needs one --agent per --file")
-        return watch(d, list(zip(a.file, ids)), a.idle, a.poll)
+        return watch(d, list(zip(a.file, ids)), a.idle, a.poll, a.grace)
     reads = (a.cmd == "show" or (a.cmd in ("pr", "followup") and a.action == "list")
              or (a.cmd == "wait" and a.file is None and not a.clear))
     try:  # marks this session as a TEMPO session for the hooks; a command that only reads does not wait for a busy store
