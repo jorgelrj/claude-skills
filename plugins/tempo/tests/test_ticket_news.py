@@ -83,7 +83,7 @@ class TicketNews(unittest.TestCase):
         self.assertIn("DESCRIPTION: not compared", out)
 
     def test_a_task_whose_state_is_not_imported_is_said_and_nothing_is_imported(self):
-        (self.task / "state.json").write_text('{"started": "2019-12-31 10:00"}')
+        (self.task / "state.json").write_text('{"task": "215", "flow": "BUG", "started": "2019-12-31 10:00"}')
         self.assertRegex(self.news(code=4), r"^NOT IMPORTED: .*db import-files\n$")
         self.assertTrue((self.task / "state.json").is_file())
 

@@ -288,6 +288,15 @@ class Apply(Base):
         self.assertEqual(tempo_state.read(self.root / "archive" / "T-002")["status"], "DONE")
         self.assertEqual(list(tempo_procs.registry()), [tempo_procs.tag(c)])
 
+    def test_an_archived_folder_with_old_files_that_no_import_took_is_not_deleted(self):
+        kept = self.repo / ".tempo" / "archive" / "T-900"
+        kept.mkdir(parents=True)
+        (kept / ".archived").write_text("2020-01-01T00:00:00Z\n")
+        (kept / "state.json").write_text("{")
+        skipped = {}
+        self.assertNotIn("T-900", dict(td.old_archives(self.repo, 30, skipped)[0]))
+        self.assertIsInstance(skipped["T-900"], tempo_state.NotImported)
+
     def test_archive_folder(self):
         (self.root / "archive" / "T-001").mkdir(parents=True)
         a = self.task("T-001", files=("decisions.md",))

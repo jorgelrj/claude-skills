@@ -97,12 +97,25 @@ FLEET = Path(__file__).resolve().parents[2] / "orchestrator" / "scripts" / "temp
 RANK = {"ELIGIBLE": 0, "ABANDONED": 1, "KEPT": 2}
 
 
+def unmovable(repo, d):
+    """Why task folder d cannot go to the archive of `repo`, else None."""
+    d = Path(d)
+    if d.is_symlink():
+        return f"it is a link to {os.path.realpath(d)}: put the folder itself in .tempo/ first"
+    if os.path.realpath(d.parent) not in (os.path.realpath(tempo(repo)), os.path.realpath(tempo(repo) / "archive")):
+        return f"it is not in {tempo(repo)}: name it by its path in the checkout"
+    return None
+
+
 def archive_folder(repo, d):
     """Move task folder d to <repo>/.tempo/archive/<name> (-2, -3 on a clash) and stamp it .archived; the task keeps its
     row, state and events at the new folder. Returns the destination. When the move fails, `FAILED <name>: <error>` is
     printed and the exception is raised again."""
     d = Path(d)
     try:
+        why = unmovable(repo, d)
+        if why:
+            raise OSError(why)
         dest = tempo(repo) / "archive" / d.name
         n = 2
         while dest.exists():
@@ -507,6 +520,7 @@ def old_archives(repo, days, skipped):
     ages = []
     for d in dirs:
         try:
+            tempo_state.require_no_old(d)
             ages.append((d.name, int((time.time() - archived_at(d)) // DAY)))
         except tempo_state.NotImported as e:
             skipped[d.name] = e

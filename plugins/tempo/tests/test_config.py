@@ -260,7 +260,7 @@ class StoreThroughState(unittest.TestCase):
     def test_the_sync_of_a_task_whose_state_is_not_imported_hands_on_exit_4(self):
         d = self.repo / ".tempo" / "T-009"
         d.mkdir()
-        (d / "state.json").write_text('{"task": "T-009"}')
+        (d / "state.json").write_text('{"task": "T-009", "flow": "BUG"}')
         out = Config.cfg(self, "sync", "start", "--text", "nothing here", "--task", d, code=4)
         self.assertRegex(out, r"^SYNC: OFF \(no ticket in the request\)\nNOT IMPORTED: .*db import-files\n$")
         self.assertTrue((d / "state.json").is_file())

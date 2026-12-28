@@ -597,6 +597,46 @@ class ArchiveTest(Base):
                           if x.startswith("ARCHIVED ")], ["T-ws"])
         self.assertTrue(child.is_dir())
 
+    @unittest.skipIf(os.name == "nt", "a symlink needs a right")
+    def test_an_archive_stays_in_the_checkout_whose_tempo_folder_is_a_link(self):
+        self.drop_stale("T-merged")
+        self.finish("T-merged")
+        data = self.repo.parent / "tempo-data"
+        (self.repo / ".tempo").rename(data)
+        (self.repo / ".tempo").symlink_to(data)
+        self.drop_stale("T-ws")
+        for named in (data / "T-ws", self.tasks["T-merged"]):  # as a scan prints it, and as the checkout spells it
+            r = self.run_cli("archive", "--task", named)
+            self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+            self.assertIn(f" -> {self.repo / '.tempo' / 'archive' / named.name}", r.stdout)
+        self.assertFalse((self.repo.parent / ".tempo").exists(), r.stdout)
+        for tid in ("T-ws", "T-ws-api", "T-merged"):
+            self.assertTrue((data / "archive" / tid / ".archived").is_file(), r.stdout)
+            self.assertEqual(tempo_state.read(self.repo / ".tempo" / "archive" / tid)["status"], "DROPPED")
+        r = self.run_cli("revive", "--task", self.repo / ".tempo" / "archive" / "T-ws")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+
+    @unittest.skipIf(os.name == "nt", "a symlink needs a right")
+    def test_a_task_folder_that_is_a_link_is_not_archived(self):
+        self.drop_stale("T-merged")
+        self.finish("T-merged")
+        kept = self.repo.parent / "disk" / "T-merged"
+        kept.parent.mkdir()
+        self.tasks["T-merged"].rename(kept)
+        self.tasks["T-merged"].symlink_to(kept)
+        r = self.run_cli("archive", "--task", self.tdir("T-merged"))
+        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+        self.assertIn("NOT-ARCHIVED repo/T-merged: it is a link to ", r.stdout)
+        self.assertTrue(kept.is_dir() and self.tasks["T-merged"].is_symlink())
+
+    def test_an_archived_folder_is_not_archived_again(self):
+        self.drop_stale("T-ws")
+        self.assertEqual(self.run_cli("archive", "--task", self.tdir("T-ws")).returncode, 0)
+        r = self.run_cli("archive", "--task", self.repo / ".tempo" / "archive" / "T-ws")
+        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+        self.assertIn("in the archive already", r.stdout)
+        self.assertFalse((self.repo / ".tempo" / ".tempo").exists())
+
     def test_a_second_run_after_the_parent_s_move_failed(self):
         self.drop_stale("T-ws")
         r, _ = self.run_driven({"keep": "T-ws"}, "archive", "--task", self.tdir("T-ws"))

@@ -470,9 +470,7 @@ def register(task_dir, owner=0):
 
 def _write(path, text):
     """Write via a temp file and rename, so a parallel reader never sees a half-written file."""
-    tmp = path.with_name(f".{path.name}.{os.getpid()}.tmp")
-    tmp.write_text(text, encoding="utf-8")
-    tempo_os.replace(tmp, path)
+    tempo_os.replace_text(path, text)
 
 
 def event(task_dir, **fields):
