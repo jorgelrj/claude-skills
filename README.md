@@ -62,8 +62,9 @@ A PR into `develop`:
 - adds its lines under `## Unreleased` in the plugin's `CHANGELOG.md` (tempo), and
   never adds a versioned heading.
 
-The `No version bump on develop` workflow fails a PR into `develop` that breaks either
-rule (`scripts/check-no-version-bump.sh origin/develop` runs the same check locally).
+The repo has no CI. Before a merge into `develop`, run on your own machine the tests that
+match the change, and `scripts/check-no-version-bump.sh origin/develop`, which fails when
+either rule above is broken.
 
 ### Promoting develop to main
 
@@ -94,9 +95,8 @@ version. Tools that need a fixed copy of a plugin (the TEMPO app pins its skill
 folder this way) clone the repo at one of these tags instead of following a
 working tree.
 
-The `Tag plugin versions` workflow tags new versions when a `plugin.json`
-change lands on `main`, so a promotion makes one tag per bumped plugin. To tag
-by hand:
+`/promote` tags the new versions after its push, one tag per bumped plugin, with
+this script:
 
 ```sh
 scripts/tag-plugin-versions.sh          # tag locally
