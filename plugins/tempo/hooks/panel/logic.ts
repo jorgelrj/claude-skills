@@ -172,6 +172,37 @@ export function statusText(tasks: PanelTask[]): string | undefined {
   return parts.join(' · ')
 }
 
+// What waits on a person, as `tempo_dash.py list --json` gives it under `waiting`: every session, fleet and campaign, the
+// first one to act on first. `unread`: how many records could not be read. null when the body carries none.
+export type Waits = { items: { where: string; what: string; since: number | null; answer: string }[]; unread: number }
+
+export function toWaits(body: unknown): Waits | null {
+  const w = obj(body).waiting
+  if (!w) return null
+  const items = list(obj(w).items).map(obj).map(i => ({
+    where: str(i.where), what: str(i.what), since: numOrNull(i.since), answer: str(i.answer),
+  }))
+  return { items: items.filter(i => i.where), unread: list(obj(w).unreadable).length }
+}
+
+// The line under each answer: the first wait, and how many more there are. undefined when nothing waits; records that
+// could not be read are said, since "nothing waits" is then not known. Claude Code puts `tempo:` in front of it.
+export function waitLine(w: Waits | null, now: number): string | undefined {
+  if (!w) return undefined
+  const unread = w.unread ? `${w.unread} record${w.unread > 1 ? 's' : ''} could not be read` : ''
+  const first = w.items[0]
+  if (!first) return unread ? `${unread}: /tempo:waiting` : undefined
+  const min = first.since === null ? null : Math.max(0, Math.floor((now - first.since) / 60))
+  const age = min === null ? '' : min < 60 ? ` (${min}m)` : min < 1440 ? ` (${Math.floor(min / 60)}h ${min % 60}m)` : ` (${Math.floor(min / 1440)}d)`
+  const more = w.items.length - 1
+  return [
+    `waits on you: ${first.where}${age}: ${fit(first.what, 100)}`,
+    first.answer,
+    more ? `+${more} more: /tempo:waiting` : '',
+    unread,
+  ].filter(Boolean).join(' · ')
+}
+
 export type Seen = { status: string; section: PanelSection; reason: string }
 export type Note = { key: string; text: string }
 

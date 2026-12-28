@@ -510,6 +510,71 @@ class Stub(StubBase):
                                   "link": "https://g/o/r/actions/runs/43"}])
         self.assertIn("NO-EVIDENCE: ai-review", self.ci("collect", "--out", out))
 
+    def test_collect_keeps_the_failed_steps_own_lines_not_a_noisy_neighbour(self):
+        # Issue 197: lint passed with many warnings in the same second typecheck started; typecheck then died of
+        # out-of-memory (no test failure line, only its exit code) and its fail-fast step cancelled the run.
+        # The round file showed the lint warnings ("0 errors"), and the round was read as all-cancelled.
+        self.put("checks.json", [
+            {"name": "server", "bucket": "cancel", "state": "CANCELLED", "link": "https://g/o/r/actions/runs/9/job/11"},
+            {"name": "client", "bucket": "cancel", "state": "CANCELLED", "link": "https://g/o/r/actions/runs/9/job/12"}])
+        self.put("checks.exit", "1")
+        self.put("job-11.json", {"steps": [
+            {"name": "Run pnpm lint", "conclusion": "success", "started_at": "2026-12-18T08:55:34Z", "completed_at": "2026-12-18T08:55:35Z"},
+            {"name": "Run pnpm typecheck", "conclusion": "failure", "started_at": "2026-12-18T08:55:35Z", "completed_at": "2026-12-18T08:58:34Z"},
+            {"name": "Run gh run cancel 9", "conclusion": "success", "started_at": "2026-12-18T08:58:34Z", "completed_at": "2026-12-18T08:58:36Z"}]})
+        self.put("job-12.json", {"steps": [{"name": "Test the shard", "conclusion": "cancelled"}]})
+        row = "server\tUNKNOWN STEP\t{} {}\n"
+        log = row.format("2026-12-18T08:55:34.1Z", "##[group]Run pnpm lint")
+        log += "".join(row.format("2026-12-18T08:55:35.3Z", f"##[warning]src/a{i}.ts:1:1: Unused variable") for i in range(60))
+        log += row.format("2026-12-18T08:55:35.3Z", "Found 60 warnings and 0 errors.")
+        log += row.format("2026-12-18T08:55:35.4Z", "##[group]Run pnpm typecheck")
+        log += row.format("2026-12-18T08:55:35.7Z", "$ node --max-old-space-size=4096 tsc --noEmit")
+        log += row.format("2026-12-18T08:57:08.7Z", "FATAL ERROR: Ineffective mark-compacts near heap limit")
+        log += row.format("2026-12-18T08:58:34.9Z", "##[error]Process completed with exit code 134.")
+        log += row.format("2026-12-18T08:58:34.9Z", "##[group]Run gh run cancel 9")
+        log += row.format("2026-12-18T08:58:36.1Z", "Request to cancel workflow 9 submitted.")
+        self.put("joblog.txt", log)
+        out = self.tmp / "r.md"
+        self.assertEqual(self.ci("collect", "--out", out), f"CI: {out}  FAILED: 2  BLOCKING: 0  NO-EVIDENCE: NIL  CANCELLED: 1{NONE}\n")
+        text = out.read_text()
+        self.assertIn("failed step: Run pnpm typecheck (this job failed on its own", text)
+        self.assertIn("FATAL ERROR: Ineffective mark-compacts near heap limit", text)
+        self.assertIn("exit code 134", text)
+        self.assertNotIn("Unused variable", text)
+        self.assertNotIn("0 errors", text)
+        self.assertNotIn("Request to cancel", text)
+        # no header names the step (an older runner): the part with the runner's error still wins over the longer one
+        self.put("joblog.txt", log.replace("##[group]Run pnpm typecheck", "##[group]Run typecheck"))
+        self.ci("collect", "--out", out)
+        text = out.read_text()
+        self.assertIn("FATAL ERROR", text)
+        self.assertNotIn("Unused variable", text)
+
+    def test_approvals_reads_rulesets_and_classic_protection(self):
+        def approvals():
+            r = _inproc.run_main(tempo_ci.main, ["approvals", "--base", "main", "--repo", str(self.tmp)], env=self.env)
+            self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+            return r.stdout
+
+        def rule(count, owners=False):
+            return [{"type": "pull_request", "parameters": {"required_approving_review_count": count, "require_code_owner_review": owners}}]
+
+        self.put("rules.json", [{"type": "deletion"}])
+        self.put("protection.err", "gh: Branch not protected (HTTP 404)\n")
+        self.assertEqual(approvals(), "APPROVALS: 0\n")
+        self.put("rules.json", rule(0, owners=True))
+        self.assertEqual(approvals(), "APPROVALS: 0 CODE-OWNER: only for owned paths\n")
+        self.put("rules.json", rule(1))
+        self.assertEqual(approvals(), "APPROVALS: 1  FROM: rules\n")
+        # a source that cannot be read is no 0
+        self.put("rules.json", [])
+        self.put("protection.err", "gh: Must have admin rights to Repository. (HTTP 403)\n")
+        self.assertTrue(approvals().startswith("APPROVALS: UNKNOWN  WHY: "))
+        (self.tmp / "protection.err").unlink()
+        self.put("protection.json", {"required_pull_request_reviews": {"required_approving_review_count": 2}})
+        self.put("rules.err", "gh: Not Found (HTTP 404)\n")
+        self.assertEqual(approvals(), "APPROVALS: 2  FROM: protection\n")
+
 
 class MergeAndReview(StubBase):
     """#239, #221: a watch on a PR with green checks never ends `TIMEOUT: green` (green, waiting on merge) while the PR
@@ -560,6 +625,18 @@ class GreenMax(StubBase):
 
     def approved(self, **kw):
         self.put("pr.json", {**PR, "mergeable": "MERGEABLE", "mergeStateStatus": "CLEAN", "reviewDecision": "APPROVED", **kw})
+
+    def test_a_green_approved_mergeable_pr_ends_the_watch_after_the_green_window(self):
+        self.approved()
+        t = time.time()
+        self.assertEqual(self.ci("watch", "--poll", "0.2", "--max", "60", "--green-max", "0.5"), self.GREEN)
+        self.assertLess(time.time() - t, 30)  # not the 60 s window
+
+    def test_review_required_never_ends_the_window(self):
+        self.approved(reviewDecision="REVIEW_REQUIRED")
+        t = time.time()
+        self.assertEqual(self.ci("watch", "--poll", "0.2", "--max", "1.5", "--green-max", "0.3"), self.GREEN)
+        self.assertGreaterEqual(time.time() - t, 1.0)  # it ran to --max
 
     def test_a_conflict_and_a_behind_base_end_in_their_own_verdicts(self):
         self.approved(mergeable="CONFLICTING", mergeStateStatus="DIRTY")
@@ -616,6 +693,35 @@ class Reviewers(StubBase):
 
     def look(self, *more):
         return self.ci("watch", "--poll", "0.05", "--max", "0.2", "--rules", self.tmp / "rules-file.json", *more)
+
+    def test_an_approval_body_on_the_head_is_not_a_new_comment(self):
+        self.on_a_hex_head()
+        for body, new in (("Approved", False), (f"**Approved**\n\n<!-- sha={self.HEAD} -->", False),
+                          ("The migration is safe.\n\n<!-- Approved -->", False),
+                          ("Not approved: the migration is missing", True), ("Approved once the migration is fixed", True),
+                          ("Reply with this once it is fixed:\n```\nApproved\n```", True)):
+            review = {"user": {"login": "review-bot"}, "state": "COMMENTED", "body": body, "submitted_at": self.ago(1),
+                      "commit_id": self.HEAD}
+            for file, item in (("issue-comments.json", self.comment(body, 1)), ("reviews.json", review)):
+                self.put("issue-comments.json", [])
+                self.put("reviews.json", [])
+                self.put(file, [item])
+                out = self.look()
+                self.assertTrue(out.startswith("COMMENTS: 1 new" if new else "TIMEOUT: green"), (file, body, out))
+
+    def test_a_closed_pr_with_a_blocked_verdict_on_the_head_asks_to_reopen(self):
+        url = "https://github.com/o/r/pull/7"
+        closed = {**PR, "url": url, "headRefName": "feat/x", "state": "CLOSED"}
+        self.put("pr.json", closed)
+        self.put("issue-comments.json", [self.comment("Blocked", 1)])
+        self.assertEqual(self.look().splitlines()[-1],
+                         "REVIEW: CHANGES_REQUESTED by review-bot; the PR was closed, reopen it after the fix")
+        for body, ago in (("Blocked", 60), ("Approved", 1)):  # a verdict on an older push, no block
+            self.put("issue-comments.json", [self.comment(body, ago)])
+            self.assertEqual(self.look().splitlines()[-1], f"CLOSED: {url}", body)
+        self.put("issue-comments.json", [self.comment("Blocked", 1)])
+        self.put("pr.json", {**closed, "state": "MERGED"})
+        self.assertEqual(self.look().splitlines()[-1], f"MERGED: {url}")
 
     def test_a_blocked_comment_is_a_changes_request_though_every_check_is_green(self):
         self.put("issue-comments.json", [self.comment("## Verdict: BLOCKED\nrisk high, 3 findings", 1)])

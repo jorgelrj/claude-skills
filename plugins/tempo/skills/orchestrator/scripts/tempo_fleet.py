@@ -3721,8 +3721,10 @@ def _settled(rec):
 def _watch_one(rec, here, seen, shared, since, mine):
     """The lines one look at one worker adds, as watch_step says."""
     key = rec["key"]
-    st = task_state(rec) if rec.get("cwd") else None
     status = shown_status(rec)
+    if status in ENDED and (shared if here else seen).get(key) == watch_sig(rec, None, status):
+        return []  # told already: ended records stay for good, so their tasks are not read at every look
+    st = task_state(rec) if rec.get("cwd") else None
     sig = watch_sig(rec, st, status)
     if status not in ENDED and st:
         for folder, _ in tempo_notify.question_waits(rec.get("task_dir")):

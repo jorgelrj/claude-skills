@@ -1693,7 +1693,8 @@ def _insert_task(db, task, key):
         tempo_state._insert(db, "tasks", {"uid": uid, "checkout_uid": checkout, "folder": task.rel,
                                           "label": task.folder.name}, at)
     if task.state is not None:
-        columns, _ = tempo_state._apply(db, uid, task.folder, old, _wanted(task), at)
+        # the import takes tasks of any checkout: the folder it runs in says nothing about a relative parent or child
+        columns, _ = tempo_state._apply(db, uid, task.folder, old, _wanted(task), at, cwd=False)
         tempo_state._update(db, "tasks", {"uid": uid}, {**columns, "written_at": at}, step=0, at=at)
     else:
         tempo_state._set_attr(db, uid, "claim", task.claim, at)

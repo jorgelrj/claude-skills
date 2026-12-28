@@ -155,6 +155,21 @@ def _top_imports(path, script_names):
     return deps
 
 
+def _imports(path, names):
+    """The modules of `names` that `path` imports, at any level: an import inside a function counts too."""
+    try:
+        tree = ast.parse(path.read_text(encoding="utf-8", errors="replace"))
+    except (OSError, SyntaxError):
+        return set()
+    found = set()
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            found.update(a.name.split(".")[0] for a in node.names)
+        elif isinstance(node, ast.ImportFrom) and node.module:
+            found.add(node.module.split(".")[0])
+    return (found & set(names)) - {path.stem}
+
+
 def _script_refs(path, script_names):
     """All TEMPO script stems imported by `path` or named as `<stem>.py` in a string constant in `path`."""
     try:
@@ -179,27 +194,6 @@ def _script_refs(path, script_names):
     return deps
 
 
-def _helper_imports(path):
-    """Local helper module stems in TESTS/ imported by `path`."""
-    try:
-        tree = ast.parse(path.read_text(encoding="utf-8", errors="replace"))
-    except (OSError, SyntaxError):
-        return set()
-    helpers = set()
-    for node in ast.walk(tree):
-        if isinstance(node, ast.Import):
-            names = [a.name.split(".")[0] for a in node.names]
-        elif isinstance(node, ast.ImportFrom) and node.module:
-            names = [node.module.split(".")[0]]
-        else:
-            continue
-        for n in names:
-            h = TESTS / f"{n}.py"
-            if h.exists() and h != path:
-                helpers.add(n)
-    return helpers
-
-
 def script_tests(script_stems):
     """Test module stems affected by changing `script_stems`, or None if any changed script matches no test file."""
     scripts = _script_files()
@@ -211,19 +205,24 @@ def script_tests(script_stems):
         return None
     s_deps = {name: _top_imports(path, script_names) for name, path in scripts.items()}
     test_files = sorted(TESTS.glob("test*.py"))
+    helpers = {p.stem for p in TESTS.glob("*.py")}
     helper_cache = {}
     t_refs = {}
     for t in test_files:
         refs = _script_refs(t, script_names)
-        for hname in _helper_imports(t):
+        for hname in _imports(t, helpers):
             if hname not in helper_cache:
                 helper_cache[hname] = _script_refs(TESTS / f"{hname}.py", script_names)
             refs |= helper_cache[hname]
         t_refs[t.stem] = refs
+    # An import inside a function is followed one step from the changed script, and not through a script that more than
+    # half of the test files use (tempo_state): almost every change would then pick almost every test.
+    hubs = {s for s in script_names if 2 * sum(s in refs for refs in t_refs.values()) > len(t_refs)}
+    inside = {name: _imports(path, script_names) for name, path in scripts.items() if name not in hubs}
 
     selected = set()
     for stem in script_stems:
-        affected = {stem}
+        affected = {stem} | {s for s, deps in inside.items() if stem in deps}
         changed = True
         while changed:
             changed = False
@@ -259,7 +258,9 @@ def pick(base):
             continue
         parts = p.split("/")
         if len(parts) == 4 and parts[:3] == ["plugins", "tempo", "tests"] and parts[3].startswith("test") and parts[3].endswith(".py"):
-            selected_modules.add(Path(parts[3]).stem)
+            stem = Path(parts[3]).stem
+            selected_modules.add(stem)
+            selected_modules.update(t.stem for t in TESTS.glob("test*.py") if _imports(t, {stem}))
             continue
         if parts[:2] == ["plugins", "tempo"] and p.endswith(".py") and ".." not in parts and "tests" not in parts[2:]:
             changed_scripts.add(Path(p).stem)

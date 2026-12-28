@@ -684,6 +684,8 @@ def kill_all(pids, grace=10):
     while time.monotonic() < end and any(alive(p) for p in pids):
         time.sleep(0.2)
     left = [p for p in pids if alive(p)]
+    if not left:
+        return []  # nothing to wait for: most tasks end with no process of their own
     for p in left:
         tempo_os.kill(p, force=True)
     time.sleep(0.3)

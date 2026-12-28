@@ -261,11 +261,12 @@ if __name__ == "__main__":  # on a fixed Python, before anything else
     import tempo_python  # noqa: E402
     tempo_python.switch(required=not tempo_python.helps())
 import tempo_db  # noqa: E402
+from tempo_db import shown  # noqa: E402,F401 - for the scripts that may not import tempo_db
 import tempo_os  # noqa: E402
 import tempo_procs  # noqa: E402
 import tempo_python  # noqa: E402
 import tempo_ticket  # noqa: E402
-from tempo_db import NotImported, StoreError  # noqa: E402,F401  (callers get the errors from here)
+from tempo_db import NotImported, StoreError, utc_text  # noqa: E402,F401  (callers get them from here)
 
 if __name__ == "__main__":  # tempo_import imports this module by name: it must get this one, not a second copy
     sys.modules.setdefault("tempo_state", sys.modules[__name__])
@@ -1082,6 +1083,21 @@ def say_guards_off():
               file=sys.stderr)
     except Exception:
         pass
+
+
+def note_runs(d):
+    """Record the task's agent runs, and print their total once it is DONE. It never fails the command it follows, and
+    stops reading after a second (three at the end); the next look goes on from there."""
+    try:
+        import tempo_usage  # inside: it imports this module
+        with short_waits():
+            status = load(d)["status"]
+            tempo_usage.look(d, 3.0 if status in ENDED else 1.0)
+            if status == "DONE":
+                for task in tempo_usage.totals(d):
+                    print(tempo_usage.total_line(task))
+    except Exception as e:
+        print(f"RUNS: not recorded, the next look does it: {tempo_db.shown(str(e))}", file=sys.stderr)
 
 
 def section(text, n):
@@ -2563,13 +2579,14 @@ def _can_be_asked(p):
     return True
 
 
-def _ref(db, value, base=None):
+def _ref(db, value, base=None, cwd=True):
     """A folder as it is stored: the task it names, else its checkout and relative folder. `base` is the task folder a
-    relative one may be read from; a relative one that names no task is kept as it is."""
+    relative one may be read from, after the working folder unless `cwd` is False; a relative one that names no task is
+    kept as it is."""
     if not isinstance(value, str) or not value:
         return value
     path = Path(value)
-    for candidate in [path] if path.is_absolute() or base is None else [path, base.parent.parent / path]:
+    for candidate in [path] if path.is_absolute() or base is None else [path, base.parent.parent / path][not cwd:]:
         holder, folder, p = _place(candidate)
         row = _row_at(db, holder, folder)
         if _can_be_asked(p):  # one that cannot is kept as one that is not there
@@ -2661,11 +2678,11 @@ def _load(db, row):
     return state
 
 
-def _write_items(db, uid, folder, kind, old, new, at=None):
+def _write_items(db, uid, folder, kind, old, new, at=None, cwd=True):
     """Write the entries of one list or dict that differ. An entry that stays keeps its row."""
     def stored(value):
         if kind == "children":
-            value = _with(value, "folder", lambda f: _ref(db, f, folder))
+            value = _with(value, "folder", lambda f: _ref(db, f, folder, cwd))
         return _json(value)
 
     rows = db.all("SELECT item_key, position FROM task_items WHERE task_uid = ? AND kind = ? ORDER BY position",
@@ -2721,9 +2738,9 @@ def _write_items(db, uid, folder, kind, old, new, at=None):
             _update(db, "task_items", where(row["item_key"]), changes)
 
 
-def _apply(db, uid, folder, old, new, at=None):
+def _apply(db, uid, folder, old, new, at=None, cwd=True):
     """Write the keys that differ between two states. Returns (the columns of the task's row to set, whether anything
-    differs)."""
+    differs). `cwd`: as in _ref."""
     columns, differs = {}, False
     for name in dict.fromkeys([*new, *old]):
         a, b = old.get(name, _MISSING), new.get(name, _MISSING)
@@ -2733,14 +2750,14 @@ def _apply(db, uid, folder, old, new, at=None):
         if name in _ITEMS:
             shapes = [{"$items": "list"} if isinstance(x, list) else {"$items": "dict"} if isinstance(x, dict) else x
                       for x in (a, b)]
-            _write_items(db, uid, folder, name, a, b, at)
+            _write_items(db, uid, folder, name, a, b, at, cwd)
             _set_attr(db, uid, name, shapes[1], at)
         elif name in _COLUMNS:
             fits = type(b) is _COLUMNS[name]
             columns[name] = b if fits else None
             _set_attr(db, uid, name, _MISSING if fits else b, at)
         elif name == "parent":
-            ref = b if b is _MISSING else _ref(db, b, folder)
+            ref = b if b is _MISSING else _ref(db, b, folder, cwd)
             task = isinstance(ref, dict) and "$task" in ref
             columns["parent_uid"] = ref["$task"] if task else None
             _set_attr(db, uid, name, _MISSING if task else ref, at)
@@ -2925,6 +2942,43 @@ def add_event(dir, /, **fields):
     if row:
         with _backend().write() as db:
             _add_event(db, row["uid"], fields)
+
+
+def agent_runs(dir=None):
+    """[{"label", "folder", "events", "runs"}] of the task in `dir`, or of every task with a recorded agent run, one whose
+    folder is archived or gone too. `runs`: its rows of agent_runs as dicts, by start."""
+    _require_import()
+    where, args = "", ()
+    if dir is not None:
+        _, row = _locate(dir)
+        if not row:
+            return []
+        where, args = " WHERE task_uid = ?", (row["uid"],)
+    with _backend().read() as db:
+        found = {}
+        for r in db.all(f"SELECT * FROM agent_runs{where} ORDER BY started_at, agent_id", args):
+            found.setdefault(r["task_uid"], []).append(r)
+        out = []
+        for uid, runs in found.items():
+            row = {**_row(db, uid), **db.one("SELECT label FROM tasks WHERE uid = ?", (uid,))}
+            events = db.all("SELECT value FROM events WHERE task_uid = ? ORDER BY position", (uid,))
+            out.append({"label": row["label"], "folder": _folder_of(row), "runs": runs,
+                        "events": [_loads(e["value"]) for e in events]})
+    return out
+
+
+def keep_agent_runs(dir, runs):
+    """Store {agent id: {column: value}} for the task in `dir`: a new row, or the one that is there brought up to date."""
+    _, row = _locate(dir)
+    if not row or not runs:
+        return
+    with _backend().write() as db:
+        for aid, values in runs.items():
+            where = {"task_uid": row["uid"], "agent_id": aid}
+            if db.one("SELECT agent_id FROM agent_runs WHERE task_uid = ? AND agent_id = ?", tuple(where.values())):
+                _update(db, "agent_runs", where, values)
+            else:
+                _insert(db, "agent_runs", {**where, **values})
 
 
 def touched(dir, procs=False):
@@ -3289,6 +3343,10 @@ def _link(db, owner, start, task_uid):
     row, linked = _linked(db, owner, start, task_uid)
     uid = row["uid"] if row else _uid()
     if not row:
+        # a pid used again: the process of an open row with another start is gone, and a guard would take that row
+        for old in db.all("SELECT uid FROM sessions WHERE machine_id = ? AND pid = ? AND ended_at IS NULL",
+                          (_machine(db), owner)):
+            _update(db, "sessions", {"uid": old["uid"]}, {"ended_at": _stamp()})
         _insert(db, "sessions", {"uid": uid, "pid": owner, "start_token": start,
                                  "plugin_version": _plugin_version(), "level": LEVEL})
     elif row["ended_at"]:  # the same process after a clear: the tasks the conversation left are not its tasks
@@ -4030,6 +4088,7 @@ def db_status(a):
     if found["exists"]:
         with _backend().read() as db:
             print(f"GONE: {sum(map(_is_gone, _rows_in_use(db)))} tasks whose folder is gone")
+            print(f"AGENT RUNS: {db.one('SELECT COUNT(*) AS n FROM agent_runs')['n']} recorded")
     import tempo_import
     for line in tempo_import.status_lines(None if found["exists"] else os.path.dirname(found["location"])):
         print(line)
@@ -5500,6 +5559,8 @@ def _run(argv, importing):
             code = _command(a, d)
         except ChangedMeanwhile:
             continue
+        if importing and not code and (a.cmd == "set" and (a.stage or a.status) or a.cmd == "log" and a.to or a.cmd == "drop"):
+            note_runs(d)
         if importing and (a.cmd == "set" and a.stage or a.cmd == "log" and a.to):
             say_guards_off()
         return code

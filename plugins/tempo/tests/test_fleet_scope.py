@@ -443,6 +443,23 @@ sys.exit(subprocess.call([{shutil.which("git")!r}] + [x for x in a if x not in o
         self.assertIn("quiet for 45 min", out)
         self.assertIn("attach:", out)
 
+    def test_control_words_refuse_another_projects_worker(self):
+        self.real_worker(self.other, "THEIR-1", "T-901", sid="Y")
+        self.stop_supervisor("THEIR-1")
+        def rec():
+            return state_seed.read_record("fleet", "THEIR-1", cache=self.tmp / "cache")
+
+        before, sent = rec(), self.hc()["sent"]
+        for args in (("status", "THEIR-1"), ("status", "THEIR-1", "--json"), ("status", "--wait", "THEIR-1"),
+                     ("answer", "THEIR-1", "--", "go"), ("resume", "THEIR-1"), ("resume", "THEIR-1", "--", "go"),
+                     ("answer", "THEIR-1")):
+            out, opened = self.audited(self.repo, self.other, *args, code=1)
+            self.assertEqual(out.strip(), "tempo_fleet: THEIR-1 belongs to another project: run this from "
+                             f"{self.other}", args)
+            self.assertEqual(opened, [], args)
+        self.assertEqual(rec(), before)
+        self.assertEqual(self.hc()["sent"], sent)
+
 
 if __name__ == "__main__":
     unittest.main()

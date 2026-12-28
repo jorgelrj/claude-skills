@@ -20,6 +20,12 @@ Usage: tempo_dash.py <command> [--port N] [--root DIR ...] [--allow-host NAME ..
   campaigns [--json] [--hours N]           the /tempo:campaign campaigns, live or ended in the last N hours (24; 0: all):
            the lines of `tempo_campaign.py status`, or with --json the body of /api/campaigns. It reads only the campaign
            registry.
+  waiting  [--json]                        everything that waits on a person now, over every session, fleet and campaign
+           of this machine: one `WAITS:` line each with where, for how long, from whom, what, and the command that
+           answers it; `WAITS: nothing waits on you` when there is none. Questions, gates and merges, workers that are blocked,
+           stalled or lost their supervisor, sessions that ended in the middle of a task, answers a worker did not
+           take. A task that ended with something left is in `list`. What cannot be read is an UNREADABLE line, never
+           "nothing". It reads only the store and the question files. `list --json` carries the same as `waiting`.
   start    start the server detached from this shell, or find the one already running. A server of another plugin
            version or script path is stopped first.
            Prints DASH: http://127.0.0.1:<port>/. Log: <cache>/dash.log, record: <cache>/dash.json
@@ -439,6 +445,12 @@ def tasks(roots, hours, lite=False, unreadable=None, registered=True):
     queue = [(c, False) for c in tempo_procs.registry().values()] if registered else []
     for r in roots:
         queue += [(c, False) for pat in (".tempo/*/", "*/.tempo/*/") for c in glob.glob(os.path.join(glob.escape(r), pat))]
+    known = {}  # every state in one read of the store: a read per folder is several times slower
+    if registered:
+        try:
+            known = {str(folder.resolve()): st for folder, st in tempo_state.tasks()}
+        except (tempo_state.StoreError, OSError):  # each folder then says why it cannot be read
+            pass
     out, bad, cache, sessions = {}, {}, live_cache(), None
     while queue:
         c, forced = queue.pop(0)
@@ -447,7 +459,7 @@ def tasks(roots, hours, lite=False, unreadable=None, registered=True):
             if str(d) in out or str(d) in bad:
                 continue
             try:
-                st = load_state(d)
+                st = known[str(d)] if str(d) in known else load_state(d)
             except tempo_state.StoreError as e:
                 bad[str(d)] = f"NOT IMPORTED: {e}" if isinstance(e, tempo_state.NotImported) else str(e)
                 continue
@@ -534,11 +546,177 @@ def prs_body(roots, hours=24):
 
 
 def tasks_body(roots, hours, lite=False, registered=True):
-    """The body of /api/tasks and `list --json`."""
+    """The body of /api/tasks and `list --json`. `waiting` (waiting_body) is left out of a list of some roots only."""
     bad = []
     found = tasks(roots, hours, lite, bad, registered)
     return {"now": dt.datetime.now().astimezone().isoformat(timespec="seconds"), "host": socket.gethostname(),
-            "tasks": found, "unreadable": bad}
+            "tasks": found, "unreadable": bad, **({"waiting": waiting_body(found, bad)} if registered else {})}
+
+
+def asks(d, st):
+    """(what, from whom, the file, since) of a task that waits: since in seconds since the epoch, or None."""
+    import tempo_fleet
+    import tempo_notify
+    since = tempo_notify.parse_ts(st.get("waiting_since")) or tempo_notify.event_start(d, st)
+    since = since.timestamp() if since else None
+    f = str(st.get("waiting") or "")
+    file = str(Path(d) / f) if f else None
+    refused = f" (answer not taken: {st['refused']})" if st.get("refused") else ""
+    if Path(f).name == "pr.md" and st.get("stage") == "CI-WAIT":
+        url = tempo_fleet.wait_pr(st) or "(see pr.md)"
+        if tempo_notify.review_wait(st):
+            return f"PR {url} waits on a re-review", "a reviewer", None, since
+        return f"PR {url} waits on a merge or an approval", "you or a reviewer", None, since
+    said = " ".join(tempo_notify.parts(d, st)["question"].split())
+    return f"question at {st.get('stage')}" + (f": {tempo_notify.cut(said, 140)}" if said else "") + refused, "you", file, since
+
+
+def waiting_body(found, unread=()):
+    """What waits on a person now: {"items", "unreadable"}, questions first, then the longest wait first. `found`: the
+    rows of tasks(), `unread`: the folders it could not read. Each wait is listed once, by the campaign that has it,
+    else its fleet worker, else its task. It writes nothing; a part that cannot be read is an `unreadable` {where, why}."""
+    items, bad = [], [{"where": u["dir"], "why": u["why"]} for u in unread]
+    by_dir = {t["dir"]: t for t in found}
+    done, keys = set(), set()  # the task folders and fleet keys that were judged
+
+    def real(d):
+        return str(Path(d).resolve()) if d else None
+
+    def state(d):
+        if d in by_dir:
+            return by_dir[d]["state"]
+        try:
+            return load_state(d) if d else None
+        except tempo_state.StoreError as e:
+            if d not in [b["where"] for b in bad]:
+                bad.append({"where": d, "why": str(e)})
+
+    def add(kind, where, what, answer, folder, who="you", file=None, since=None):
+        items.append({"kind": kind, "where": where, "what": tempo_state.shown(" ".join(str(what).split())), "from": who, "file": file, "since": since,
+                      "answer": answer, "in": folder})
+
+    def campaigns():
+        import tempo_campaign
+        import tempo_fleet
+        lost = []
+        needs, taken = tempo_campaign.person_waits(unreadable=lost)
+        bad.extend({"where": f"campaign {cid}", "why": str(why)} for cid, why in lost)
+        done.update(real(d) for d in taken)
+        for nd in needs:
+            d = real(nd["task_dir"])
+            what, who, file, since = nd["text"], "you", nd["question"], nd["ended"]
+            fill = nd["actions"][0]["fill"] if nd["actions"] else ""
+            st = state(d)
+            if st and st.get("status") == "WAITING-ON-JORGE" and nd["kind"] in ("question", "gate-pr", "merge"):
+                asked, who, _, since = asks(d, st)
+                what = asked if nd["kind"] == "question" else what
+            elif nd["kind"] in ("blocked", "stalled", "orphaned"):
+                worker = tempo_fleet.load(nd["key"])
+                since = tempo_fleet.quiet_since(worker) if worker else None
+            if nd["not_taken"] and "not taken" not in what:
+                what += f" ({nd['not_taken']})"
+            add(nd["kind"], f"campaign {nd['campaign']}" + (f"/{nd['node']}" if nd["node"] else ""), what,
+                (fill.strip().replace("--max-usd  --max-hours", "--max-usd <usd> --max-hours <h>")
+                 + (" <answer>" if " answer " in fill else "")), nd["repo"], who, file, since)
+            if d:
+                done.add(d)
+            if nd["key"]:
+                keys.add(nd["key"])
+
+    def fleet():
+        import tempo_fleet
+        import tempo_notify
+        lost = []
+        recs = tempo_fleet.records(lost)
+        bad.extend({"where": f"fleet {key}", "why": str(why)} for key, why in lost)
+        for rec in recs:
+            key, status = rec["key"], tempo_fleet.shown_status(rec)
+            d = real(rec.get("task_dir")) or next(
+                (t["dir"] for t in found if t["state"].get("fleet") == key and not t["state"].get("parent")
+                 and t["mtime"] >= rec["created"] - 1), None)
+            if status in tempo_fleet.ENDED or d in done or key in keys:
+                continue
+            st = state(d)
+            if d:
+                done.add(d)  # its own supervisor watches it: no session of its own is no news
+            quiet = tempo_fleet.quiet_since(rec)
+            if status == "ORPHANED":
+                add("orphaned", f"fleet {key}", "its supervisor died; nothing watches the worker", "/tempo:fleet repair",
+                    rec["repo"], since=quiet)
+            elif status in ("BLOCKED", "STALLED"):
+                add(status.lower(), f"fleet {key}", f"{status}: {rec.get('reason') or 'the session went quiet'}",
+                    f"/tempo:fleet resume {key}", rec["repo"], since=quiet)
+            elif tempo_fleet.answer_hold(rec, st):
+                continue  # your answer is on its way
+            else:
+                own = st and st.get("status") == "WAITING-ON-JORGE"
+                open_ = [(d, st)] if own else tempo_fleet.child_waits(st) if st else []
+                for folder, cs in open_:
+                    if tempo_notify.stacked_merge_wait(folder, cs):
+                        continue  # its campaign merges it
+                    what, who, file, since = asks(folder, cs)
+                    if rec.get("not_taken") and "not taken" not in what:
+                        what += f" ({rec['not_taken']})"
+                    verb = "answer" if status in ("WAITING", "RUNNING") and who == "you" else "resume"
+                    add("question" if who == "you" else "merge", f"fleet {key}", what,
+                        f"/tempo:fleet {verb} {key}" + (" <answer>" if who == "you" and not rec.get("paused_from") else ""), rec["repo"], who, file, since)
+                if status == "WAITING" and not open_:
+                    add("question", f"fleet {key}", rec.get("reason") or "a question", f"/tempo:fleet answer {key} <answer>",
+                        rec["repo"], since=quiet)
+
+    def sessions():
+        import tempo_notify
+        up = {}
+        for t in found:
+            for ch in (t["state"].get("children") or {}).values():
+                if isinstance(ch, dict) and ch.get("folder"):
+                    up[real(ch["folder"])] = t["dir"]
+        gone = {t["dir"] for t in found if t["alive"] is False and t["state"].get("status") == "RUNNING"
+                and t["state"].get("stage") != "DONE"}
+        waits = {t["dir"] for t in found if t["state"].get("status") == "WAITING-ON-JORGE"}
+        for t in found:
+            d, st, top, above = t["dir"], t["state"], t["dir"], set()
+            # a child is answered through its parent, but not through a dropped one
+            while (top in up and up[top] in by_dir and up[top] not in above
+                   and by_dir[up[top]]["state"].get("status") != "DROPPED"):
+                top = up[top]
+                above.add(top)
+            if d in done or above & done or d not in gone | waits or above & (waits if d in waits else waits | gone):
+                continue
+            where, folder = f"{t['checkout']}/{t['task']}", str(Path(top).parent.parent)
+            resume = f"/tempo:resume {Path(top).name}"
+            if d in gone:
+                add("gone", where, f"its session ended at {st.get('stage')}: resume or drop it", resume, folder, since=t["mtime"])
+            elif not tempo_notify.stacked_merge_wait(d, st):
+                what, who, file, since = asks(d, st)
+                add("question" if who == "you" else "merge", where, what, resume + (" <answer>" if who == "you" else ""),
+                    folder, who, file, since)
+
+    for name, part in (("campaigns", campaigns), ("fleet", fleet), ("tasks", sessions)):
+        try:
+            part()
+        except Exception as e:  # noqa: BLE001 - one part that fails never hides the others
+            bad.append({"where": name, "why": f"{type(e).__name__}: {e}"})
+    items.sort(key=lambda i: (i["kind"] not in ("question", "gate-pr", "blocked"), i["since"] or time.time()))
+    return {"items": items, "unreadable": bad}
+
+
+def waiting_lines(body, now=None):
+    now = time.time() if now is None else now
+    out = []
+    for i in body["items"]:
+        age = "?" if i["since"] is None else short_age(now - i["since"])
+        out.append("  ".join(x for x in (
+            f"WAITS: {i['where']}", age, f"from {i['from']}", i["what"], i["file"],
+            f"answer: {i['answer']}  (in {i['in']})" if i["answer"] else "answer: nothing to run here") if x))
+    if not out:
+        out = ["WAITS: unknown, not everything could be read" if body["unreadable"] else "WAITS: nothing waits on you"]
+    return out + [f"UNREADABLE: {u['where']}  ({u['why']})" for u in body["unreadable"]]
+
+
+def short_age(seconds):
+    m = max(0, int(seconds // 60))
+    return f"{m}m" if m < 60 else f"{m // 60}h {m % 60}m" if m < 1440 else f"{m // 1440}d {m % 1440 // 60}h"
 
 
 CAMPAIGN_SCRIPT = HERE / "tempo_campaign.py"
@@ -789,11 +967,11 @@ def start(port, roots, hosts=()):
 def main(argv=None):
     p = argparse.ArgumentParser(prog="tempo_dash.py", description=__doc__,
                                 formatter_class=argparse.RawDescriptionHelpFormatter)
-    p.add_argument("cmd", choices=["start", "stop", "status", "serve", "list", "prs", "campaigns"])
+    p.add_argument("cmd", choices=["start", "stop", "status", "serve", "list", "prs", "campaigns", "waiting"])
     p.add_argument("--port", type=int, default=4310)
     p.add_argument("--root", nargs="+", action="extend", default=[])
     p.add_argument("--allow-host", action="append", default=[])
-    p.add_argument("--json", action="store_true", help="list, prs, campaigns: print JSON")
+    p.add_argument("--json", action="store_true", help="list, prs, campaigns, waiting: print JSON")
     p.add_argument("--hours", type=float, default=24,
                    help="list, prs: also tasks changed in the last N hours (0: all); campaigns: ended in the last N hours "
                         "(0: all)")
@@ -813,6 +991,14 @@ def main(argv=None):
             print(out)
             return code
         return tempo_state.not_imported_exit(show)
+    if a.cmd == "waiting":
+        def show_waiting():
+            tempo_state.require_import("tasks", "fleet", "campaign")
+            bad = []
+            body = waiting_body(tasks([str(Path(r).resolve()) for r in a.root], a.hours, lite=True, unreadable=bad), bad)
+            print(json.dumps(body, ensure_ascii=False) if a.json else "\n".join(waiting_lines(body)))
+            return 0
+        return tempo_state.not_imported_exit(show_waiting)
     if a.cmd in ("list", "prs"):
         roots = [str(Path(r).resolve()) for r in a.root]
         try:

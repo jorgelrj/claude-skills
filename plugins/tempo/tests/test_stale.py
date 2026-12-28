@@ -237,6 +237,20 @@ class ScanTest(Base):
         self.assertTrue(guarded["T-dirty"].startswith("uncommitted ") and guarded["T-dirty"].endswith("T-dirty"))
         self.assertEqual(guarded["T-local"], "unpushed work feat/t-local (1 commits)")
 
+    def test_gh_failure_unverified(self):
+        r = self.run_cli("scan", "--root", self.repo, "--days", 0, env={"GH_STUB_FAIL": "1"})
+        self.assertEqual(r.returncode, 0, r.stderr)
+        rows = self.rows(r.stdout)
+        self.assertEqual(set(rows), {"T-merged", "T-closed", "7"})
+        self.assertEqual(rows["7"], ("STALE", "newer task 7-2"))
+        self.assertEqual(rows["T-merged"][0], "GUARDED")
+        self.assertTrue(rows["T-merged"][1].startswith("work in base feat/t-merged (merged) | guard: PR state unknown #11 ("))
+        self.assertTrue(rows["T-closed"][1].startswith("branch gone feat/t-closed | guard: PR state unknown #12 ("))
+        unv = [x for x in r.stdout.splitlines() if x.startswith("UNVERIFIED ")]
+        for what in ("T-merged pr #11", "T-closed pr #12", "T-open pr #13", "T-live pr #14", "T-docs pr #15",
+                     "7 ticket 7", "7-2 ticket 7"):
+            self.assertTrue(any(x.startswith(f"UNVERIFIED repo/{what}: ") for x in unv), what)
+
     def test_offline_marks_every_read_unverified(self):
         r = self.run_cli("scan", "--root", self.repo, "--days", 0, "--offline")
         self.assertEqual(r.returncode, 0, r.stderr)
@@ -302,6 +316,17 @@ class ScanTest(Base):
         kind, tail = self.rows(r.stdout)["T-ws"]
         self.assertEqual(kind, "STALE")
         self.assertEqual(tail.split(" | ")[0], "child api: idle 20 days")
+
+    def test_ended_child_guards_reach_the_parent(self):
+        self.end_child_with_open_pr()
+        self.age(self.tasks["T-ws"])  # the parent has evidence of its own
+        kind, tail = self.rows(self.run_cli("scan", "--root", self.repo, "--days", 14).stdout)["T-ws"]
+        self.assertEqual(kind, "GUARDED")
+        self.assertIn("guard: child api: PR open #13", tail)
+        r = self.run_cli("drop", "--task", self.tdir("T-ws"))
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("REFUSED repo/T-ws: guard: child api: PR open #13", r.stdout)
+        self.assertEqual(self.state("T-ws")["status"], "WAITING-ON-JORGE")
 
     def test_failed_fetch_warns_once_and_reads_the_last_fetch(self):
         git(self.repo, "remote", "set-url", "origin", str(self.tmp / "nowhere.git"))
@@ -477,6 +502,18 @@ class ArchiveTest(Base):
         s["fleet"] = "K-1"
         state_seed.seed_task(self.tasks["T-merged"].parent, self.tasks["T-merged"].name, s)
         return fleet
+
+    def test_archive_keeps_a_folder_whose_fleet_worker_is_not_ended(self):
+        fleet = self.park("RELAUNCH")
+        records = self.registry()
+        r = self.run_cli("archive", "--task", self.tdir("T-merged"))
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("NOT-ARCHIVED repo/T-merged: fleet worker K-1 RELAUNCH", r.stdout)
+        self.assertTrue(self.tasks["T-merged"].exists())
+        self.assertEqual(self.registry(), records)
+        rec = state_seed.read_record("fleet", "K-1", cache=self.fx["cache"])  # settle_dropped may cache task_dir; nothing else moves
+        self.assertEqual((rec["status"], rec["reason"], rec.get("ended")), ("RELAUNCH", "a question", None))
+        self.assertEqual(state_seed.read_records("ledger", cache=self.fx["cache"]), {})
 
     def apply_docs(self):
         home = self.repo / ".tempo" / "docs"

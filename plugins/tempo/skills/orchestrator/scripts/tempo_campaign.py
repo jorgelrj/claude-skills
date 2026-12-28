@@ -3358,6 +3358,26 @@ def status_body(cid=None, hours=24, unreadable=None):
     return {"version": 1, "at": t, "campaigns": [campaign_body(r, t) for r in recs] + lost}
 
 
+def person_waits(hours=24, unreadable=None):
+    """(needs, taken) for the waiting list (tempo_dash.py waiting). needs: each needs_you entry of status_body's
+    campaigns with its "campaign", "repo", "task_dir" and "not_taken"; one you stopped waits on nobody. taken: the task
+    folders of the nodes that move without you: your answer or resume waits for admission (queued_resume), or the
+    campaign resumes or retries them itself. Reads only the registry."""
+    t = now()
+    out, taken = [], []
+    for rec in records(unreadable):
+        if rec["state"] == "STOPPED" or not listed(rec, hours, t):
+            continue
+        for nd in campaign_body(rec, t)["needs_you"]:
+            n = rec["nodes"].get(nd["node"]) or {}
+            out.append({**nd, "campaign": rec["id"], "repo": rec["repo"], "task_dir": n.get("task_dir"),
+                        "not_taken": n.get("not_taken"), "ended": n.get("ended_at")})
+        own = rec["state"] not in FINAL_STATES
+        taken += [n["task_dir"] for n in rec["nodes"].values() if n.get("task_dir")
+                  and (n.get("queued_resume") or own and (campaign_resumes(rec, n) or retry_due(rec, n)))]
+    return out, taken
+
+
 def campaign_line(c):
     k = c["counts"]
     usd = "-" if c["usd"] is None else f"{c['usd']:.2f}"
