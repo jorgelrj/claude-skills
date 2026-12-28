@@ -562,6 +562,18 @@ class SameRun(Base):
         (self.repo / "new.txt").write_text("x")
         self.assertEqual(self.call(test)[0], "RUN")
 
+    def test_a_run_started_by_another_run_reuses_the_pass(self):
+        """The integrate goes through tempo_run.py itself, which exports the config's env and puts tool folders on PATH."""
+        config = self.d.parent / "config.yaml"
+        config.write_text(config.read_text() + "env:\n  API: local\n")
+        (self.repo / ".git/info/exclude").write_text(".tempo/\nnode_modules/\n")
+        (self.repo / "node_modules" / ".bin").mkdir(parents=True)
+        self.env["EMPTY"] = ""
+        self.assertEqual(self.call("sh t.sh a_test.py")[:2], ("RUN", 1))
+        inner = [sys.executable, SCRIPTS / "tempo_run.py", "--task", self.d, "--in", self.repo, "--", "sh t.sh a_test.py"]
+        r = self.run_py(SCRIPTS / "tempo_run.py", "--task", self.d, "--in", self.repo, "--", *inner)
+        self.assertIn("REUSED: ", r.stdout)
+
     def test_a_run_that_still_goes_is_joined(self):
         (self.repo / "t.sh").write_text(f"echo x >> '{self.log.as_posix()}'\nwhile [ ! -f '{(self.tmp / 'go').as_posix()}' ]; do sleep 0.1; done\n")
         self.commit()

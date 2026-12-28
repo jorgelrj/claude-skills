@@ -345,8 +345,20 @@ SESSION_ENV = re.compile(r"_|PWD|OLDPWD|SHLVL|AI_AGENT|CLAUDE.*|TEMPO_(?:TAG|OWN
                          r"SECURITYSESSIONID|__CF.*")
 
 
-def surroundings(env):
-    """A hash of the environment a command inherits: the same line may pass against one API_URL and fail against another."""
+TOOL_DIR = re.compile(r"[\\/](?:node_modules[\\/]\.bin|\.fvm[\\/]flutter_sdk[\\/]bin)[\\/]?$")
+
+
+def surroundings(env, own):
+    """A hash of the environment a command inherits: the same line may pass against one API_URL and fail against another.
+    What tempo_run.py adds itself is left out, so a run started inside another one (the integrate's) compares equal: the
+    config's env (own), unless a value builds on the inherited one, and the tool folders at the front of PATH. Empty
+    variables never reach the command."""
+    env = {k: v for k, v in env.items() if v and (k not in own or re.search(rf"\$\{{?{re.escape(k)}\b", str(own[k])))}
+    if env.get("PATH"):
+        dirs = env["PATH"].split(os.pathsep)
+        while dirs and TOOL_DIR.search(dirs[0]):
+            dirs.pop(0)
+        env["PATH"] = os.pathsep.join(dirs)
     rows = sorted(f"{k}={v}" for k, v in env.items() if not SESSION_ENV.fullmatch(k))
     return hashlib.sha256("\0".join(rows).encode("utf-8", "surrogatepass")).hexdigest()
 
@@ -938,7 +950,7 @@ def main(argv=None):
     top, _, common = git_dirs(where) if head else (None, None, None)
     line = cmd[0] if len(cmd) == 1 else shlex.join(cmd)
     pre = env_prefix(env)  # a line from `tempo_config.py cmd` starts with it
-    key = {"line": line[len(pre):] if pre and line.startswith(pre) else line, "env": pre, "around": surroundings(os.environ), "repo": common, "top": top,
+    key = {"line": line[len(pre):] if pre and line.startswith(pre) else line, "env": pre, "around": surroundings(os.environ, env), "repo": common, "top": top,
            "at": os.path.relpath(os.path.realpath(where), os.path.realpath(top)) if top else None}
     if task and tidy and not a.again:
         found = twin(task, key, head, repeats(key["line"], config))

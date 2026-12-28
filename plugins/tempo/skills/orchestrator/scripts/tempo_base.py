@@ -230,9 +230,9 @@ def both_lines(paths, config):
     return [f"BOTH: {p}{'  DOC' if ta.no_code(config, [p]) else ''}" for p in paths] or ["BOTH: NIL"]
 
 
-def record(task, old, new, both):
+def record(task, old, new, both, resolved=()):
     with open(Path(task) / MOVES, "a", encoding="utf-8", newline="\n") as f:
-        f.write(json.dumps({"from": old, "to": new, "both": both}) + "\n")
+        f.write(json.dumps({"from": old, "to": new, "both": both, "resolved": list(resolved)}) + "\n")
 
 
 def moves(task):
@@ -245,11 +245,13 @@ def moves(task):
     for line in lines:
         try:
             m = json.loads(line)
-            both = out.setdefault((str(m["from"]), str(m["to"])), [])
-            both += [str(p) for p in m["both"] if str(p) not in both]
+            new = {"both": [str(p) for p in m["both"]], "resolved": [str(p) for p in m.get("resolved") or []]}
+            held = out.setdefault((str(m["from"]), str(m["to"])), {"both": [], "resolved": []})
+            for k, paths in new.items():
+                held[k] += [p for p in paths if p not in held[k]]
         except (ValueError, KeyError, TypeError):
             continue
-    return [{"from": old, "to": new, "both": both} for (old, new), both in out.items()]
+    return [{"from": old, "to": new, **held} for (old, new), held in out.items()]
 
 
 def pending(repo, task, head):
@@ -302,8 +304,8 @@ def moved(a):
         raise RuntimeError(f"{a.new} does not hold the base {a.base}")
     both = shared(a.repo, fork(a.repo, a.old_base, old, base), old, base)
     both += [p for p in a.resolved if p not in both]
-    if old != new and not any((m["from"], m["to"]) == (old, new) and set(both) <= set(m["both"]) for m in moves(a.task)):
-        record(a.task, old, new, both)
+    if old != new and not any((m["from"], m["to"]) == (old, new) and set(both) <= set(m["both"]) and set(a.resolved) <= set(m["resolved"]) for m in moves(a.task)):
+        record(a.task, old, new, both, a.resolved)
     both = with_pending(both, pending(a.repo, a.task, new))
     print("\n".join(both_lines(both, config_of(a.cfg, a.repo) if a.cfg else {})))
     return 0

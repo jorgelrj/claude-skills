@@ -395,10 +395,40 @@ class Rebase(Bench):
         again = self.onto(new)
         self.assertIn(f"FROM: {was}", again)
         self.assertIn("BOTH: m1.py", again)
-        self.assertIn("NOTE: this move was not recorded", again)
+        self.assertIn("NOTE: RESOLVED BY HAND in a move not retested yet, so review: m1.py", again)
         self.assertIn("RESULT: PASS", self.go("FIX", orders=()))
         self.assertEqual(self.names_run(), ["test_m1"])
         self.assertIn("BOTH: NIL", self.onto(new))
+
+    def test_a_conflict_resolved_by_hand_is_named_again_after_a_crash(self):
+        self.commit("wo-1", {"m1.py": "VALUE = 1  # a\n"})
+        self.go()
+        was = self.git("rev-parse", "feat/x")
+        new = self.commit("main", {"m2.py": "VALUE = 1  # b\n"})
+        head = re.search(r"HEAD: (\w+)", self.onto(new)).group(1)
+        for _ in (1, 2):
+            r = subprocess.run([sys.executable, str(SCRIPTS / "tempo_base.py"), "moved", "--task", str(self.d), "--repo", str(self.repo),
+                                "--from", was, "--to", head, "--base", new, "--resolved", "m1.py"], capture_output=True, text=True)
+            self.assertEqual(r.stdout, "BOTH: m1.py\n", r.stderr)
+        self.assertEqual(len((self.d / "base-moves.jsonl").read_text().splitlines()), 2)
+        out = self.onto(new)
+        self.assertIn("NOTE: RESOLVED BY HAND in a move not retested yet, so review: m1.py", out)
+        self.assertIn("RESULT: PASS", self.go("FIX", orders=()))
+        self.assertNotIn("RESOLVED BY HAND", self.onto(new))
+
+    def test_an_unrecorded_move_is_found_when_the_base_moved_on_since(self):
+        self.base = self.commit("main", {"m1.py": "VALUE = 1\n\n\n\n\nA = 1\n"})
+        self.commit("wo-1", {"m1.py": "VALUE = 1  # a\n\n\n\n\nA = 1\n"})
+        self.go()
+        old = self.base
+        self.onto(self.commit("main", {"m1.py": "VALUE = 1\n\n\n\n\nA = 2\n"}))
+        (self.d / "base-moves.jsonl").unlink()  # the session died before the move was written down
+        self.base = old
+        out = self.onto(self.commit("main", {"m5.py": "VALUE = 1  # b\n"}))
+        self.assertIn("BOTH: m1.py", out)
+        self.assertIn("NOTE: RESOLVED BY HAND in a move not retested yet, so review: m1.py", out)
+        self.assertIn("RESULT: PASS", self.go("FIX", orders=()))
+        self.assertEqual(self.names_run(), ["test_m1"])
 
     def test_work_that_came_into_an_order_meanwhile_is_kept(self):
         self.commit("wo-1", {"m1.py": "VALUE = 1  # a\n"})

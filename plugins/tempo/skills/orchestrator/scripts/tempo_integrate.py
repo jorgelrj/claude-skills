@@ -53,7 +53,8 @@ the packages the task changes. Prints
   REBASE: DONE  HEAD: <hash>  FROM: <old head>  BASE: <the commit --onto names>      exit 0
   BOTH: <path>[  DOC] | BOTH: NIL    the files the task and the base both changed: what a retest covers (tempo_base.py moved)
   ORDER: WO-NN <old tip>..<new tip>, RENUMBERED, ADR-REF, NOTE: lines
-    Run again after it succeeded, it moves nothing and gives the same FROM and BOTH until their retest is done.
+    Run again after it succeeded, it moves nothing and gives the same FROM and BOTH until their retest is done,
+    and a NOTE with the files whose conflict was, or may have been, resolved by hand.
   REBASE: SKIPPED (<command> fails after rebase, run <id>)      exit 1
   REBASE: AGENT | <reason>      exit 3: a conflict, or a dirty worktree; then, once they are known,
   OLD-BASE: <commit the task's own commits start after>  BASE: <new base>
@@ -474,17 +475,19 @@ class Integrate:
                 print(f"NOTE: the dependencies of the old base are not back: {e}")
 
     def unrecorded(self, head, onto):
-        """Record a move onto `onto` that nobody wrote down (the session died after the integrator's). It shows when
-        the last integrated head is not in head's history, no recorded move leads there, and the base differs."""
+        """Record a move that nobody wrote down (the session died after it). It shows when the last integrated head is
+        not in head's history, no recorded move leads there, and head sits on a newer base. That base is where head
+        meets `onto`, which may have moved on since."""
         report = self.d / "integration.md"
         last = last_report(report.read_text(encoding="utf-8", errors="replace")) if report.exists() else None
-        if not last or not holds(self.a.repo, head, onto) or git(self.a.repo, "cat-file", "-e", f"{last.head}^{{commit}}", ok=True) is None:
+        base = git(self.a.repo, "merge-base", head, onto, ok=True)
+        if not last or not base or git(self.a.repo, "cat-file", "-e", f"{last.head}^{{commit}}", ok=True) is None:
             return
-        if holds(self.a.repo, last.head, onto) or holds(self.a.repo, head, last.head) or any(holds(self.a.repo, head, m["to"]) for m in tempo_base.moves(self.d)):
+        if holds(self.a.repo, last.head, base) or holds(self.a.repo, head, last.head) or any(holds(self.a.repo, head, m["to"]) for m in tempo_base.moves(self.d)):
             return
-        both = tempo_base.shared(self.a.repo, tempo_base.fork(self.a.repo, self.a.base, last.head, onto), last.head, onto)
-        tempo_base.record(self.d, last.head, head, both)
-        self.notes.append("this move was not recorded before: a conflict in the BOTH files may have been resolved by hand, so review them")
+        both = tempo_base.shared(self.a.repo, tempo_base.fork(self.a.repo, self.a.base, last.head, base), last.head, base)
+        tempo_base.record(self.d, last.head, head, both, both)
+        self.notes.append("a move was not recorded: its conflicts may have been resolved by hand")
 
     def rebase(self):
         a = self.a
@@ -560,6 +563,8 @@ class Integrate:
         elif left:  # it had moved already, and nothing shows that the retest is done
             was = left[-1]["from"]
         both = tempo_base.with_pending(both, left)
+        if by_hand := list(dict.fromkeys(p for m in left for p in m["resolved"])):
+            self.notes.append(f"RESOLVED BY HAND in a move not retested yet, so review: {', '.join(by_hand)}")
         print(f"REBASE: DONE  HEAD: {self.head}  FROM: {was}  BASE: {onto}")
         print("\n".join(tempo_base.both_lines(both, self.config) + [f"ORDER: {wo} {tip}..{new}" for (wo, *_), (tip, new) in zip(orders, tips)]
                         + self.edits + [f"NOTE: {n}" for n in self.notes]))
