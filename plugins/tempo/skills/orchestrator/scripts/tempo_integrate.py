@@ -189,6 +189,7 @@ class Integrate:
         self.config, self.lines, self.notes, self.returned, self.edits = {}, [], [], [], []
         self.rulings = dict(x.rsplit("=", 1) for x in a.place)
         self.done = {}  # command -> exit code
+        self.tested = set()  # the commands that ran test files, whatever those are called
         self.asked = set()  # the commands of every order's §5
         self._base = None
 
@@ -232,6 +233,8 @@ class Integrate:
         if r.code in (126, 127) and kind == "test":
             self.notes.append(f"NOT RUN: {tick}{cmd}{tick}: it cannot start here (exit {r.code}, run {r.id})")
             return
+        if tests:
+            self.tested.add(cmd)
         if r.code in (124, 126, 127):
             raise Agent(f"{'timed out' if r.code == 124 else 'cannot start'}: {cmd}")
         verdict = self.judge(cmd, list(tests), kind, r) if r.code else None
@@ -556,7 +559,7 @@ class Integrate:
             else:
                 self.run(cmd, ta.tests_in(cmd, self.files), "extra")
         absent = [c for c, code in self.done.items() if code in (126, 127)]
-        if not [c for c in self.done if c not in absent and (ta.tests_in(c, self.files) or c in extra or related_files(related, c))]:
+        if not [c for c in self.done if c not in absent and (c in self.tested or ta.tests_in(c, self.files) or c in extra or related_files(related, c))]:
             if absent:  # a missing tool or a broken worktree setup is no pass
                 raise Agent(f"cannot start, and no other test ran: {absent[0]}")
             if want and not related:
