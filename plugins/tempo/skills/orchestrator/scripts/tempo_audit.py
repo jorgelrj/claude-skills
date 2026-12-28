@@ -6,7 +6,7 @@
 It runs checks 3 to 6 of the verifier's mode AUDIT and says whether the verifier is needed at all. Read-only.
   3 QA       the newest qa-rN.md passes the document checker with Result PASS, a result for every criterion, every criterion proven by a test alone
              reads `Live: NONE` in its source, and the tree QA saw is the head's, or the move since is doc-only
-             (`<cfg> bars` prints BARS: NONE)
+             (`<cfg> bars` prints BARS: NONE), or stamp-moves.txt leads through it (base updates that touched no criterion)
   4 repro    with a repro.md: tempo_repro.py check passes at the head
   5 docs     each Spec §10 item (no Spec: each order's DOCS line) is at the head
   6 reviews  `tempo_state.py reviews` prints REVIEWS: OK
@@ -33,6 +33,7 @@ sys.path.insert(0, str(HERE))
 if __name__ == "__main__":  # on a fixed Python, before anything else
     import tempo_python  # noqa: E402
     tempo_python.switch(required=not tempo_python.helps())
+import tempo_evidence  # noqa: E402
 import tempo_os  # noqa: E402
 import tempo_state  # noqa: E402
 
@@ -88,6 +89,12 @@ def criteria(d):
     return set(tags), {t for t, v in tags.items() if all(v)}
 
 
+def qa_head(text):
+    """The commit a QA report's §1 says it checked, or None."""
+    m = re.search(r"^\s*-\s*Branch:.*?\bat\s+`?([0-9a-f]{7,40})\b", section(text, 1), re.M)
+    return m.group(1) if m else None
+
+
 def check_qa(d, repo, a):
     qa = newest(d, r"qa-r(\d+)\.md")
     if not qa:
@@ -107,12 +114,14 @@ def check_qa(d, repo, a):
             raise Unclear(f"{qa.name}: {m.group(1)} is {m.group(2)}")
         if re.search(r"Method:\s+TEST\b", m.group(0)) and m.group(1) not in none:
             raise Unclear(f"{qa.name}: {m.group(1)} is proven by a test, and its criterion does not read Live: NONE")
-    m = re.search(r"^\s*-\s*Branch:.*?\bat\s+`?([0-9a-f]{7,40})\b", section(text, 1), re.M)
-    if not m:
+    seen = qa_head(text)
+    if not seen:
         raise Unclear(f"{qa.name}: §1 names no head")
-    seen = m.group(1)
-    if git(repo, "rev-parse", f"{seen}^{{tree}}") == git(repo, "rev-parse", f"{a.head}^{{tree}}"):
+    tree = git(repo, "rev-parse", f"{a.head}^{{tree}}")
+    if git(repo, "rev-parse", f"{seen}^{{tree}}") == tree:
         return f"{qa.name} PASS on the head's tree"
+    if tempo_evidence.stamp_moved(str(repo), d / "stamp-moves.txt", seen, tree):
+        return f"{qa.name} PASS, and only base updates that touched no criterion since"
     paths = git(repo, "diff", "--name-only", "--no-renames", f"{seen}..{a.head}").splitlines()
     if not a.cfg:
         raise Unclear(f"the tree moved since {qa.name}, and no --cfg says whether only docs did")

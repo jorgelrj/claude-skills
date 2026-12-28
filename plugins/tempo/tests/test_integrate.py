@@ -91,7 +91,7 @@ class Bench(unittest.TestCase):
     def cfg(self, *args):
         return {"resolve": json.dumps({"config": self.config}), "targets": self.targets}.get(args[0], "")
 
-    def execute(self, cmd, where=None, heavy=False):
+    def execute(self, cmd, where=None, heavy=False, again=False):
         where = where or self.wt
         self.ran.append(("base " if where != self.wt else "") + cmd.replace(UNIT, "unittest"))
         r = subprocess.run(cmd, shell=True, cwd=where, capture_output=True, text=True)
@@ -357,6 +357,67 @@ class HandOver(Bench):
         self.assertEqual((self.ran, self.report()), ([], before))
 
 
+class Rebase(Bench):
+    """#356: a clean rebase needs no agent, and after it only what both sides changed is tested again."""
+
+    def onto(self, new, *extra, orders=()):
+        out = self.go("REBASE", "--onto", new, *extra, orders=orders)
+        if "REBASE: DONE" in out:
+            self.base = self.git("rev-parse", new)
+        return out
+
+    def test_only_files_both_sides_changed_are_tested_again(self):
+        self.base = self.commit("main", {"m1.py": "VALUE = 1\n\n\n\n\nA = 1\n"})
+        self.commit("wo-1", {"m1.py": "VALUE = 1  # a\n\n\n\n\nA = 1\n", "m2.py": "VALUE = 1  # a\n"})
+        self.assertIn("RESULT: PASS", self.go())
+        was = self.git("rev-parse", "feat/x")
+        out = self.onto(self.commit("main", {"m1.py": "VALUE = 1\n\n\n\n\nA = 2\n", "m3.py": "VALUE = 1  # b\n", "notes.md": "x"}))
+        self.assertIn(f"FROM: {was}", out)
+        self.assertEqual([x for x in out.splitlines() if x.startswith("BOTH")], ["BOTH: m1.py"])  # git merged it without a word
+        self.assertEqual(self.ran, ["true"])
+        self.commit("wo-2", {"m4.py": "VALUE = 1  # c\n"}, self.git("rev-parse", "feat/x"))
+        self.assertIn("RESULT: PASS", self.go("LAST", orders=(2,)))
+        self.assertEqual(sorted(self.names_run()), ["test_m1", "test_m4"])
+        out = self.onto(self.commit("main", {"m5.py": "VALUE = 1  # d\n"}))
+        self.assertIn("BOTH: NIL", out)
+
+    def test_orders_move_too_and_a_chain_stays_a_chain(self):
+        one = self.commit("wo-1", {"m1.py": "VALUE = 1  # a\n"})
+        self.commit("wo-2", {"m2.py": "VALUE = 1  # b\n"}, one)
+        self.git("worktree", "add", "-q", str(self.tmp / "wo1"), "wo-1")
+        out = self.onto(self.commit("main", {"m5.py": "VALUE = 1  # d\n"}), orders=(1, 2))
+        self.assertIn("REBASE: DONE", out)
+        self.assertEqual(self.git("rev-list", "--count", f"{self.base}..wo-2"), "2")
+        self.assertEqual(self.git("rev-parse", "wo-2~1"), self.git("rev-parse", "wo-1"))
+        self.assertIn("RESULT: PASS", self.go(orders=(1, 2)))
+        self.assertEqual(self.names_run(), ["test_m1", "test_m2"])
+
+    def test_a_conflict_or_a_red_typecheck_puts_every_branch_back(self):
+        self.commit("wo-1", {"m1.py": "VALUE = 1  # a\n"})
+        self.go()
+        self.commit("wo-2", {"m2.py": "VALUE = 1  # b\n"}, self.git("rev-parse", "feat/x"))
+        tips = [self.git("rev-parse", b) for b in ("feat/x", "wo-2")]
+        new = self.commit("main", {"m2.py": "VALUE = 1  # c\n", "BAD": ""})
+        out = self.onto(new, orders=(2,))
+        self.assertIn("REBASE: AGENT | conflict in m2.py on wo-2", out)
+        self.assertIn(f"OLD-BASE: {self.base}  BASE: {new}", out)
+        self.config["commands"]["typecheck"] = "if [ -f BAD ] && grep -q '# a' m1.py; then echo 'm1.py:1: error: x'; false; fi"
+        self.assertIn("REBASE: SKIPPED (", self.onto(new))
+        self.assertEqual([self.git("rev-parse", b) for b in ("feat/x", "wo-2")], tips)
+        self.assertEqual(sh("git", "-C", str(self.wt), "symbolic-ref", "--short", "HEAD"), "feat/x")
+        self.assertEqual(sh("git", "-C", str(self.wt), "status", "--porcelain"), "")
+        self.assertFalse((self.d / "base-moves.jsonl").exists())
+
+    def test_a_branch_below_that_was_rewritten_gives_none_of_its_commits(self):
+        low = self.commit("low", {"m1.py": "VALUE = 1  # low\n"})
+        self.commit("feat/x", {"m2.py": "VALUE = 1  # up\n"}, low)
+        self.git("branch", "-f", "low", self.base)
+        new = self.commit("low", {"m1.py": "VALUE = 1  # amended\n"})
+        self.base = low
+        self.assertIn("BOTH: NIL", self.onto(new))
+        self.assertEqual(self.git("rev-list", "--count", f"{new}..feat/x"), "1")
+
+
 class Real(unittest.TestCase):
     def test_end_to_end_with_the_real_config_and_runner(self):
         b = Bench()
@@ -370,11 +431,21 @@ class Real(unittest.TestCase):
         env = {k: v for k, v in os.environ.items() if not k.startswith("TEMPO_")}
         env.update(IDS, TEMPO_CACHE=str(b.tmp / "cache"), TEMPO_LOCK_DIR=str(b.tmp / "locks"), TEMPO_HEAVY_MAX_LOAD="0")
         cfg = SCRIPTS.parents[1] / "config" / "scripts" / "tempo_config.py"
-        r = subprocess.run([sys.executable, str(SCRIPTS / "tempo_integrate.py"), str(b.d), "--kind", "LAST", "--cfg", f"{shlex.quote(sys.executable)} {shlex.quote(str(cfg))}",
+        integrate = lambda kind: subprocess.run([sys.executable, str(SCRIPTS / "tempo_integrate.py"), str(b.d), "--kind", kind, "--cfg", f"{shlex.quote(sys.executable)} {shlex.quote(str(cfg))}",
                             "--repo", str(b.repo), "--worktree", str(b.wt), "--task-branch", "feat/x", "--base", b.base, "--base-branch", "main",
                             "--order", "WO-01=wo-1"], capture_output=True, text=True, env=env, cwd=b.repo)
+        r = integrate("LAST")
         self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
         self.assertIn("RETURNED: WO-01 (test_m1.py)", r.stdout)
+        # the builder fixes it and runs the test on that commit: the integrate of the same commit does not (#357)
+        with mock.patch.dict(os.environ, IDS):
+            b.commit("wo-1", {"m1.py": "VALUE = 1  # a\n"})
+        built = b.tmp / "T-1-wo-01"
+        b.git("worktree", "add", "-q", str(built), "wo-1")
+        subprocess.run([sys.executable, str(SCRIPTS / "tempo_run.py"), "--task", str(b.d), "--in", str(built), "--", f"{UNIT} test_m1"], env=env, check=True, capture_output=True)
+        r = integrate("FIX")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertRegex((b.d / "integration.md").read_text(), rf"test_m1`: exit 0, run \S+, TREE \w+ clean AT {re.escape(built.as_posix())}")
         self.assertFalse(b.wt.with_name(f"{b.repo.name}-T-1-base").exists())
 
 

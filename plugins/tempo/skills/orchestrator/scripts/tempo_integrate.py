@@ -5,10 +5,11 @@
         --base SHA --base-branch NAME [--start REF] [--fix-path P ...] [--order WO-NN=<branch> ...] [--critical]
         [--repro FILE] [--extra CMD ...] [--docs CMD --home H --adr FOLDER ...] [--message TEMPLATE]
         [--commit-arg X ...] [--merge-only]
+  tempo_integrate.py <task dir> --kind REBASE --onto REF [the same options; --order: the orders not merged yet]
 
   --base        the task's base commit; in a stack, the head of the PR below
   --start       where to create the task branch when it does not exist (default --base; bug flow: the repro branch)
-  --fix-path    a FIX after a REBASE or UPDATE: the files of the round's own fix commits
+  --fix-path    a FIX: test these files instead of what is new
   --order       the orders this integrate takes in, in dependency order; none after a rebase of the task branch, which
                 holds them (their old branches would bring the old commits back)
   --critical    the state shows Critical: critical targets run too, scoped
@@ -20,7 +21,8 @@
 
 It merges each order in the integration worktree (made and set up when missing), drops a keep-out path one brought in,
 settles the ADRs, and runs every command through tempo_run.py there. What it tests starts at the last green commit: the
-head of the last report, when that is an ancestor, else --base. The commands, each once:
+head of the last report, when that is an ancestor; after a rebase that <task dir>/base-moves.jsonl records, that head's
+copy on the new base, plus the files the task and the base both changed; else --base. The commands, each once:
   tests       those tempo_affected.py selects: named in a §5 (WAVE and LAST), the reproduction, changed, matching by
               name, importing a changed file, tests.always, tests.when; after a FAIL also what failed then
               A tests.slow file runs by the §5 lines that filter it, and whole once at LAST
@@ -28,6 +30,8 @@ head of the last report, when that is an ancestor, else --base. The commands, ea
               toolchain or build file changed (`tempo_config.py bars`)
   targets     the scoped lines of `<cfg> targets`, and --extra at LAST
 No whole folder, package or suite runs: a §5 line, --extra or setting that asks for one is REFUSED and named.
+A command that already passed on this very commit, in a builder's worktree too, is not run again: tempo_run.py prints
+its result (REUSED), and the report cites that run.
 A failing test is run again alone, then on the base commit in <task>-base (tempo_baseline.py keeps the result): it is
 FLAKY, FAILS ON BASE (neither stops the task), or a failure returned to the order that owns it.
 integration.md (integration-docs-<n>.md for a FIX with no code) is checked with check_doc.py. Prints
@@ -42,6 +46,17 @@ The reasons: a merge conflict, a dirty or half-merged worktree, a folder in its 
 ADRs with one number, a red run on the base commit that names no failure, a failure that several orders may own, a
 command that cannot start (a test command only when none could), or no command to run. It never resolves a conflict and
 never skips a test unsaid. Orders already merged then stay merged. Exit 2: usage.
+
+--kind REBASE moves the task branch from --base onto --onto (`origin/<branch>` is fetched first), then each --order
+branch onto it, in the worktrees they are checked out in. It settles the ADRs and runs the typecheck (else the build) of
+the packages the task changes. Prints
+  REBASE: DONE  HEAD: <hash>  FROM: <old head>  BASE: <the commit --onto names>      exit 0
+  BOTH: <path>[  DOC] | BOTH: NIL    the files the task and the base both changed: what a retest covers (tempo_base.py moved)
+  ORDER: WO-NN <old tip>..<new tip>, RENUMBERED, ADR-REF, NOTE: lines
+  REBASE: SKIPPED (<command> fails after rebase, run <id>)      exit 1
+  REBASE: AGENT | <reason>      exit 3: a conflict, or a dirty worktree; then, once they are known,
+  OLD-BASE: <commit the task's own commits start after>  BASE: <new base>
+After SKIPPED and AGENT every branch is back where it was.
 Standard library only.
 """
 import argparse
@@ -59,6 +74,7 @@ if __name__ == "__main__":  # on a fixed Python, before anything else
     import tempo_python  # noqa: E402
     tempo_python.switch(required=not tempo_python.helps())
 import tempo_affected as ta  # noqa: E402
+import tempo_base  # noqa: E402
 import tempo_baseline  # noqa: E402
 import tempo_os  # noqa: E402
 import tempo_state  # noqa: E402
@@ -87,6 +103,11 @@ def git(wt, *args, ok=False):
     if r.returncode and not ok:
         raise Agent(f"git {args[0]}: {(r.stderr.strip() or 'failed').splitlines()[-1]}")
     return None if r.returncode else r.stdout.strip()
+
+
+def holds(repo, head, commit):
+    """Whether head's history holds the commit. A commit git no longer knows is not held."""
+    return git(repo, "merge-base", "--is-ancestor", commit, head, ok=True) is not None
 
 
 def own_tree(path):
@@ -191,6 +212,7 @@ class Integrate:
         self.done = {}  # command -> exit code
         self.asked = set()  # the commands of every order's §5
         self._base = None
+        self.bases = ""  # REBASE: the old and the new base, for the agent
 
     # ---------- commands ----------
 
@@ -204,19 +226,22 @@ class Integrate:
         commands = self.config.get("commands") or {}
         return (commands.get("test_local") if name == "test_one" else None) or commands.get(name)
 
-    def execute(self, cmd, where=None, heavy=False):
-        """One command through tempo_run.py, which adds the config's env. A kill from outside is run again once."""
+    def execute(self, cmd, where=None, heavy=False, again=False):
+        """One command through tempo_run.py, which adds the config's env. A kill from outside is run again once.
+        again: run it even when it passed on this commit before."""
         where = where or self.wt
         for _ in (1, 2):
             r = subprocess.run([sys.executable, str(HERE / "tempo_run.py"), "--task", str(self.d), "--in", str(where), *(["--heavy"] if heavy else []),
-                                "--max", "0", "--", cmd], capture_output=True, text=True, encoding="utf-8", stdin=subprocess.DEVNULL)
-            if not r.stdout.startswith("KILLED:"):
+                                *(["--again"] if again else []), "--max", "0", "--", cmd], capture_output=True, text=True, encoding="utf-8", stdin=subprocess.DEVNULL)
+            joined = re.search(r"^JOINED: ", r.stdout, re.M)  # someone may stop a run this one only waited on
+            if not r.stdout.startswith("KILLED:") and not (joined and re.search(r"^(?:KILLED:|RUN: .* STOPPED by )", r.stdout, re.M)):
                 break
         else:
             raise Agent(f"killed twice from outside: {cmd}")
         tree = re.search(r"^TREE: (\S+) (clean|dirty)\s+AT: (.+)$", r.stdout, re.M)
         log = re.search(r"^RUN: .*LOG: (.+)$", r.stdout, re.M)
-        if not tree or not log or Path(tree.group(3)).resolve() != Path(where).resolve():
+        reused = re.search(r"^REUSED: ", r.stdout, re.M)  # it passed on this commit, maybe in a builder's worktree
+        if not tree or not log or (not reused and Path(tree.group(3)).resolve() != Path(where).resolve()):
             raise Agent(f"no TREE line for the worktree: {cmd}")
         text = Path(log.group(1)).read_text(encoding="utf-8", errors="replace") if r.returncode else ""
         return SimpleNamespace(code=r.returncode, id=Path(log.group(1)).parent.name, text=text,
@@ -247,7 +272,7 @@ class Integrate:
             units = [(self.aimed([t]), [t]) for t in tests]
         broken, seen = False, False
         for unit, mine in units:
-            alone = first if kind in ("check", "build") else self.execute(unit)  # a check gives the same answer twice
+            alone = first if kind in ("check", "build") else self.execute(unit, again=True)  # a check gives the same answer twice
             if alone.code == 0:
                 continue
             seen, what = True, ", ".join(mine) or unit
@@ -366,21 +391,7 @@ class Integrate:
             self.merged.append((name, order, tip))
         if git(a.repo, "merge-base", "--is-ancestor", a.base, start, ok=True) is None:
             raise Agent(f"{a.task_branch} does not hold the base {a.base}")
-        fresh = not self.wt.exists() or (self.wt.is_dir() and not any(self.wt.iterdir()))
-        if not fresh:
-            if not own_tree(self.wt):
-                raise Agent(f"{self.wt} is a folder, not a worktree: move it away, never run git in it")
-            if git(self.wt, "status", "--porcelain", "--untracked-files=no"):
-                raise Agent("the integration worktree has uncommitted changes")
-            for name in ("rebase-merge", "rebase-apply", "MERGE_HEAD"):
-                if Path(self.wt, git(self.wt, "rev-parse", "--git-path", name)).exists():
-                    raise Agent(f"the integration worktree holds an unfinished {name}")
-        if not at:
-            git(a.repo, "branch", a.task_branch, start)
-        if fresh:
-            git(a.repo, "worktree", "add", "-q", str(self.wt), a.task_branch)
-        elif git(self.wt, "symbolic-ref", "-q", "HEAD", ok=True) != branch:
-            git(self.wt, "checkout", "-q", a.task_branch)
+        fresh = self.ready(branch, at, start)
         for name, order, tip in self.merged:
             if git(self.wt, "merge-base", "--is-ancestor", tip, "HEAD", ok=True) is not None:
                 continue
@@ -400,6 +411,116 @@ class Integrate:
         self.settle_adrs()
         self.head = git(self.wt, "rev-parse", "HEAD")
         return fresh
+
+    def ready(self, branch, at, start):
+        """The integration worktree, clean and on the task branch, made when missing. True when it was made."""
+        a = self.a
+        fresh = not self.wt.exists() or (self.wt.is_dir() and not any(self.wt.iterdir()))
+        if not fresh:
+            if not own_tree(self.wt):
+                raise Agent(f"{self.wt} is a folder, not a worktree: move it away, never run git in it")
+            if git(self.wt, "status", "--porcelain", "--untracked-files=no"):
+                raise Agent("the integration worktree has uncommitted changes")
+            for name in ("rebase-merge", "rebase-apply", "MERGE_HEAD"):
+                if Path(self.wt, git(self.wt, "rev-parse", "--git-path", name)).exists():
+                    raise Agent(f"the integration worktree holds an unfinished {name}")
+        if not at:
+            git(a.repo, "branch", a.task_branch, start)
+        if fresh:
+            git(a.repo, "worktree", "add", "-q", str(self.wt), a.task_branch)
+        elif git(self.wt, "symbolic-ref", "-q", "HEAD", ok=True) != branch:
+            git(self.wt, "checkout", "-q", a.task_branch)
+        return fresh
+
+    def replay(self, tree, onto, old, branch):
+        """The branch's commits after `old`, on top of onto. Merge commits drop out: the history becomes one line."""
+        r = subprocess.run(["git", "-C", str(tree), "-c", "rebase.updateRefs=false", "-c", "rebase.autoStash=false", "-c", "core.quotePath=false",
+                            "rebase", "-q", "--no-rebase-merges", "--onto", onto, old, branch], capture_output=True, text=True, encoding="utf-8",
+                           errors="replace", stdin=subprocess.DEVNULL)
+        if r.returncode:
+            paths = git(tree, "diff", "--name-only", "--diff-filter=U", ok=True) or ""
+            raise Agent(f"conflict in {', '.join(paths.split())} on {branch}" if paths
+                        else f"cannot rebase {branch}: {((r.stderr or r.stdout).strip() or 'failed').splitlines()[-1]}")
+
+    def put_back(self, moved):
+        """Every branch a rebase touched, at its old tip again, the task branch last: the worktree ends on it."""
+        lost = []
+        for tree, branch, tip in reversed(moved):
+            if any(Path(tree, git(tree, "rev-parse", "--git-path", n)).exists() for n in ("rebase-merge", "rebase-apply")):
+                git(tree, "rebase", "--abort", ok=True)
+            git(tree, "checkout", "-q", branch, ok=True)
+            if git(tree, "symbolic-ref", "-q", "HEAD", ok=True) == f"refs/heads/{branch}":  # never reset another branch
+                git(tree, "reset", "-q", "--hard", tip, ok=True)
+            if git(tree, "rev-parse", f"refs/heads/{branch}") != tip:
+                lost.append(f"{branch} to {tip}")
+        if lost:
+            raise Agent(f"could not put back {', '.join(lost)}: do that first")
+
+    def rebase(self):
+        a = self.a
+        self.config = json.loads(self.cfg("resolve", "--format", "json"))["config"]
+        remote, _, name = a.onto.partition("/")
+        if name and remote in git(a.repo, "remote").split():
+            git(a.repo, "fetch", "-q", remote, f"+refs/heads/{name}:refs/remotes/{remote}/{name}")
+        onto = git(a.repo, "rev-parse", f"{a.onto}^{{commit}}")
+        self.merged, orders = [], []
+        trees = {ref: Path(path) for path, ref, _ in tempo_base.worktrees(a.repo) if ref}
+        for spec in a.order:
+            wo, _, order = spec.partition("=")
+            tip = git(a.repo, "rev-parse", "-q", "--verify", f"refs/heads/{order}", ok=True)
+            if not tip:
+                raise Agent(f"no branch {order}")
+            tree = trees.get(f"refs/heads/{order}", self.wt)
+            if tree != self.wt and git(tree, "status", "--porcelain", "--untracked-files=no"):
+                raise Agent(f"{tree} has uncommitted changes")
+            orders.append((wo, order, tip, tree))
+        branch = f"refs/heads/{a.task_branch}"
+        at = git(a.repo, "rev-parse", "-q", "--verify", branch, ok=True)
+        if self.ready(branch, at, at or git(a.repo, "rev-parse", f"{a.start or a.base}^{{commit}}")):
+            self.setup(self.wt)  # the next integrate finds the worktree and does not prepare it
+        was = git(self.wt, "rev-parse", "HEAD")
+        old = tempo_base.fork(a.repo, a.base, was, onto)
+        self.bases = f"\nOLD-BASE: {old}  BASE: {onto}"
+        both = tempo_base.shared(a.repo, old, was, onto)
+        moved, tips = [(self.wt, a.task_branch, was)], []
+        try:
+            self.replay(self.wt, onto, old, a.task_branch)
+            a.base = onto
+            self.settle_adrs()
+            self.head = git(self.wt, "rev-parse", "HEAD")
+            if any(p.rpartition("/")[2] in ta.MANIFESTS for p in git(self.wt, "diff", "--name-only", was, self.head).splitlines()):
+                self.setup(self.wt)
+            self.files = set(ta.files_at(self.wt, self.head))
+            self.packages = ta.packages_in(self.files)
+            self.order_files = {"the rebase": set()}
+            code = [p for p in git(self.wt, "diff", "--name-only", "--no-renames", f"{onto}..{self.head}").splitlines() if not ta.no_code(self.config, [p])]
+            check = "typecheck" if self.command("typecheck") or self.command("typecheck_scoped") else "build"
+            for cmd, kind in self.check_lines([(check, "check" if check == "typecheck" else "build")], {ta.package_of(p, self.packages) for p in code}) if code else ():
+                self.run(cmd, kind=kind)
+                if self.returned:
+                    self.put_back(moved)
+                    print(f"REBASE: SKIPPED ({cmd} fails after rebase, run {self.returned[0][3]})")
+                    return 1
+            for wo, order, tip, tree in orders:
+                # one cut from another order's branch (a chain) goes onto that order's new tip, which holds its commits already
+                below = next(((o, n) for o, n in reversed(tips) if o != was and holds(a.repo, tip, o)), None)
+                start, target = below or (was if holds(a.repo, tip, was) else git(a.repo, "merge-base", was, tip), self.head)
+                moved.append((tree, order, tip))
+                self.replay(tree, target, start, order)
+                tips.append((tip, git(a.repo, "rev-parse", f"refs/heads/{order}")))
+            if git(self.wt, "symbolic-ref", "-q", "HEAD", ok=True) != branch:
+                git(self.wt, "checkout", "-q", a.task_branch)
+        except BaseException:
+            self.put_back(moved)
+            raise
+        finally:
+            self.drop_base_tree()
+        if self.head != was:
+            tempo_base.record(self.d, was, self.head, both)
+        print(f"REBASE: DONE  HEAD: {self.head}  FROM: {was}  BASE: {onto}")
+        print("\n".join(tempo_base.both_lines(both, self.config) + [f"ORDER: {wo} {tip}..{new}" for (wo, *_), (tip, new) in zip(orders, tips)]
+                        + self.edits + [f"NOTE: {n}" for n in self.notes]))
+        return 0
 
     def drop_kept_out(self):
         """A worktree.link or worktree.copy path an order committed leaves the branch again."""
@@ -488,9 +609,9 @@ class Integrate:
         final = a.kind == "LAST" and not (last and last.kind == "LAST")
         self.asked = {what for wo in self.d.glob("wo-*.md") for _, kind, what in ta.order_lines(self.order_text(wo.stem)) if kind in ("RUN", "SLOW")}
         lines = self.order_plan([n for n, _, _ in self.merged]) if a.kind != "FIX" else []
-        self.found = ta.affected(self.wt, self.since, self.head, paths=a.fix_path or None, config=self.config,
+        self.found = ta.affected(self.wt, self.since, self.head, paths=self.paths, config=self.config,
                                  orders=[t for _, tests, _ in lines for t in tests], repro=a.repro)
-        whole = self.found if self.since == a.base and not a.fix_path else ta.affected(self.wt, a.base, self.head, config=self.config, repro=a.repro)
+        whole = self.found if self.since == a.base and not self.paths else ta.affected(self.wt, a.base, self.head, config=self.config, repro=a.repro)
         self.notes += ta.notes({**whole, "missing": self.found["missing"]})
         want = [t["test"] for t in self.found["tests"]]
         related, again = self.command("test_related"), []
@@ -579,18 +700,32 @@ class Integrate:
         touched = {ta.package_of(p, self.packages) for p in code}
         if not code:
             return
-        cmds = list(self.done)
         wanted = [("typecheck", "check")] + ([("build", "build")] if ta.build_reason(self.config, paths) else []) + [("lint", "check")]
+        for cmd, kind in self.check_lines(wanted, touched, list(self.done)):
+            self.run(cmd, kind=kind)
+
+    def check_lines(self, wanted, touched, cmds=()):
+        """(command, kind) for each wanted config command, per package when it takes one, less what cmds ran already."""
         for name, kind in wanted:
             wide, scoped = self.command(name), self.command(f"{name}_scoped")
             if not wide and not scoped or covers([scoped, wide], cmds, touched):
                 continue
             template = wide if not scoped or (wide and "" in touched) else scoped
             if not {"{package}", "{module}"} & set(re.findall(r"\{\w+\}", template)):
-                self.run(template, kind=kind)
+                yield template, kind
                 continue
             for pkg in sorted(touched | (self.dependents(touched - {""}) if name != "lint" else set())):
-                self.run(fill(template, package=shlex.quote(pkg or "."), module=shlex.quote(pkg or ".")), kind=kind)
+                yield fill(template, package=shlex.quote(pkg or "."), module=shlex.quote(pkg or ".")), kind
+
+    def carried_on(self, head):
+        """The copy of an integrated head on the branch the recorded base moves left, and the paths to test for them:
+        what the task added before a move, and what it and the base both changed."""
+        paths = []
+        for m in tempo_base.moves(self.d):
+            if holds(self.wt, m["from"], head):
+                paths += [*git(self.wt, "diff", "--name-only", "--no-renames", f"{head}..{m['from']}").splitlines(), *m["both"]]
+                head = m["to"]
+        return head, paths
 
     def targets(self, paths, last):
         """The scoped lines of the platform targets. At LAST a run: final or critical one gets the task's whole diff."""
@@ -614,11 +749,14 @@ class Integrate:
         fresh = self.take_in()
         report = self.d / "integration.md"
         last = last_report(report.read_text(encoding="utf-8", errors="replace")) if report.exists() else None
-        if last and (git(self.wt, "merge-base", "--is-ancestor", last.head, self.head, ok=True) is None or
-                     git(self.wt, "merge-base", "--is-ancestor", a.base, last.head, ok=True) is None):
-            last = None  # a rebase left it behind: the whole task diff is new on this base
-        self.since = last.head if last else git(self.wt, "rev-parse", f"{a.base}^{{commit}}")
-        moved = git(self.wt, "diff", "--name-only", "--no-renames", f"{self.since}..{self.head}").splitlines()
+        since, more = last.head if last else None, []
+        if last and not holds(self.wt, self.head, since):
+            since, more = self.carried_on(since)
+        if last and not (holds(self.wt, self.head, since) and holds(self.wt, since, a.base)):
+            last, more = None, []  # a rebase nobody recorded left it behind: the whole task diff is new on this base
+        self.since = since if last else git(self.wt, "rev-parse", f"{a.base}^{{commit}}")
+        moved = list(dict.fromkeys(git(self.wt, "diff", "--name-only", "--no-renames", f"{self.since}..{self.head}").splitlines() + more))
+        self.paths = a.fix_path or (moved if more else None)
         if fresh or any(p.rpartition("/")[2] in ta.MANIFESTS for p in moved):
             self.setup(self.wt)
         paths = a.fix_path or moved
@@ -705,7 +843,8 @@ def _main(argv):
     p.add_argument("dir")
     for name in ("--cfg", "--repo", "--worktree", "--task-branch", "--base", "--base-branch"):
         p.add_argument(name, required=True)
-    p.add_argument("--kind", required=True, choices=["WAVE", "LAST", "FIX"])
+    p.add_argument("--kind", required=True, choices=["WAVE", "LAST", "FIX", "REBASE"])
+    p.add_argument("--onto")
     p.add_argument("--start")
     for name in ("--fix-path", "--order", "--adr", "--extra", "--repro", "--commit-arg", "--place"):
         p.add_argument(name, action="append", default=[])
@@ -717,15 +856,18 @@ def _main(argv):
     a = p.parse_args(argv)
     if any(not re.fullmatch(r"WO-\d+=\S+", x) for x in a.order):
         p.error("--order takes WO-NN=<branch>")
+    if (a.kind == "REBASE") != bool(a.onto):
+        p.error("--kind REBASE and --onto go together")
     if any(not re.fullmatch(r".+=(WO-\d+|BASE)", x) for x in a.place):
         p.error("--place takes '<test or command>=WO-NN' or '=BASE'")
     if not tempo_state.is_task(a.dir):
         p.error(f"{a.dir} is not a task folder")
     tempo_state.read(a.dir)  # is_task is true for a folder that is not imported: reading it ends the command
+    it = Integrate(a)
     try:
-        return Integrate(a).go()
-    except (Agent, ta.Fail) as e:
-        print(f"INTEGRATE: AGENT | {e}")
+        return it.rebase() if a.onto else it.go()
+    except (Agent, ta.Fail, RuntimeError) as e:  # RuntimeError: git, in tempo_base.py
+        print(f"{'REBASE' if a.onto else 'INTEGRATE'}: AGENT | {e}{it.bases}")
         return 3
 
 

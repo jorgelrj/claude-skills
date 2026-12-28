@@ -22,19 +22,35 @@ remote ref the branch is.
 It also reports where the repo's own checkout stands, because scouts read files
 from it: CHECKOUT says whether that working tree is the base head.
 
+Two more commands serve a task branch that moved onto a newer base (orchestrator 3.9 and 3.12.1), however it moved.
+`moved` lists the files a retest covers: those both sides changed. The task's side is <old base>..<from>, the base's is
+<old base>..<base>; the old base is the recorded --old-base, or where the two meet when that is newer. It also writes the
+move into <task>/base-moves.jsonl, from which the next integrate goes on. `carry` keeps the last QA PASS over a move that
+touched no criterion: it appends the move to <task>/stamp-moves.txt, which the audit and the QA comment follow.
+
 Usage: tempo_base.py sync --repo R --branch B [--remote NAME] [--offline] [--timeout SEC]
-Prints:
+       tempo_base.py moved --task DIR --repo R --from OLD_HEAD --to NEW_HEAD --base NEW_BASE [--old-base SHA]
+                           [--resolved PATH ...] [--cfg CMD]
+       tempo_base.py carry --task DIR --repo R --from OLD_HEAD --to HEAD --cfg CMD
+`moved` prints one `BOTH: <path>` line per file, with `  DOC` at its end when no build, lint or test reads it, or
+`BOTH: NIL`. --resolved: a file whose conflict was resolved by hand is always listed.
+`carry` prints `CARRY: OK <report> holds at <head>` (twice changes nothing), or `CARRY: NO | <why>` and exits 3: QA has to
+run. It refuses when QA did not pass, or code changed between the head QA saw and OLD_HEAD, or after the move.
+`sync` prints:
   BASE: OK <branch> <sha> (up to date | no remote | offline, ...)
   BASE: UPDATED <branch> <old>..<new> (<n> commits, ...)
   BASE: STOP <branch> <reason>
   CHECKOUT: BASE <path>                      the repo checkout is the base head
   CHECKOUT: OTHER <path> <branch|detached> <sha>   it is not: read the base elsewhere
   HEAD: <full sha>                           the base commit to record (not on STOP)
-Exit 0 OK or UPDATED, 2 STOP, 1 usage or unexpected git error.
+Exit 0 OK or UPDATED, 2 STOP, 3 CARRY: NO, 1 usage or unexpected git error.
 """
 import argparse
+import json
+import re
 import subprocess
 import sys
+from pathlib import Path
 
 if sys.platform == "win32":  # the console code page cannot carry every character a task or a hook holds
     for _s in (sys.stdin, sys.stdout, sys.stderr):
@@ -173,6 +189,126 @@ def sync(a):
     return 0
 
 
+# ---------- a task branch on a newer base ----------
+
+MOVES = "base-moves.jsonl"
+
+
+def ancestor(repo, a, b):
+    return git(repo, "merge-base", "--is-ancestor", a, b, check=False).returncode == 0
+
+
+def names(repo, a, b):
+    out = git(repo, "diff", "--name-only", "--no-renames", "-z", a, b).stdout
+    return [p for p in out.split("\0") if p]
+
+
+def fork(repo, recorded, head, base):
+    """Where the task's own commits start on head: its recorded base, unless head meets the new base later. The
+    recorded one matters in a stack: when the branch below was rewritten, the two meet before the task's first commit."""
+    meet = git(repo, "merge-base", head, base, check=False).stdout.strip()
+    old = rev(repo, recorded) if recorded else None
+    if old and ancestor(repo, old, head) and not (meet and ancestor(repo, old, meet)):
+        return old
+    if not meet:
+        raise RuntimeError(f"{head} and {base} share no commit")
+    return meet
+
+
+def shared(repo, old, head, base):
+    """The files both sides changed since `old`, a rename as both its names. Git may have merged them without a word."""
+    theirs = set(names(repo, old, base))
+    return [p for p in names(repo, old, head) if p in theirs]
+
+
+def both_lines(paths, config):
+    import tempo_affected as ta  # inside functions: `sync` needs none of it
+    return [f"BOTH: {p}{'  DOC' if ta.no_code(config, [p]) else ''}" for p in paths] or ["BOTH: NIL"]
+
+
+def record(task, old, new, both):
+    with open(Path(task) / MOVES, "a", encoding="utf-8", newline="\n") as f:
+        f.write(json.dumps({"from": old, "to": new, "both": both}) + "\n")
+
+
+def moves(task):
+    """The recorded moves of the task branch, oldest first; a line that cannot be read is left out."""
+    try:
+        lines = (Path(task) / MOVES).read_text(encoding="utf-8").splitlines()
+    except OSError:
+        return []
+    out = []
+    for line in lines:
+        try:
+            m = json.loads(line)
+            out.append({"from": str(m["from"]), "to": str(m["to"]), "both": [str(p) for p in m["both"]]})
+        except (ValueError, KeyError, TypeError):
+            continue
+    return out
+
+
+def commit(repo, ref):
+    found = rev(repo, ref)
+    if not found:
+        raise RuntimeError(f"{ref} is not a commit in {repo}")
+    return found
+
+
+def config_of(cfg, repo):
+    import tempo_os
+    r = subprocess.run([*tempo_os.split(cfg), "resolve", "--format", "json", "--repo", repo], capture_output=True, text=True, encoding="utf-8")
+    if r.returncode:
+        raise RuntimeError(f"config resolve: {(r.stderr.strip() or 'failed').splitlines()[-1]}")
+    return json.loads(r.stdout)["config"]
+
+
+def moved(a):
+    old, new, base = (commit(a.repo, r) for r in (a.old, a.new, a.base))
+    if not ancestor(a.repo, base, new):
+        raise RuntimeError(f"{a.new} does not hold the base {a.base}")
+    both = shared(a.repo, fork(a.repo, a.old_base, old, base), old, base)
+    both += [p for p in a.resolved if p not in both]
+    if old != new and {"from": old, "to": new, "both": both} not in moves(a.task):
+        record(a.task, old, new, both)
+    print("\n".join(both_lines(both, config_of(a.cfg, a.repo) if a.cfg else {})))
+    return 0
+
+
+def carry(a):
+    import tempo_affected as ta
+    import tempo_audit
+    import tempo_evidence
+
+    def no(why):
+        print(f"CARRY: NO | {why}")
+        return 3
+
+    task, old, new = Path(a.task), commit(a.repo, a.old), commit(a.repo, a.new)
+    qa = tempo_audit.newest(task, r"qa-r(\d+)\.md")
+    text = qa.read_text(encoding="utf-8") if qa else ""
+    if not re.match(r"[-*\s]*PASS\b", tempo_audit.section(text, 6)):
+        return no(f"{qa.name} is no PASS" if qa else "no qa-rN.md")
+    seen = tempo_audit.qa_head(text)
+    if not seen or not rev(a.repo, seen):
+        return no(f"{qa.name} names no head this repo knows")
+    config, file = config_of(a.cfg, a.repo), task / "stamp-moves.txt"
+    docs = lambda x, y: ta.no_code(config, paths) if (paths := names(a.repo, x, y)) else True
+    at, tree = tempo_evidence.trail(a.repo, file, seen)[-1]
+    if tree != tempo_evidence.git_tree(a.repo, new):
+        step = next((m["to"] for m in reversed(moves(task)) if m["from"] == old and rev(a.repo, m["to"])), None)
+        if not step:
+            return no(f"no recorded move starts at {old[:12]}: run `moved` first")
+        if not docs(at, old):
+            return no(f"code changed between {at[:12]}, the last head {qa.name} covers, and {old[:12]}")
+        if not docs(step, new):
+            return no(f"code changed after the move, between {step[:12]} and {new[:12]}")
+        lines = [] if tree == tempo_evidence.git_tree(a.repo, old) else [f"{at} {old}"]
+        with open(file, "a", encoding="utf-8", newline="\n") as f:
+            f.write("\n".join([*lines, f"{old} {new}"]) + "\n")
+    print(f"CARRY: OK {qa.name} holds at {new}")
+    return 0
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = ap.add_subparsers(dest="cmd", required=True)
@@ -182,9 +318,19 @@ def main():
     s.add_argument("--remote")
     s.add_argument("--offline", action="store_true")
     s.add_argument("--timeout", type=int, default=90)
+    for name, run in (("moved", moved), ("carry", carry)):
+        s = sub.add_parser(name)
+        for flag, dest in (("--task", "task"), ("--repo", "repo"), ("--from", "old"), ("--to", "new")):
+            s.add_argument(flag, dest=dest, required=True)
+        s.add_argument("--cfg", required=name == "carry")
+        s.set_defaults(run=run)
+        if name == "moved":
+            s.add_argument("--base", required=True)
+            s.add_argument("--old-base")
+            s.add_argument("--resolved", nargs="+", action="extend", default=[])
     a = ap.parse_args()
     try:
-        return sync(a)
+        return getattr(a, "run", sync)(a)
     except (RuntimeError, subprocess.TimeoutExpired) as e:
         print(f"error: {e}", file=sys.stderr)
         return 1

@@ -146,6 +146,11 @@ class Audit(unittest.TestCase):
         self.qa(head=self.base)
         self.assertIn("UNCLEAR | the tree moved", self.audit()["3"])
 
+    def test_a_recorded_base_update_keeps_the_qa_pass(self):
+        self.qa(head=self.base)
+        (self.d / "stamp-moves.txt").write_text(f"{self.base} {self.head}\n")
+        self.assertIn("PASS | qa-r1.md PASS, and only base updates", self.audit()["3"])
+
     def test_a_criterion_with_no_result_is_unclear(self):
         p = self.d / "wo-01.md"
         p.write_text(p.read_text().replace("\n## 3", "- [AC-3] WHEN e, the system shall f. Test: t. Live: API /z\n\n## 3"))
