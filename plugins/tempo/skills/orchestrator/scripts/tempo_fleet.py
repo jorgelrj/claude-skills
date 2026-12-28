@@ -189,6 +189,7 @@ PROBED = SLOT - {"RELAUNCH"}  # the stored statuses whose worker should be runni
 NEEDS_YOU = {"WAITING", "BLOCKED", "STALLED"}
 TASK_ENDED = {"DONE", "FAILED", "ABORTED", "DROPPED"}
 NO_FOLDER = "run ended with no task folder"  # the reason's start; tempo_campaign.py mirrors it
+STOPPED = "stopped by you"  # the start of a stopped worker's reason; `;` and what may be left open follow
 LEDGER_HEAD = "ended\tkey\ttask\trepo\tflow\tlane\tbackend\tstatus\tminutes\tturns\tusd\tlimits\tdenied\tpr\n"
 DEFAULTS = {"backend": "auto", "permission_mode": "bypassPermissions", "models": {}, "effort": {}, "keep_plugins": [],
             "chain_status_line": True, "ci_detach": True, "limit_retries": 4, "limit_max_hours": 6, "limit_wait_minutes": 15, "on_limit": None,
@@ -210,6 +211,7 @@ PARK_GRACE = 120.0  # idle seconds before the session of a worker parked on its 
 ANSWER_GRACE = 120.0  # idle seconds after an answer before a question that is still open is reported again
 LEDGER_MAX = 600  # how long a supervisor repeats a ledger row the store refuses
 SENDING_MAX = 300.0  # seconds a `sending` mark holds: longer than wake's probe and send can take
+LAUNCH_WAIT_S = 15.0  # how long `stop` lets the live supervisor record the session it is starting
 TMUX_DIALOG_RE = re.compile(r"(?im)^\W*\d+\. (?:yes|no)\b|esc to cancel|enter to confirm")
 DONE_GRACE = 60.0  # seconds an idle session that was resumed on a DONE task gets before it counts as DONE again
 # §7 Next action of a task that only waits on its PRs' CI (orchestrator 3.12.1 step 1, 1.1, and a workspace parent's
@@ -4206,6 +4208,53 @@ def cmd_resume(a):
     return 0
 
 
+def close_session(rec):
+    """End the session of a stopped worker, then look whether it is gone: what the STOP line adds, "" when nothing is
+    left open. `end` itself reads a backend that does not answer as nothing to end."""
+    b = backend_of(rec)
+    headless = isinstance(b, Headless)
+
+    def runs():
+        if headless:
+            return b.ours(rec, strict=True)
+        try:
+            info = b.info(rec, strict=True)
+        except NotOurs:  # another run's by now: this one's is gone
+            return False
+        return info is not None and info.get("state") in (None, "live")
+
+    try:
+        b.end(rec)
+        for _ in range(50):  # a kill may answer before the program is gone
+            if not runs():
+                return space_left(rec)
+            time.sleep(0.1)
+        why = "it is still open"
+    except NotOurs as e:
+        return f"; left the session alone: {e}"
+    except Unreachable as e:
+        why = e
+    how = f"kill process {rec.get('pid')}" if headless else f"{b.attach(rec)}, then exit"
+    return f"; could not end the session, it may still run: {why}; end it yourself ({how})"
+
+
+def space_left(rec):
+    """What the STOP line adds when the Herdr space the fleet opened for the worker is still there."""
+    if not rec.get("space"):
+        return ""
+    name = rec.get("name") or rec["space"]
+    for _ in range(10):  # the window may still be closing it
+        spaces = herdr_spaces()
+        if spaces is None:
+            return f'; the Herdr spaces could not be listed: its space "{name}" may still be open'
+        if rec["space"] not in spaces:
+            return ""
+        if set(spaces[rec["space"]][1]) - {rec.get("terminal")}:
+            return f'; its Herdr space "{name}" stays open: it holds another terminal'
+        time.sleep(0.1)
+    return f'; its Herdr space "{name}" is still open'
+
+
 def close_failed_session(rec):
     """`stop` of a worker that failed with no task folder: close its session if it is still open, or the space the fleet
     made for it if only that is left. Nothing of the record changes. Returns what the STOP line adds."""
@@ -4215,16 +4264,73 @@ def close_failed_session(rec):
         if info is None:  # its terminal is gone: the space may still be open, and a new launch would open a second one
             if not (rec.get("space") and space_holds_only(rec["space"], rec["terminal"])):
                 return ""
-            b.end(rec)
-            return "; closed its space"
+            return close_session(rec) or "; closed its space"
         if info.get("state", "live") != "live":
             return ""
-        b.end(rec)
     except NotOurs as e:
         return f"; left the session alone: {e}"
     except Unreachable as e:
         return f"; could not end the session, it may still run: {e}; end it yourself ({b.attach(rec)}, then exit)"
-    return "; closed its session"
+    return close_session(rec) or "; closed its session"
+
+
+def open_failed_session(rec):
+    """`stop` of a worker that failed with a task folder leaves its session open for you: the STOP line says so."""
+    b = backend_of(rec)
+    try:
+        info = b.info(rec, strict=True)
+    except NotOurs:
+        return ""
+    except Unreachable as e:
+        return f"; its session may still be open: {e}; look with {b.attach(rec)}"
+    return f"; its session is left open: {b.attach(rec)}" if info and info.get("state", "live") == "live" else ""
+
+
+def not_found(rec, kind, got, at=None):
+    """What the STOP line adds when the session of an unrecorded run (started `at`) was not found."""
+    why = f"{got}; " if kind == "unknown" else ""
+    said = may_run(at) if at else "a session may still run"
+    return f"; {said}: {why}look with {backend_of(rec).look_command(rec)}; `stop {rec['key']}` looks again"
+
+
+def look_again(rec):
+    """`stop` again of a worker whose stop could not close everything: look for the session of that run once more and
+    end it. The reason then says what is still open. Returns what the STOP line adds."""
+    known = rec.get("terminal") or rec.get("pid")
+    kind, got = "found", {}
+    if not known or rec["backend"] == "headless":  # a pid may be another process's by now
+        kind, got = backend_of(rec).look(rec)
+    if kind == "found":
+        note = close_session(rec if known else {**rec, **got})
+        said = note or "; its session is closed"
+    elif kind == "none" and (known or now() - (rec.get("ended") or 0) >= SENDING_MAX):
+        # an unrecorded run's: until then the backend's own program may still open it
+        note, said = "", "; no session of its run was found"
+    else:
+        note = said = not_found(rec, kind, got)
+    task = re.search(r"; (?:its task could not be read|tempo_state set failed).*", rec["reason"], re.S)
+    update_if(rec["key"], {"ABORTED"}, reason=STOPPED + note + (task.group() if task else ""))
+    return said
+
+
+def await_launch(rec):
+    """The worker's live supervisor is starting a session right now: give it LAUNCH_WAIT_S to record it, so that the
+    session can be ended. A mark that another supervisor or a failed launch left has nobody to wait for."""
+    pid, until = rec.get("supervisor_pid"), now() + LAUNCH_WAIT_S
+    judged = False
+    while now() < until:
+        mark = rec.get("launching") or {}
+        if mark.get("step") != "run" or mark.get("failed") or not pid or mark.get("supervisor") != pid:
+            break
+        judged = judged or sup_judged(rec) is True
+        if not judged or not tempo_os.alive(pid):
+            break
+        time.sleep(0.1)
+        try:
+            rec = load(rec["key"]) or rec
+        except tempo_os.Unreadable:
+            break
+    return rec
 
 
 def stop_one(key):
@@ -4237,9 +4343,13 @@ def stop_one(key):
         if (failed_no_folder(rec)
                 and rec.get("backend") in ("hc", "tmux") and rec.get("terminal")):
             note = close_failed_session(rec)
+        elif rec["status"] == "FAILED" and rec.get("backend") in ("hc", "tmux") and rec.get("terminal"):
+            note = open_failed_session(rec)
+        elif rec["status"] == "ABORTED" and str(rec.get("reason") or "").startswith(STOPPED + ";") and rec.get("run_id"):
+            note = look_again(rec)
         print(f"STOP: {key} already {rec['status']}{note}")
         return 0
-    rec = update(key, stop=True) or rec
+    rec = await_launch(update(key, stop=True) or rec)
     if sup_judged(rec):  # never a pid that cannot be told to be it
         tempo_os.kill(rec["supervisor_pid"], group=True)
         for _ in range(50):
@@ -4260,16 +4370,9 @@ def stop_one(key):
         if kind == "found":
             rec = {**rec, **got}
         else:
-            note += (f"; a session started at {hhmm(mark['at'])} may still run: look with "
-                     f"{backend_of(rec).look_command(rec)}")
+            note += not_found(rec, kind, got, mark["at"])
     if rec.get("terminal") or rec.get("pid"):
-        try:
-            backend_of(rec).end(rec)
-        except NotOurs as e:
-            note += f"; left the session alone: {e}"
-        except Unreachable as e:
-            note += (f"; could not end the session, it may still run: {e}; end it yourself "
-                    f"({backend_of(rec).attach(rec)}, then exit)")
+        note += close_session(rec)
     st, unread = _state_or_why(rec)
     if unread:  # the stop is recorded all the same
         note += f"; its task could not be read, so it is not marked ABORTED: {unread}"
@@ -4279,7 +4382,7 @@ def stop_one(key):
         if r.returncode != 0:
             note += f"; tempo_state set failed: {(r.stderr or r.stdout).strip()[:200]}"
     rec = end_run(rec)
-    rec = update(key, status="ABORTED", reason="stopped by you" + note, ended=now(), stop=None, launching=None,
+    rec = update(key, status="ABORTED", reason=STOPPED + note, ended=now(), stop=None, launching=None,
                  sending=None, supervisor_pid=None, supervisor_start=None) or rec
     ledger(rec, "ABORTED")
     log(key, "stopped" + note)
@@ -4307,13 +4410,15 @@ def cmd_unclaim(a):
 def cmd_stop(a):
     if a.all:
         rc, bad = 0, []
-        for r in records(bad):
-            if r["status"] not in ENDED:
-                try:
-                    rc |= stop_one(r["key"])
-                except tempo_os.Unreadable as e:  # its record cannot be read or written: the others are still stopped
-                    print(f"tempo_fleet: {e}", file=sys.stderr)
-                    rc = 1
+        live = [r for r in records(bad) if r["status"] not in ENDED]
+        if not live and not bad:
+            print("STOP: no worker is live")
+        for r in live:
+            try:
+                rc |= stop_one(r["key"])
+            except tempo_os.Unreadable as e:  # its record cannot be read or written: the others are still stopped
+                print(f"tempo_fleet: {e}", file=sys.stderr)
+                rc = 1
         for key, why in bad:
             print(unreadable_line(key, why), file=sys.stderr)
             rc = 1

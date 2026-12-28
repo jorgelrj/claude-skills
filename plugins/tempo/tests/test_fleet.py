@@ -947,7 +947,7 @@ class FakeBackend:
         return {"alive": True, "status": "working"}
 
     def info(self, rec, strict=False):
-        return {"state": "live"}
+        return None if rec.get("terminal") in self.ended else {"state": "live"}
 
     def read(self, rec, lines=40, strict=False):
         return ""
@@ -1527,7 +1527,7 @@ class LaunchMark(Faked):
             tempo_fleet.stop_one("K-1")
         rec = tempo_fleet.load("K-1")
         self.assertEqual((rec["status"], rec["launching"]), ("ABORTED", None))
-        self.assertIn("may still run: look with look-it-up", rec["reason"])
+        self.assertIn("may still run: no answer; look with look-it-up", rec["reason"])
 
     def test_stop_ends_the_session_it_finds(self):
         self.record(status="STARTING", launching=self.mark(), terminal=None)
@@ -1536,6 +1536,46 @@ class LaunchMark(Faked):
             tempo_fleet.stop_one("K-1")
         self.assertEqual(FakeBackend.ended, ["t5"])
         self.assertNotIn("may still run", tempo_fleet.load("K-1")["reason"])
+
+    def stop(self):
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            self.assertEqual(tempo_fleet.stop_one("K-1"), 0)
+        return out.getvalue().strip()
+
+    def test_a_second_stop_looks_again(self):
+        self.record(status="STARTING", launching=self.mark(), terminal=None)
+        self.assertIn("ABORTED; a session started at", self.stop())
+        self.assertIn("may still run", self.stop())  # too soon to say that none runs
+        FakeBackend.found = ("found", {"terminal": "t5", "name": "n"})
+        self.assertEqual(self.stop(), "STOP: K-1 already ABORTED; its session is closed")
+        self.assertEqual((FakeBackend.ended, tempo_fleet.load("K-1")["reason"]), (["t5"], "stopped by you"))
+        self.assertEqual(self.stop(), "STOP: K-1 already ABORTED")
+        self.record(status="ABORTED", reason="stopped by you; a session may still run", ended=time.time() - 400)
+        FakeBackend.found = ("none", None)
+        self.assertEqual(self.stop(), "STOP: K-1 already ABORTED; no session of its run was found")
+
+    def test_stop_waits_only_for_the_launch_of_the_live_supervisor(self):
+        me = os.getpid()
+        for case, more, waits in (("its own", {}, True), ("an earlier supervisor's", {"supervisor": 1}, False),
+                                  ("a failed one", {"failed": "launch failed: x"}, False)):
+            with self.subTest(case):
+                FakeBackend.reset()
+                self.record(status="STARTING", launching={**self.mark(), "supervisor": me, **more}, terminal=None,
+                            supervisor_pid=me)
+                over = []  # the supervisor recorded its launch and ended, or was killed
+
+                def sleep(s):
+                    over.append("waited")
+                    tempo_fleet.update("K-1", launching=None, terminal="t9")
+
+                with mock.patch.object(tempo_fleet, "sup_judged", lambda rec: not over), \
+                        mock.patch.object(tempo_fleet.tempo_os, "kill", lambda *a, **k: over.append("killed")), \
+                        mock.patch.object(tempo_fleet.tempo_os, "alive", lambda pid: not over), \
+                        mock.patch.object(tempo_fleet.time, "sleep", sleep):
+                    out = self.stop()
+                self.assertEqual((over, FakeBackend.ended, "may still run" in out),
+                                 (["waited"], ["t9"], False) if waits else (["killed"], [], True))
 
     def test_a_person_resumes_a_stalled_mark(self):
         self.record(status="STALLED", launching=self.mark(), terminal=None)
@@ -3316,7 +3356,8 @@ class NoTaskFolderStates(Base):
 
     def test_stop_leaves_the_session_of_any_other_failed_worker(self):
         self.worker(began="FAILED", fields={"reason": "tests fail"})
-        self.assertEqual(self.cli("stop", "K-1").strip(), "STOP: K-1 already FAILED")
+        self.assertEqual(self.cli("stop", "K-1").strip(),
+                         "STOP: K-1 already FAILED; its session is left open: hc attach t1")
         self.assertEqual(self.hc()["terms"]["t1"]["state"], "live")
 
 
@@ -3360,6 +3401,45 @@ class StoreBusy(Base):
 
 
 class Stop(Base):
+    def test_stop_names_what_it_could_not_close(self):
+        real = tempo_fleet.run
+
+        def answer(part, code=127, out=""):
+            """run(), with every call that matches `part` answered so."""
+            return lambda cmd, *a, **k: (subprocess.CompletedProcess(cmd, code, out, "timed out")
+                                         if re.search(part, " ".join(map(str, cmd))) else real(cmd, *a, **k))
+
+        child = subprocess.Popen([PY, "-c", "import time; time.sleep(60)", "sid"], start_new_session=True)
+        self.addCleanup(child.wait)
+        self.addCleanup(child.kill)
+        labels = {"tempo-fleet": "K-1", "tempo-fleet-run": "run1"}
+        tags = {"@tempo-fleet": "K-1", "@tempo-fleet-run": "run1"}
+        for case, backend, herdr, broken, want in (
+                ("kill fails", "hc", None, answer("^hc (kill|rm)", 1), "could not end the session, it may still run: it is still open"),
+                ("a garbled reply", "hc", None, answer("^hc get", 0, "?"), "gave a reply that is not JSON"),
+                ("tmux is silent", "tmux", None, answer("^tmux"), "tmux has-session K-1 did not answer"),
+                ("ps is silent", "headless", None, answer("^ps -o"), f"kill process {child.pid}"),
+                ("another tab", "hc", {"extra": ["t7"]}, real, 'space "tempo: K-1" stays open: it holds another terminal'),
+                ("no list of spaces", "hc", {}, answer("herdr-app ls"), "the Herdr spaces could not be listed"),
+                ("space.close fails", "hc", {}, answer("space.close"), 'its Herdr space "tempo: K-1" is still open')):
+            with self.subTest(case):
+                put(self.fake / "hc.json", json.dumps({"next": 9, "sent": [], "terms": {"t1": {
+                    "address": "t1", "labels": labels, "state": "live", "status": "idle", "turn": 1, "screen": ""}}}))
+                put(self.fake / "tmux.json", json.dumps({"sent": [], "sessions": {"K-1": {"opts": tags, "screen": ""}}}))
+                self.herdr_up(spaces={"sp1": {"name": "tempo: K-1", "terminal": "t1", **(herdr or {})}})
+                self.record(backend=backend, terminal={"hc": "t1", "tmux": "K-1"}.get(backend, str(child.pid)),
+                            pid=child.pid if backend == "headless" else None, name="tempo: K-1",
+                            space="sp1" if herdr is not None else None)
+                with mock.patch.object(tempo_fleet, "run", broken), mock.patch.object(tempo_fleet.time, "sleep"):
+                    out = self.fleet("stop", "K-1")
+                self.assertIn("STOP: K-1 ABORTED; ", out)
+                self.assertIn(want, out)
+                self.assertIn(want, tempo_fleet.load("K-1")["reason"])
+                if "extra" not in (herdr or {}) and backend != "headless":
+                    self.assertEqual(self.fleet("stop", "K-1").strip(),
+                                     "STOP: K-1 already ABORTED; its session is closed")
+        self.assertIn("STOP: no worker is live", self.fleet("stop", "--all"))
+
     def test_the_state_command_of_a_stop_starts_no_import(self):
         d = self.task("PD-8")
         self.record(key="PD-8", backend="headless", task="T-001", task_dir=str(d))
