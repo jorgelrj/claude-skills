@@ -639,3 +639,22 @@ for (const [name, record] of [
     expect(runs[0]).toEqual(['list', '--json', '--lite'])
   })
 }
+
+test('each answer of the main conversation ends with what waits, and nothing when nothing does', async ($, on) => {
+  const wait = { where: 'campaign c-1/A', what: 'question at SPEC', since: 1000, answer: '/tempo:campaign answer c-1 A <answer>' }
+  let items: unknown[] = [wait, wait]
+  let fails = ''
+  const clock = engine(on, [], [], true, () => ({ ...LIST, waiting: { items, unreadable: [] } }), [], {}, { fails: () => fails })
+  on('turn.complete', (_, e) => ({ text: e.answer }))
+  await $.session.start({ cwd: '/', surface: 'terminal', isInteractive: true })
+  await clock.settle()
+  const turn = { answer: 'Hello.', durationMs: 1, isAborted: false, turnId: 't', reason: 'answer' } as const
+  const line = 'waits on you: campaign c-1/A (0m): question at SPEC · /tempo:campaign answer c-1 A <answer> · +1 more: /tempo:waiting'
+  for (let i = 0; i < 3; i += 1) expect((await $.turn.complete(turn)).text).toBe(line) // still there some messages later
+  expect((await $.turn.complete({ ...turn, agentId: 'a1' })).text).toBe('Hello.')
+  items = []
+  expect((await $.turn.complete(turn)).text).toBe('Hello.')
+  fails = 'REFUSED: the store is damaged'
+  expect((await $.turn.complete(turn)).text).toBe('what waits on you could not be read: REFUSED: the store is damaged')
+  expect((await $.turn.complete(turn)).text).toBe('Hello.') // said once
+})
