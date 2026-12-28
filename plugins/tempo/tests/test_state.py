@@ -145,7 +145,7 @@ class Lock(Base):
 class Counters(Base):
     def test_a_qa_report_raises_the_counter_and_prints_the_limit_line(self):
         self.init("--qa-limit", "2")
-        self.state("set", "--stage", "QA")
+        state_seed.seed_task(self.d.parent, self.d.name, {**self.json(), "stage": "QA"})
         out = self.state("log", "QA", "qa-r1.md", "FAIL")
         self.assertEqual((self.json()["counters"]["qa"], out.count("\n")), (1, 1), out)
         out = self.state("log", "QA", "qa-r2.md", "FAIL")  # a FAIL at the limit: said, and still exit 0 (3.11)
@@ -314,7 +314,7 @@ class Overlap(Base):
         self.report("a" * 40)
         self.state("log", "INTEGRATE", "integration.md", "PASS", "--to", "REVIEW")
         self.assertNotIn("overlap", self.json())
-        self.state("log", "REVIEW", "findings-r1.md", "PASS", "--to", "QA")
+        self.state("log", "REVIEW", "findings-r1.md", "PASS")
         self.assertEqual(self.counters(), (1, False))
 
     def test_a_red_integrate_voids_the_round_and_counts_only_itself(self):
@@ -475,7 +475,6 @@ class Critical(Base):
         self.review_round(), self.review_round(), self.review_round()
         self.state("bump", "review", code=1)
         self.assertEqual(decide("LOOP-LIMIT").returncode, 0)  # review's LOOP-LIMIT: autopilot takes it
-        self.state("set", "--stage", "QA")
         self.assertIn("LIMIT: qa", self.state("log", "QA", "qa-r1.md", "FAIL"))
         r = decide("loop-limit", c="(a) one more QA round")
         self.assertEqual((r.returncode, "LOOP-LIMIT from QA" in r.stderr), (1, True), r.stderr)
@@ -2219,6 +2218,154 @@ Inputs: review files · Issued by: {by}
         out = self.audit(head=code, code=1)
         self.assertIn("UNREVIEWED: app.py", out)
         self.assertIn(f"NOTE: newest reviewed head: {self.head[:12]} (r1)", out)
+
+    def to_qa(self, *args, code=0):
+        """The move to QA, by `log REVIEW` or by the command given: what it said."""
+        self.git("branch", "-f", "feat/x")
+        r = subprocess.run(self.cmd(*(args or ("log", "REVIEW", "findings-r1.md", "PASS", "--to", "QA"))),
+                           capture_output=True, text=True, env=self.env)
+        self.assertEqual(r.returncode, code, r.stdout + r.stderr)
+        self.assertNotIn("Traceback", r.stderr)
+        return r.stderr
+
+    def test_qa_is_refused_while_a_lens_is_missing(self):
+        self.state("set", "--task-branch", "feat/x", "--lane", "L", "--stage", "REVIEW")
+        self.full_round(1, lenses=("correctness",))
+        for args in ((), ("set", "--stage", "QA"), ("set", "--stage", "QA", "--status", "RUNNING")):
+            out = self.to_qa(*args, code=1)
+            self.assertIn("MISSING: r1 security (no review file)", out)
+            self.assertIn("MISSING: r1 spec (no review file)", out)
+            self.assertIn(f"--accept-audit 6 --hash {self.head}", out)
+        self.assertEqual((self.json()["stage"], self.json()["log"]), ("REVIEW", []))  # nothing was written
+        self.full_round(2, lenses=("correctness", "security", "spec"))
+        self.to_qa()
+        self.assertEqual(self.json()["stage"], "QA")
+
+    def test_what_the_same_set_changes_is_owed_too(self):
+        self.state("set", "--task-branch", "feat/x")
+        self.full_round(1)
+        self.assertIn("MISSING: r1 security", self.to_qa("set", "--lane", "L", "--stage", "QA", code=1))
+        self.to_qa("set", "--stage", "QA")
+
+    def test_qa_is_refused_on_code_newer_than_the_review(self):
+        self.state("set", "--task-branch", "feat/x")
+        self.full_round(1)
+        (self.repo / "README.md").write_text("docs\n")
+        doc = self.commit("docs")
+        self.to_qa()  # docs need no review
+        (self.repo / "app.py").write_text("x = 3\n")
+        fix = self.commit("fix")
+        for args in ((), ("set", "--stage", "QA"), ("log", "INTEGRATE", "integration.md", "PASS", "--to", "QA")):
+            out = self.to_qa(*args, code=1)
+            self.assertIn("UNREVIEWED: app.py", out)
+            self.assertIn(f"unreviewed commits: {fix[:12]}\n", out)
+            self.assertNotIn(doc[:12], out)
+        self.reviewer("r2", "correctness")
+        self.findings("findings-r2", kind="NARROW", lenses="CORRECTNESS", head=fix, base=self.head)
+        self.to_qa()
+
+    def test_a_change_without_lines_after_the_review_is_unreviewed(self):
+        (self.repo / "logo.bin").write_bytes(b"\0\1")
+        (self.repo / "caf\u00e9.py").write_text("a = 1\n", encoding="utf-8")
+        self.head = self.commit("more files")
+        self.full_round(1)
+        (self.repo / "logo.bin").write_bytes(b"\0\2")
+        self.assertIn("UNREVIEWED: logo.bin", self.audit(head=self.commit("binary"), code=1))
+        self.git("reset", "-q", "--hard", self.head)
+        (self.repo / "caf\u00e9.py").write_text("a = 2\n", encoding="utf-8")
+        self.assertIn("UNREVIEWED: caf", self.audit(head=self.commit("a name git quotes"), code=1))
+
+    def test_a_mode_change_and_a_text_file_that_is_no_doc_are_unreviewed(self):
+        self.full_round(1)
+        self.git("update-index", "--chmod=+x", "app.py")  # the task's own file: its lines stay as reviewed
+        self.git("commit", "-q", "-m", "mode")
+        self.assertIn("UNREVIEWED: app.py", self.audit(head=self.git("rev-parse", "HEAD"), code=1))
+        self.git("reset", "-q", "--hard", self.head)
+        (self.repo / "requirements.txt").write_text("lib\n")
+        (self.repo / "README.md").write_text("docs\n")
+        out = self.audit(head=self.commit("a new dependency"), code=1)
+        self.assertIn("UNREVIEWED: requirements.txt\n", out)
+
+    def test_a_file_that_is_not_utf_8_is_named_not_a_traceback(self):
+        self.full_round(1)
+        (self.repo / "app.py").write_bytes(b"x = '\xe9'\n")
+        self.assertIn("UNREVIEWED: app.py", self.audit(head=self.commit("latin"), code=1))
+
+    def test_a_mode_change_the_round_saw_is_reviewed_after_a_rebase(self):
+        self.git("update-index", "--chmod=+x", "other.py")
+        self.git("commit", "-q", "-m", "mode")
+        self.head = self.git("rev-parse", "HEAD")
+        self.git("reset", "-q", "--hard")
+        self.full_round(1)
+        self.git("checkout", "-q", "-b", "task")
+        self.git("branch", "-f", "main", self.base)
+        self.git("checkout", "-q", "main")
+        (self.repo / "other.py").write_text("y = 2\n")
+        base = self.commit("base moved")
+        self.git("checkout", "-q", "task")
+        self.git("rebase", "-q", "main")
+        self.state("set", "--base-commit", base)
+        self.assertIn("REVIEWS: OK", self.audit(head=self.git("rev-parse", "HEAD")))
+
+    def test_a_binary_file_only_the_base_changed_is_not_unreviewed(self):
+        self.full_round(1)
+        self.git("checkout", "-q", "-b", "task")
+        self.git("checkout", "-q", "main")
+        self.git("reset", "-q", "--hard", self.base)
+        (self.repo / "logo.bin").write_bytes(b"\0\1")
+        base = self.commit("base moved")
+        self.git("checkout", "-q", "task")
+        self.git("rebase", "-q", "main")
+        self.state("set", "--base-commit", base)
+        self.assertIn("REVIEWS: OK", self.audit(head=self.git("rev-parse", "HEAD")))
+
+    def test_the_round_past_the_limit_covers_the_last_fix(self):
+        self.state("set", "--task-branch", "feat/x")
+        self.full_round(1)
+        (self.repo / "app.py").write_text("x = 3\n")
+        fix = self.commit("fixup! change")
+        self.to_qa("set", "--stage", "QA", code=1)
+        self.reviewer("qa0", "correctness")  # orchestrator 3.10.6.2
+        self.findings("findings-qa-0", kind="NARROW", lenses="CORRECTNESS", head=fix, base=self.head)
+        self.to_qa("set", "--stage", "QA")
+
+    def test_a_linked_tempo_is_judged_on_the_checkout_that_has_it(self):
+        self.state("set", "--task-branch", "feat/x")
+        self.full_round(1)
+        self.git("branch", "-f", "feat/x")
+        other = self.tmp / "other"
+        subprocess.run(["git", "clone", "-q", str(self.repo), str(other)], check=True, capture_output=True)
+        os.symlink(self.repo / ".tempo", other / ".tempo")
+        with mock.patch.object(tempo_state, "review_audit", return_value=("OK", [], [], [], {})) as audit:
+            st = {**self.json(), "flow": "FEATURE"}
+            subprocess.run(["git", "-C", str(other), "branch", "feat/x", "origin/feat/x"], check=True, capture_output=True)
+            self.assertIsNone(tempo_state.qa_review_miss(other / ".tempo" / "T-001", st))
+        self.assertEqual(audit.call_args.args[3], other)
+
+    def test_an_accepted_head_goes_to_qa_and_stays_accepted_with_the_same_code(self):
+        self.state("set", "--task-branch", "feat/x")
+        self.full_round(1)
+        (self.repo / "app.py").write_text("x = 3\n")
+        fix = self.commit("fixup! change")
+        self.assertNotIn("--accept-audit", self.to_qa(code=1))  # a round clears it: nobody is asked
+        self.state("decide", "--accept-audit", "6", "--hash", fix, "--gate", "(b) accepted")
+        self.to_qa()
+        self.git("reset", "-q", "--soft", self.base)
+        folded = self.commit("change")  # what the SHIP fold does: another commit, the same tree
+        self.assertIn("REVIEWS: ACCEPTED", self.audit(head=folded))
+        (self.repo / "README.md").write_text("docs\n")
+        self.assertIn("REVIEWS: ACCEPTED", self.audit(head=self.commit("docs")))
+        (self.repo / "requirements.txt").write_text("lib\n")  # a text file `bars` runs tests for
+        self.assertIn("REVIEWS: FAIL", self.audit(head=self.commit("a new dependency"), code=1))
+        (self.repo / "app.py").write_text("x = 4\n")
+        self.assertIn("REVIEWS: FAIL", self.audit(head=self.commit("more"), code=1))
+        self.to_qa(code=1)
+
+    def test_qa_needs_a_task_branch_that_is_there(self):
+        self.full_round(1)
+        self.assertIn("names no task branch", self.to_qa(code=1))
+        self.state("set", "--task-branch", "feat/gone")
+        self.assertIn("has no branch feat/gone", self.to_qa(code=1))
 
     def test_a_ci_round_that_touches_no_production_code_owes_no_review(self):
         """Orchestrator 3.12.1 step 5 reviews a CI fix diff only when it touches production code."""

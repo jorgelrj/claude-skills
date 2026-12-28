@@ -49,6 +49,9 @@ Usage: tempo_state.py <command> <task-dir> [args]
              the ticket sync `start` ran: `tempo_config.py sync start --task <dir>` records it, see `synced`.
              Refused while the config says the request's ticket syncs on start and none is recorded. Orchestrator
              1.9.1)
+            (--stage QA, and `log --to QA`, are refused while a review lens the task owes never ran in a FULL round, or
+             code of the task branch changed after the newest reviewed head: `reviews` without the order checks. An
+             accept of that head (`decide --accept-audit 6`) lets it through. Not on flow QA or a workspace parent)
             (--base-commit is refused on flow INV, whose answers hold at the commit it was read at, orchestrator
              13.3; --draft on is refused on a WORKSPACE flow or a task with a parent, orchestrator 1.0.6)
   drop      <dir> --why T [--evidence E]... [--guard G]... [--child DIR]... [--by sweep|jorge] [--expect STATUS]
@@ -107,7 +110,9 @@ Usage: tempo_state.py <command> <task-dir> [args]
                                                   check 3, QA, with H the head's tree; check 4, the repro guard, with
                                                   H the head's test source hash (its blob when the guard fell back to it); check 6, the reviews, with H the head
                                                   commit. A later audit passes that check at that hash only, so a
-                                                  new head is checked again)
+                                                  new head is checked again; check 6 also passes a head
+                                                  that differs from the accepted one in docs only, or not
+                                                  at all (a fold))
   decide    <dir> SMALL-ASK --from "3.12 check 6" --accept-audit 6 --hash H --question Q --choice C --why W
             [--repo R] [--order-check]
                                                  (autopilot accepts check 6 at head H, orchestrator 4.5.2: it re-runs
@@ -161,7 +166,7 @@ Usage: tempo_state.py <command> <task-dir> [args]
   bump      <dir> review|qa|reissue|ci [--hold] [--next TEXT]
                                                   (exit 1: past the limit, raise LOOP-LIMIT;
                                                    exit 2: past limit + extensions, HARD STOP; a plain review bump
-                                                   refused there gives the count back, so `review-limit <old + 1>`
+                                                   refused there gives the count back, so `review-limit <count + 1>`
                                                    gives exactly one more round. --next sets the next step in the
                                                    same write when the round counts, {n} replaced by the new count
                                                    (a CI round: no crash gap between the count and its next step).
@@ -1060,7 +1065,7 @@ def started_agents(d):
 
 def git(repo, *args):
     import subprocess
-    r = subprocess.run(["git", "-C", str(repo), *args], capture_output=True, text=True)
+    r = subprocess.run(["git", "-C", str(repo), *args], capture_output=True, encoding="utf-8", errors="surrogateescape")
     return r.stdout if r.returncode == 0 else None
 
 
@@ -1284,6 +1289,67 @@ def review_name(e):
     return name if re.match(r"^(?:(?:correctness|security|spec)-(?:r|ci|qa)\d+|order-\d+)$", name) else None
 
 
+def no_bars(repo, paths):
+    """Whether `bars` prints NONE for a change of these paths. None when tempo_config.py could not say, which counts
+    as code."""
+    try:
+        return tempo_procs.cfg(repo, "bars", "--paths", *paths).startswith("BARS: NONE")
+    except Exception:
+        return None
+
+
+def same_code(repo, accepted, head):
+    """Whether H holds the code of the accepted commit: that commit, or one that differs from it in nothing or only in
+    what `bars` calls no code (the SHIP fold rewrites the commits and keeps the tree; the docs delivery adds docs)."""
+    if head.startswith(accepted):
+        return True
+    full = commit_of(repo, accepted)
+    paths = changed_paths(repo, full, head) if full else None
+    return paths is not None and (not paths or bool(no_bars(repo, paths)))
+
+
+def changed_paths(repo, a, b):
+    """The paths that differ between two commits, as git holds them (no quoting, a rename as both its names); None when
+    git cannot say."""
+    out = git(repo, "diff", "--name-only", "--no-renames", "-z", a, b)
+    return None if out is None else [p for p in out.split("\0") if p]
+
+
+def entry(repo, ref, path):
+    """The mode and blob of a path at a commit, '' when it is not there."""
+    return git(repo, "ls-tree", "--full-tree", ref, "--", path) or ""
+
+
+def same_change(repo, rbase, rhead, now_base, head, path):
+    """Whether the task's change to `path`, which differs between the reviewed head and H, is the one the round
+    reviewed, on another base: the same mode change and the same lines, merged onto the new base as they were."""
+    b_old, old, b_new, new = (entry(repo, r, path) for r in (rbase, rhead, now_base, head))
+    if b_old == b_new:
+        return False  # the base did not touch it, so the task did
+
+    def mode(e):
+        return e.split(" ")[0]
+
+    def blob(e):  # `<mode> <type> <id>\t<path>`
+        return e.split("\t")[0].split(" ")[-1]
+
+    if mode(new) != (mode(b_new) if mode(old) == mode(b_old) else mode(old)):
+        return False
+    was = changes(repo, rbase, rhead, path)
+    if was != changes(repo, now_base, head, path):
+        return False
+    merged = carried(repo, rbase, rhead, now_base, head, path)
+    if was:
+        return merged is not False
+    # no lines (a binary file, an empty one, a mode alone): the task changed no content, or git merges it to H's
+    return bool(merged) or (blob(old) == blob(b_old) and blob(new) == blob(b_new))
+
+
+def commit_of(repo, ref):
+    """The full hash of the commit `ref` names in `repo`, or ''."""
+    return (git(repo, "rev-parse", "--verify", "--quiet", f"{ref}^{{commit}}") or "").strip()
+
+
 def review_audit(d, st, head, repo, order_check, accepts_from=()):
     """(result, missing, unreviewed, notes, classes). result is OK, FAIL or ACCEPTED; classes maps each unreviewed
     path to (BOOKKEEPING|ADDS-ONLY|REWRITES, why), resolution_class."""
@@ -1384,10 +1450,7 @@ def review_audit(d, st, head, repo, order_check, accepts_from=()):
         def ancestor(a, b):
             return git(repo, "merge-base", "--is-ancestor", a, b) is not None
 
-        def commit(ref):
-            return (git(repo, "rev-parse", "--verify", "--quiet", f"{ref}^{{commit}}") or "").strip()
-
-        now_base = commit(st.get("base_commit")) if st.get("base_commit") not in (None, "", "NIL") else ""
+        now_base = commit_of(repo, st.get("base_commit")) if st.get("base_commit") not in (None, "", "NIL") else ""
         on_line = [(i, x) for i, x in enumerate(heads) if ancestor(x[2], full_head)]
         if on_line:  # the closest reviewed ancestor of H; a tie goes to the newest round
             def distance(ix):
@@ -1399,24 +1462,26 @@ def review_audit(d, st, head, repo, order_check, accepts_from=()):
             # whose `set --base-commit` never ran), so a file the base alone changed is never the task's.
             bb = str(st.get("base_branch") or "")
             for ref in ([f"origin/{bb}", bb] if bb and bb != "NIL" else []):
-                mb = (git(repo, "merge-base", full_head, ref) or "").strip() if commit(ref) else ""
+                mb = (git(repo, "merge-base", full_head, ref) or "").strip() if commit_of(repo, ref) else ""
                 if mb and mb != full_head and (not now_base or (mb != now_base and ancestor(now_base, mb))):
                     now_base = mb
             # The round's own base is where its head left the base line, whatever its Diff line names.
             if now_base:
                 rbase = (git(repo, "merge-base", rhead, now_base) or "").strip() or rbase
         now_base = now_base or rbase
-        paths = [p for p in (git(repo, "diff", "--name-only", rhead, full_head) or "").splitlines() if p]
-        moved = [p for p in paths if not (rbase and changes(repo, rbase, rhead, p) == changes(repo, now_base, full_head, p)
-                                          and carried(repo, rbase, rhead, now_base, full_head, p) is not False)]
-        code = [p for p in moved if not NO_CODE.search(p)]
-        if code:
-            try:
-                bars = tempo_procs.cfg(repo, "bars", "--paths", *code)
-                if bars.startswith("BARS: NONE"):
-                    code = []
-            except Exception:
-                notes.append("doc-only test by file type only (tempo_config.py bars did not run)")
+        paths = changed_paths(repo, rhead, full_head) or []
+        moved = [p for p in paths if not (rbase and same_change(repo, rbase, rhead, now_base, full_head, p))]
+        code = moved
+        if moved:
+            none = no_bars(repo, moved)
+            if none:
+                code = []
+            elif none is None:
+                code = [p for p in moved if not NO_CODE.search(p)]
+                if code:
+                    notes.append("doc-only test by file type only (tempo_config.py bars did not run)")
+            else:  # by name a text file may be docs or not (requirements.txt): `bars` says which
+                code = [p for p in moved if not (NO_CODE.search(p) and no_bars(repo, [p]))]
         ci = sorted(int(m.group(1)) for f in d.glob("findings-ci-*.md") if (m := re.match(r"^findings-ci-(\d+)\.md$", f.name)))
         if code and ci:  # a CI round reviews only a fix diff that touches production code (orchestrator 3.12.1 step 5)
             skipped = [p for p in code if NOT_PRODUCTION.search(p)]
@@ -1424,14 +1489,22 @@ def review_audit(d, st, head, repo, order_check, accepts_from=()):
             if skipped:
                 notes.append(f"not production code, changed in CI rounds ({', '.join(f'ci{n}' for n in ci)}) that owe no review: {' '.join(skipped)}")
         if code:
-            unreviewed = code
+            shown = {p: p.encode("utf-8", "replace").decode("utf-8") for p in code}  # a name that is not UTF-8
+            unreviewed = list(shown.values())
             notes.append(f"newest reviewed head: {rhead[:12]} ({tag})")
-            classes = {p: resolution_class(repo, p, rbase, rhead, now_base, full_head) for p in code}
+            if on_line:
+                try:
+                    since = (git(repo, "log", "--format=%H", f"{rhead}..{full_head}", "--", *code) or "").split()
+                except OSError:  # more paths than a Windows command line takes: the files are named, the commits not
+                    since = []
+                if since:
+                    notes.append(f"unreviewed commits: {' '.join(c[:12] for c in since)}")
+            classes = {shown[p]: resolution_class(repo, p, rbase, rhead, now_base, full_head) for p in code}
     result = "FAIL" if missing or unreviewed else "OK"
     if result == "FAIL":
         for src, sst in accept_sources(d, st, accepts_from):
             acc = [n for n, e in enumerate(sst.get("audit_accepts") or [], 1)
-                   if e.get("check") == "6" and full_head.startswith(str(e.get("hash")).lower())]
+                   if e.get("check") == "6" and same_code(repo, str(e.get("hash")).lower(), full_head)]
             if acc:
                 result = "ACCEPTED"
                 where = "decisions.md" if src == Path(d) else f"{(src / 'decisions.md').as_posix()}"
@@ -1446,6 +1519,36 @@ def review_repo(d, repo):
         return Path(repo)
     d = Path(d).resolve()
     return d.parent.parent if d.parent.name == ".tempo" else Path.cwd()
+
+
+def qa_review_miss(d, st):
+    """The refusal when a task would enter QA while a review lens it owes never ran in a full round, or code changed
+    after the newest reviewed head (#342); else None. It is the review audit SHIP runs, on the task branch, without the
+    order checks. QA of someone else's branch (flow QA) and a workspace parent owe no review."""
+    if st.get("flow") in REPORT_FLOWS or st.get("flow") == "WORKSPACE" or st.get("mode") == "PLAN-ONLY":
+        return None
+    branch = st.get("task_branch")
+    if branch in (None, "", "NIL"):
+        return ("tempo_state: QA needs a reviewed head, and the state names no task branch: record it with "
+                f"`set {Path(d).as_posix()} --task-branch <branch>` first")
+    # The checkout as the path spells it, then where the command runs: a `.tempo` that is a link belongs to the
+    # checkout that has it, and `review_repo` gives the one it leads to.
+    spelt = Path(os.path.abspath(d)).parent
+    repos = [*([spelt.parent] if spelt.name == ".tempo" else []), Path.cwd(), review_repo(d, None)]
+    repo, head = next(((r, h) for r in repos if (h := commit_of(r, f"refs/heads/{branch}"))), (None, ""))
+    if not head:
+        return (f"tempo_state: QA needs a reviewed head, and {repos[0].as_posix()} has no branch {branch}: run this in "
+                "the task's repo, or correct the branch with `set --task-branch`")
+    result, missing, unreviewed, notes, _ = review_audit(d, st, head, repo, False)
+    if result != "FAIL":
+        return None
+    said = [f"MISSING: {m}" for m in missing] + ([f"UNREVIEWED: {' '.join(unreviewed)}"] if unreviewed else [])
+    return "\n".join([f"tempo_state: {branch} at {head[:12]} is not reviewed, so QA does not start:", *said,
+                      *(f"NOTE: {n}" for n in notes),
+                      "Run the review round first (orchestrator 3.10; past the limit 3.10.6.2)." if not missing else
+                      "Run a FULL review round with every owed lens first (orchestrator 3.10), or raise AUDIT: "
+                      f"Jorge can accept this head with `decide {Path(d).as_posix()} --accept-audit 6 --hash {head} "
+                      "--gate '<his answer>'`"])
 
 
 def audit_line(a):
@@ -4436,6 +4539,10 @@ def _prepare(a, d, st):
     target = a.stage if a.cmd == "set" else a.to if a.cmd == "log" else None
     if target and sync_due(d, st, target, (a.cmd == "set" and a.mode) or st.get("mode", "FULL")):
         slow["sync"] = start_sync_missing(d, st, target, (a.cmd == "set" and a.mode) or st.get("mode", "FULL"))
+    if target == "QA":  # as the state will be: a `set` can change what is owed in the same write
+        new = {k: v for k in ("lane", "mode", "task_branch", "base_commit") if (v := getattr(a, k, None)) is not None}
+        new.update({k: getattr(a, k) == "on" for k in ("critical", "pattern") if getattr(a, k, None)})
+        slow["review"] = qa_review_miss(d, {**st, **new})
     if a.cmd == "set" and a.critical:
         slow["left_triage"] = any(not str(x.get("state", "TRIAGE/")).startswith("TRIAGE/") for x in events(d))
     if a.cmd == "pr" and a.action == "refresh":
@@ -4472,7 +4579,7 @@ def _prepare(a, d, st):
 
 
 # what of `_prepare` waits for another process, so a change that came in meanwhile makes it run again
-_WAITED = ("sync", "prs", "audit", "accept", "drop")
+_WAITED = ("sync", "prs", "audit", "accept", "drop", "review")
 
 
 def _sync_miss(d, st, target, mode, slow):
@@ -4636,6 +4743,8 @@ def _edit(a, d, st, slow, out):
         if st.get("overlap") and held_back:
             sys.exit(f"tempo_state: the integrate of {st['overlap']['head']} has not passed: log it before stage "
                      f"{held_back} (orchestrator 3.9.1)")
+        if slow.get("review"):
+            sys.exit(slow["review"])
         if a.review_hold or a.stage == "DONE" or a.status in ENDED:  # a finished task holds no round
             st["counters"].pop("review_held", None)
             st["counters"].pop("review_open", None)
@@ -4700,7 +4809,8 @@ def _edit(a, d, st, slow, out):
         miss = a.to and _sync_miss(d, st, a.to, st.get("mode", "FULL"), slow)
         if miss:
             sys.exit(miss)
-        refused = flow_refuses(st, a.to) or (a.to == "CI-WAIT" and draft_refuses(st, None))
+        refused = (flow_refuses(st, a.to) or (a.to == "CI-WAIT" and draft_refuses(st, None))
+                   or slow.get("review"))
         if refused:
             sys.exit(refused)
         if a.to:
@@ -4761,7 +4871,7 @@ def _edit(a, d, st, slow, out):
             o["took"] = "new"
         if code:
             if a.counter == "ci" or (a.counter == "review" and code == 2 and not a.hold):
-                c[a.counter] -= 1  # no round ran: `ci-limit` or `review-limit <old + 1>` then gives exactly one more
+                c[a.counter] -= 1  # no round ran: `ci-limit` or `review-limit <count + 1>` then gives exactly one more
             print(line)
             out.pause_line = True
             return code
