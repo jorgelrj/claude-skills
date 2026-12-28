@@ -36,6 +36,7 @@ The entries from 0.6.0 to 0.43.1 were moved here word for word from the README, 
 - **The guards now read commands of the PowerShell tool too (#379).** On Windows, Claude Code can run commands with PowerShell instead of Bash, and TEMPO's push and process guards never saw those.
   - A push to the base branch, and every other push the guard refuses in Bash, is refused in PowerShell as well, also inside `powershell -Command`, `cmd /c`, `iex`, `Start-Process` or a script block.
   - In a TEMPO session a detached start is refused: `Start-Process` without `-Wait`, `Start-Job`, a trailing `&`, `cmd /c start` and `run_in_background`. `$env:TEMPO_ALLOW_DETACH=1;` in front lets one through.
+  - A guard that cannot start, for example without `python3`, lets the command or edit through on Windows without Git Bash too (`onFailure` in `hooks.json`).
   - [safety.md](docs/safety.md#the-hooks) lists what is not checked in PowerShell, such as kills by name and script files. Not tried on a Windows machine.
 
 ## One database for all task state, a list of what waits on you, fleet workers you can trust, and faster tests (0.54.0)

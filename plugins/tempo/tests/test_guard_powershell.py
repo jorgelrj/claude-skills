@@ -26,6 +26,8 @@ class Pushes(unittest.TestCase):
         subprocess.run(["git", "init", "-q", "-b", "develop", cls.repo], check=True)
         subprocess.run(["git", "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "--allow-empty", "-m", "i"],
                        cwd=cls.repo, check=True)
+        cls.git_dir = cls.repo + "/git"  # a repo whose folder has the name of a program
+        shutil.copytree(cls.repo + "/.git", cls.git_dir + "/.git")
 
     def bad(self, command):
         return guard_push.bad_pushes(Reading(command).shell, self.repo, bases=frozenset({"develop"}))
@@ -64,6 +66,26 @@ class Pushes(unittest.TestCase):
             "Start-Process -Wait -FilePath git.exe -Args \"push origin develop\"",
             "Start-Process powershell -Wait '-Command \"git push origin develop\"'",
             "Start-Job { git push origin develop } | Wait-Job",
+            "$r['x'] = git push origin develop", "$r[$i] = git push origin develop",
+            "$o, $e = git push origin develop", "$a = $b = git push origin develop",
+            "@{ out = git push origin develop }", "[pscustomobject]@{ A = 1; B=git push origin develop }",
+            "& { param($b) git push origin develop } x", "return git push origin develop",
+            "foreach ($l in git push origin develop) { $l }",
+            "& { param($b = 'feat/x') git push origin $b } develop",
+            "$b = 'feat/x'; $b, $c = Get-Names; git push origin $b",
+            "$a = @('push','origin'); $a += 'develop'; git @a",
+            "$b = 'develop'; $refs = @('push','origin',$b); git @refs",
+            "$refs = @('push','origin',$branch); git @refs",
+            "$c = 'git push origin '; $c += 'develop'; iex $c",
+            "$p=@{FilePath='git';ArgumentList='push origin develop';Wait=$true}; Start-Process @p",
+            "$git = (Get-Command git).Source; & $git push origin develop",
+            "$git = \"$env:ProgramFiles\\Git\\cmd\\git.exe\"; & $git push origin develop",
+            "& (Join-Path $g 'git.exe') push origin develop",
+            "git push origin tempo/git", "git push origin tempo/T-1/bash", f"git -C {self.git_dir} push",
+            "nohup git.exe push origin tempo/git",
+            r"cmd /c if exist C:\git git push origin develop", "cmd /c 'if \"%x%\"==\"\" git push origin develop'",
+            "cmd /c for %b in (a b) do git push origin develop",
+            "cmd /c 'for %b in (a b) do git push origin develop'",
         ):
             with self.subTest(command):
                 self.assertTrue(self.bad(command))
@@ -83,6 +105,8 @@ class Pushes(unittest.TestCase):
             "Get-Content log.txt | Select-String 'git push origin develop'",
             "git log --oneline develop..HEAD",
             "npm run push",
+            "$a = @('push','origin'); $a += 'feat/x'; git @a", "git push origin feat/git",
+            "$t = @{ push = 'develop'; git = 1 }; git status",
         ):
             with self.subTest(command):
                 self.assertEqual(self.bad(command), [])
@@ -106,6 +130,10 @@ class Starts(unittest.TestCase):
             "cmd /c start /b node server.js", "cmd /c 'start \"\" \"C:\\My App\\a.exe\"'",
             "bash -c 'npm start &'",
             "[System.Diagnostics.Process]::Start('node', 'server.js')",
+            "[void][System.Diagnostics.Process]::Start('node')", "[void] [Diagnostics.Process]::Start('node')",
+            "$h['a'] = Start-Process node -PassThru", "$x, $y = Start-Process node", "@{ a = Start-Process node }",
+            "param($p) Start-Process node", "return npm start &", "$h[1] = npm start &",
+            "$p = @{FilePath='node'}; Start-Process @p", "$p = @{FilePath='node'; Wait=$false}; Start-Process @p",
             "Invoke-CimMethod -ClassName Win32_Process -MethodName Create -Arguments @{CommandLine='node'}",
         ):
             with self.subTest(command):
@@ -120,6 +148,14 @@ class Starts(unittest.TestCase):
             "git commit -m 'Start-Job & Start-Process'", "Invoke-WebRequest 'http://localhost/?a=1&b=2'",
             "Start-Process npm -ArgumentList 'test' -Wait", "cmd /c start /wait setup.exe", "cmd /c \"dir & echo ok\"",
             "start https://example.com",
+            "return & git status", "function f { return & git status }", "exit & git status",
+            "[pscustomobject]@{ Node = & node --version; Npm = & npm -v } | ConvertTo-Json",
+            "@{\n  Node = & node --version\n  'n p' =& npm -v\n  start = 1; exit = 2 }",
+            "$h['v'] = & node --version", "$h[$k] += & node --version", "$a, $b = & git status", "$a = $b = & git status",
+            "& { param($p) & $p status } git", "[CmdletBinding()] param($p) & $p status",
+            "foreach ($f in & git diff --name-only) { $f }",
+            "$p=@{FilePath='npm';ArgumentList='test';Wait=$true}; Start-Process @p",
+            "$p = [ordered]@{\n FilePath = 'npm'\n}\n$p.Wait = $true\n$p['ArgumentList'] = 'test'\nStart-Process @p",
             "# Start-Process node\nGet-Date",
             "$env:TEMPO_ALLOW_DETACH=1; Start-Process node",
             "python3 C:/p/tempo_procs.py start --task T-001 --label web -- 'npm start &'",
