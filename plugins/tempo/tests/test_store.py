@@ -3178,6 +3178,26 @@ class Export(Case):
         self.assertIn("not an export", db(self, "load", out, code=1))
 
 
+class LoadFromStdin(Case):
+    @unittest.skipUnless(os.path.exists("/dev/stdin"), "no /dev/stdin")
+    def test_an_export_on_stdin_loads_as_the_named_file_does(self):
+        self.made(next="one")
+        out = self.tmp / "a.jsonl"
+        db(self, "export", out)
+        os.environ["TEMPO_CACHE"] = str(self.tmp / "named")
+        loaded = re.search(r"LOADED: [1-9]\d* rows", db(self, "load", out))[0]
+        for how in ("piped", "redirected"):
+            with self.subTest(how), open(out, "rb") as f:
+                os.environ["TEMPO_CACHE"] = str(self.tmp / how)  # an empty store
+                given = {"input": f.read()} if how == "piped" else {"stdin": f}
+                r = subprocess.run([sys.executable, str(SCRIPTS / "tempo_state.py"), "db", "load", "/dev/stdin"],
+                                   cwd=str(self.tmp), capture_output=True, timeout=120, **given)
+                said = (r.stdout + r.stderr).decode()
+                self.assertEqual(r.returncode, 0, said)
+                self.assertIn(loaded, said)
+                self.assertEqual(tempo_state.read(self.task)["next"], "one")
+
+
 class Broken(Case):
     def home_store(self):
         os.environ.pop("TEMPO_CACHE", None)
