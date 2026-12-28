@@ -2490,7 +2490,11 @@ def _move(uid, holder, folder, p):
             old = db.one("SELECT repo_key FROM repos WHERE uid = ?", (row["repo_uid"],))
             if old["repo_key"].startswith(("local:", "workspace:")):
                 gone = row["repo_uid"]
+        known = db.one("SELECT uid FROM checkouts WHERE machine_id = ? AND path = ?", (_machine(db), str(holder)))
         checkout = _checkout(db, holder, key, gone)
+        if not known and folder.startswith(".tempo/") and not row["folder"].startswith(".tempo/"):
+            import tempo_import  # inside: it imports this module at the top
+            _set_attr(db, checkout, tempo_import._LINKED, _stamp())  # no import looked at the rest of its `.tempo`
         _take_place(db, row, checkout, holder, folder, {"label": p.name, "replaced_at": None,
                                                         "machine_id": _machine(db),
                                                         "marked_at": row["marked_at"] or _stamp()})

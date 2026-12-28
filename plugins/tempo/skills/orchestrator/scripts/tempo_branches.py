@@ -792,9 +792,16 @@ def finish_remote(repo, remote, branch, keep, prs, err, content, dry):
 def task_root(repo, task_dir):
     """The checkout that holds task_dir as <checkout>/.tempo/<task-id>; it must share repo's git directory."""
     d = Path(task_dir).resolve()
-    root = d.parent.parent
-    if d.parent.name != ".tempo" or not tempo_state.is_task(d):
+    linked = d.parent.name != ".tempo"
+    if linked:  # a `.tempo` that is a link belongs to the checkout it is named in
+        d = Path(task_dir).absolute()
+    root = d.parent.parent.resolve()
+    if d.parent.name != ".tempo" or d.resolve().parent != (root / ".tempo").resolve() or not tempo_state.is_task(d):
         raise RuntimeError(f"{task_dir} is not a task folder <checkout>/.tempo/<task-id> with a task")
+    if linked:  # two checkouts can link to one folder: the task's branches are those of its own
+        own = tempo_state._locate(d)[1]["path"]
+        if not os.path.samefile(own, root):
+            raise RuntimeError(f"{task_dir} is a task of {own}: name it by its path there")
     top = git(root, "rev-parse", "--show-toplevel", check=False)
     if top.returncode != 0 or Path(top.stdout.strip()).resolve() != root:
         raise RuntimeError(f"{root} is not the top of a git checkout, so {task_dir} is not under <checkout>/.tempo")

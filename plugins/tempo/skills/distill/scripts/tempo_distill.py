@@ -103,6 +103,8 @@ def unmovable(repo, d):
     if d.is_symlink():
         return f"it is a link to {os.path.realpath(d)}: put the folder itself in .tempo/ first"
     if os.path.realpath(d.parent) not in (os.path.realpath(tempo(repo)), os.path.realpath(tempo(repo) / "archive")):
+        if d.parent.name not in (".tempo", "archive"):
+            return "its checkout cannot be told from this path: name it as <checkout>/.tempo/<task-id>"
         return f"it is not in {tempo(repo)}: name it by its path in the checkout"
     return None
 

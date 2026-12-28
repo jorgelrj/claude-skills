@@ -2081,6 +2081,7 @@ def _write_backup(folder, group, files):
     """A finished Backup of `files` in `folder`: {"path", "hash", "time", "size", "files"}. A complete one with the same
     digest is used again, and an unfinished one is removed. Every file is as it was read: _Changed else."""
     folder = Path(folder)
+    files = list({_arc(f.path): f for f in files}.values())  # a link and the file it leads to are one
     digest = _digest(files)
     stem = f"{BACKUP_PREFIX}{group}-{dt.datetime.now(dt.timezone.utc):%Y%m%d}-{digest}"
     final = folder / f"{stem}.tar.gz"
@@ -2383,7 +2384,8 @@ def _finish(store, group, lines):
                 _mark(store, group, [(r["path"], "deleted", r["hash"], None) for r in held])
             continue
         with store.read() as db:
-            row = tempo_state._row_at(db, holder, rel)
+            # a run outside the checkout of a linked `.tempo` stored it by its real path
+            row = tempo_state._row_at(db, holder, rel) or tempo_state._row_at(db, folder.parent, folder.name)
         if not row:
             lines.append(f"WARN: {_shown(folder)}: the store holds no task for it, so its files are kept")
             continue
@@ -2419,6 +2421,7 @@ def _finish(store, group, lines):
         held = [current[r["path"]] for r in held if r["path"] in wanted]
         if not held:
             continue
+        held.sort(key=lambda r: not os.path.islink(r["path"]))  # a link before the file it leads to
         try:
             done = [_delete_one(r, lines) for r in held] if group in CACHE_GROUPS \
                 else _delete_rows(Path(name), held, lines)
