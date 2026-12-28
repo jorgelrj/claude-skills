@@ -2599,8 +2599,9 @@ def ci_watches(rec, st):
 
 def ci_step(rec, st):
     """Headless CI-WAIT: the worker ended its turn at the watch (TEMPO_FLEET_CI=detach); watch every OPEN PR here, all
-    at once (`tempo_ci.py watch --task`, orchestrator 3.12.1 step 0), and resume the worker with the first verdict, GREEN
-    and STUCK included. The other watches stop then; the next CI-WAIT starts them all again, each with its own clock."""
+    at once (`tempo_ci.py watch --task`, orchestrator 3.12.1 step 0), and resume the worker with the first verdict,
+    STUCK included. The other watches stop then; the next CI-WAIT starts them all again, each with its own clock. A GREEN is
+    held until the task's other PRs are green too: the task cannot end before, and a run for each would do nothing."""
     watches = ci_watches(rec, st)
     if not watches:
         rec = update_if(rec["key"], {"CI-WAIT"}, status="STALLED", reason="CI-WAIT with no open PR in the task state")
@@ -2619,6 +2620,7 @@ def ci_step(rec, st):
             proc = None
             log(rec["key"], f"CI watch of PR {number} did not start: {e}")
         running.append((url, number, proc))
+    folder_of, greens = {url: str(folder) for url, _, folder in watches}, {}
     try:  # no watch is left running, an unreadable record included
         if not update_if(rec["key"], {"CI-WAIT"}, reason="fleet watches PR " + ", ".join(n for _, n, _ in running)):
             for _, _, proc in running:  # taken over meanwhile (a resume, a stop): the next tick carries it out
@@ -2648,6 +2650,10 @@ def ci_step(rec, st):
                 lines = [x for x in (proc.stdout.read() if proc.stdout else "").splitlines() if x.strip()]
                 verdict = lines[-1] if lines else f"ERROR: tempo_ci watch exited {proc.returncode}"
                 log(rec["key"], f"CI watch of PR {number}: {verdict}")
+                if verdict.startswith("GREEN:"):
+                    greens[url] = verdict
+                    if any(folder_of[u] == folder_of[url] for u, _, _ in left):
+                        continue
                 if not verdict.startswith("TIMEOUT:"):
                     found = (url, number, lines or [verdict])
                     break
@@ -2667,6 +2673,8 @@ def ci_step(rec, st):
     # with several PRs, or a workspace parent's child PR (resume 4.2.1 handles it in that child), the words name the PR
     named = len(watches) > 1 or st.get("flow") == "WORKSPACE"
     words = "ci-verdict: " + (f"PR {url}: " if named else "") + " | ".join(lines[-3:])
+    if url in greens:  # each PR of the task that is green
+        words += "".join(f" | PR {u}: {v}" for u, v in greens.items() if u != url and folder_of[u] == folder_of[url])
     if park(rec["key"], {"CI-WAIT"}):  # paused: the resumed task watches again and sees the same verdict
         return 0
     # Only while the worker still waits on CI: a `resume KEY <words>` that came in meanwhile is not overwritten.

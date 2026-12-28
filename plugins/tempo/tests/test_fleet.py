@@ -2516,6 +2516,21 @@ class Headless(Base):
         self.assertEqual(calls, [["watch", "--task", str(d), "--pr", u, "--max", "5", "--poll", "1"] for u in
                                  ("https://github.com/o/lib/pull/3", "https://github.com/o/r/pull/7")])  # the merged PR 4 is not watched
 
+    def test_a_green_pr_wakes_the_worker_only_once_the_tasks_other_prs_are_green(self):
+        fake_ci = self.tmp / "green_ci.py"
+        fake_ci.write_text("import sys, time\nu = sys.argv[sys.argv.index('--pr') + 1]\n"
+                           "time.sleep(0 if u.endswith('/3') else 0.6); print('GREEN: ' + u)\n")
+        d = self.task("K-1")
+        self.state("pr", d, "add", "https://github.com/o/lib/pull/3")
+        self.state("set", d, "--stage", "CI-WAIT", "--pr", "https://github.com/o/r/pull/7", "--next", "CI-WAIT: watch PR 7")
+        rec = self.record(backend="headless", status="CI-WAIT", task_dir=str(d), runs=[{"start": 1, "end": 2}])
+        woken = []
+        with mock.patch.object(tempo_fleet, "CI_PY", fake_ci), \
+                mock.patch.object(tempo_fleet, "wake", lambda r, words=None, only_from=None: woken.append(words)):
+            tempo_fleet.ci_step(rec, tempo_state.read(d))
+        lib, main = "https://github.com/o/lib/pull/3", "https://github.com/o/r/pull/7"
+        self.assertEqual(woken, [f"ci-verdict: PR {main}: GREEN: {main} | PR {lib}: GREEN: {lib}"])
+
     def slow_red_ci(self, delay):
         fake_ci = self.tmp / "slow_ci.py"
         fake_ci.write_text(f"import time\ntime.sleep({delay}); print('RED: lint failed')\n")

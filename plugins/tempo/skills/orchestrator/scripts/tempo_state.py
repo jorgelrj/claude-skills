@@ -75,7 +75,8 @@ Usage: tempo_state.py <command> <task-dir> [args]
                                                   ready. `list` prints one `PR:` line each. Orchestrator 3.12.3)
   pr        <dir> watches | quiet URL --data JSON
                                                  (for tempo_ci.py --task, as JSON: `prs`, the OPEN ones with their checkout
-                                                  and CI files, and `config`, how to run tempo_config.py; and the record `quiet` of a PR found green and quiet: at,
+                                                  and CI files, and `config`, how to run tempo_config.py;
+                                                  `quiet` records what a green and quiet PR showed: at,
                                                   head, notes, base_red)
   pr        <dir> refresh                        (one `gh pr view` per PR not recorded MERGED or CLOSED, plus `gh pr
                                                   checks` for each OPEN one (tempo_ci.py snapshot): records MERGED
