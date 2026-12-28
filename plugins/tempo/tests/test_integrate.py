@@ -159,6 +159,12 @@ class Integrate(unittest.TestCase):
         self.assertEqual(self.git("branch", "--list", "feat/x"), "")
         self.assertFalse(self.wt.exists())
 
+    def test_a_dirty_worktree_is_left_alone(self):
+        self.run_it("LAST")
+        (self.wt / "src/a.txt").write_text("someone's edit")
+        self.assertIn("uncommitted changes", self.run_it("LAST", code=3))
+        self.assertEqual((self.wt / "src/a.txt").read_text(), "someone's edit")
+
 class Parts(unittest.TestCase):
     def test_mirrors(self):
         files = ["app/package.json", "app/src/foo.ts", "app/src/foo_bar.ts", "app/test/foo.test.ts", "app/test/foo_bar_test.ts",

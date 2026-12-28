@@ -898,6 +898,20 @@ class PauseRequests(Base):
         self.assertIn(why, r.stderr)
         self.assertEqual(json.dumps(tempo_state.read(self.d)), before)
 
+    def test_refused_with_an_agent_in_flight_or_no_next_action(self):
+        self.fleet_rec()
+        self.init()
+        self.state("set", "--next", "go")
+        self.state("agent", "start", "a1", "--label", "scout-CODE", "--output", "explore/x.md")
+        self.refused("scout-CODE")
+        self.state("agent", "done", "a1")
+        self.state("log", "TRIAGE", "task.md", "PASS")  # log clears the next action
+        self.refused("Next action")
+        self.state("set", "--stage", "CI-WAIT", "--next", "CI-WAIT: watch PR 7")
+        self.refused("watch")
+        self.state("set", "--next", "go", "--status", "WAITING-ON-JORGE")
+        self.refused("WAITING-ON-JORGE")
+
     def child(self, *args):
         d = self.tmp / "api" / ".tempo" / "T-001"
         r = subprocess.run([sys.executable, str(SCRIPTS / "tempo_state.py"), args[0], str(d), *map(str, args[1:])],
@@ -2052,6 +2066,36 @@ Inputs: review files · Issued by: {by}
         self.assertFalse(self.json().get("audit_accepts"))
         self.assertFalse(self.json().get("decisions"))
 
+    def test_a_resolution_that_only_adds_the_bases_lines_is_adds_only_and_autopilot_can_accept_it(self):
+        merge = self.merged(self.COMMON + self.TASK + self.BASE)
+        out = self.audit(head=merge, code=1)
+        self.assertIn("RESOLUTION: ADDS-ONLY lib.py | keeps all 6 reviewed lines in order and adds 4 lines, each one the base added", out)
+        self.assertIn("RESOLUTION: BOOKKEEPING docs/.acks.json | no code: alone it runs BARS: NONE", out)
+        self.assertIn("AUTOPILOT: ACCEPTABLE", out)
+        self.assertEqual(out.strip().splitlines()[-1], "REVIEWS: FAIL")
+        ask = ("decide", "SMALL-ASK", "--question", "AUDIT check 6 at the merge", "--choice", "accept it",
+               "--why", "every unreviewed file is ADDS-ONLY or BOOKKEEPING")
+        self.assertIn("only an AUDIT check 6", self.refused(*ask, "--from", "1.4", "--accept-audit", "6", "--hash", merge))
+        self.assertIn("only with --accept-audit 6", self.refused(*ask, "--from", "3.12 check 6"))
+        self.state(*ask, "--from", "3.12 check 6", "--accept-audit", "6", "--hash", merge[:10])
+        dec = (self.d / "decisions.md").read_text()
+        self.assertIn("| SMALL-ASK | AUDIT check 6 at the merge | Chose: accept it |", dec)
+        self.assertIn("| From: 3.12 check 6", dec)
+        self.assertIn(f"- A-1 | ", dec)
+        self.assertIn(f"| check 6 | head {merge} | Autopilot accepted (D-1): BOOKKEEPING docs/.acks.json; ADDS-ONLY lib.py", dec)
+        self.assertIn("REVIEWS: ACCEPTED", self.audit(head=merge))
+        (self.repo / "lib.py").write_text(self.COMMON + self.TASK + self.BASE + "# later\n")
+        self.assertIn("REVIEWS: FAIL", self.audit(head=self.commit("new head"), code=1))  # that head only
+
+    def test_a_dropped_task_line_rewrites(self):
+        self.assert_rewrites(self.COMMON + "\n\ndef task():\n" + self.BASE, "removes or changes 1 of the 6 reviewed lines")
+
+    def test_a_base_first_resolution_is_unreviewed_and_rewrites(self):
+        # Review of #198 (N1) and #206: the task adds a guard before the return, the base changes the return. Resolved
+        # base first, get() returns before check(user). Its diff lines equal the task's, yet it is no reviewed file.
+        self.COMMON, self.TASK, self.BASE = "def get(user):\n", "    check(user)\n    return load(user)\n", "    return load_cached(user)\n"
+        self.assert_rewrites(self.COMMON + self.BASE + self.TASK, "is not the task's side then the base's inserted lines")
+
     def rebased(self, start, task, base):
         """lib.py at the base; the task changes it (r1 FULL reviews that), the base changes it elsewhere, and the task
         is rebased cleanly onto the base. Returns the rebased head."""
@@ -2213,6 +2257,27 @@ class DropTest(Base):
         self.init()
         self.assertEqual(self.run_drop("--why", "x").returncode, 0)
         self.assertEqual(self.json()["dropped"]["by"], "jorge")
+
+    def test_drop_refusals(self):
+        self.init()
+        raw = lambda: json.dumps(tempo_state.read(self.d))
+        before = raw()
+        for args, why in ((("--why", ""), "no --why"), ((), "no --why"),
+                          (("--why", "x", "--expect", "WAITING-ON-JORGE"), "status changed to RUNNING")):
+            r = self.run_drop(*args)
+            self.assertEqual((r.returncode, r.stderr.strip()), (1, f"REFUSED: {why}"), args)
+            self.assertEqual(raw(), before)
+        self.state("set", "--status", "DONE")
+        before = raw()
+        r = self.run_drop("--why", "x")
+        self.assertEqual((r.returncode, r.stderr.strip()), (1, "REFUSED: task is DONE"))
+        self.assertEqual(raw(), before)
+        self.state("set", "--status", "RUNNING", "--stage", "BUILD")
+        self.assertEqual(self.run_drop("--why", "x").returncode, 0)
+        before = raw()
+        r = self.run_drop("--why", "y")
+        self.assertEqual((r.returncode, r.stderr.strip()), (1, "REFUSED: already DROPPED"))
+        self.assertEqual(raw(), before)
 
     def run_main(self, *args):
         import tempo_state
@@ -2415,6 +2480,23 @@ class RunOptions(Base):
         self.state("set", "--draft", "off", "--stage", "CI-WAIT")
         self.assertEqual(self.json()["stage"], "CI-WAIT")
         self.assertFalse(self.json()["draft"])
+
+    def test_a_draft_gate_pr_waits_on_jorge_and_never_ends_done_under_the_wait(self):
+        self.init("--draft", "--ci-limit", "3")
+        self.state("set", "--stage", "SHIP")
+        self.state("set", "--pr", "https://github.com/o/r/pull/1")
+        self.state("wait", "pr.md")  # GATE-PR (orchestrator 1.0.6, 3.12 last step)
+        for args in (("--stage", "DONE"), ("--pr", "https://github.com/o/r/pull/1", "--stage", "DONE"), ("--status", "DONE")):
+            r = subprocess.run(self.cmd("set", *args), capture_output=True, text=True, env=self.env)
+            self.assertEqual(r.returncode, 1, args)
+            self.assertIn("GATE-PR", r.stderr)
+        s = self.json()
+        self.assertEqual((s["stage"], s["status"], s["waiting"]), ("SHIP", "WAITING-ON-JORGE", "pr.md"))
+        # Jorge's words end it (resume step 5): the wait clears first, and DONE leaves no wait behind
+        self.state("wait", "--clear")
+        self.state("set", "--stage", "DONE")
+        s = self.json()
+        self.assertEqual((s["stage"], s["status"], s["waiting"]), ("DONE", "DONE", None))
 
     def test_draft_is_not_for_a_workspace_or_a_child_task(self):
         for extra in (("--flow", "WORKSPACE"), ("--flow", "FEATURE", "--parent", "../W-1")):

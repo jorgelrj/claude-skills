@@ -438,6 +438,28 @@ class Tasks(Case):
         self.session(self.ended_pid(), [data / "T-001"])
         return data
 
+    def test_later_old_files_in_a_checkout_a_link_led_to_are_only_warned_of(self):
+        api, child = self.linked()
+        for folder in (self.later(child, next="by the older one"), self.later(api / ".tempo" / "T-009")):
+            with self.subTest(folder.name):
+                before = self.files(folder)
+                for _ in range(2):
+                    lines, warning = tempo_import.start(child, ["tasks"])
+                    self.assertEqual(lines, [])
+                    self.assertIn("WARN: OLD FILES: ", warning or "")
+                self.assertEqual(self.files(folder), before)
+        self.assertEqual(len(self.rows("tasks")), 2)
+        self.assertIn("IMPORTED: 1 task", self.run_import())  # asked for, it is imported
+
+    def test_a_task_stored_by_its_real_path_goes_to_its_checkout(self):
+        data = self.data_checkout()
+        self.assertIn("IMPORTED: 2 tasks, 1 session", self.run_import())  # run where nothing leads to the checkout
+        self.assertEqual(sorted(r["folder"] for r in self.rows("tasks")), ["T-001", "T-002"])
+        self.assertEqual(len(tempo_state.tasks(self.repo)), 2)
+        self.assertEqual(sorted(r["folder"] for r in self.rows("tasks")), [".tempo/T-001", ".tempo/T-002"])
+        self.read(data / "T-001")  # and stays there, however it is named
+        self.assertEqual(sorted(r["folder"] for r in self.rows("tasks")), [".tempo/T-001", ".tempo/T-002"])
+
     def test_an_import_outside_a_linked_tempo_is_finished_in_its_checkout(self):
         data = self.data_checkout()
 
@@ -1313,6 +1335,75 @@ class Backup(Case):
         with self.at("committed", kill), self.assertRaises(Kill):
             self.run_import()
 
+    def test_mode_and_flush_before_the_first_delete(self):
+        calls = []
+        flush, unlink = tempo_os.flush, tempo_import._unlink_old
+
+        def flushed(fd):
+            calls.append(("flush", os.fstat(fd).st_ino))
+            flush(fd)
+
+        def deleted(path, hash_):
+            calls.append(("delete", path))
+            return unlink(path, hash_)
+
+        with mock.patch.object(tempo_os, "flush", flushed), mock.patch.object(tempo_import, "_unlink_old", deleted):
+            self.run_import()
+        [backup] = self.backups()
+        if os.name != "nt":
+            self.assertEqual(backup.stat().st_mode & 0o777, 0o600)
+        first = next(i for i, c in enumerate(calls) if c[0] == "delete")
+        before = {c[1] for c in calls[:first]}
+        for path in (backup, self.task / ".task", self.store):
+            self.assertIn(path.stat().st_ino, before, path)
+
+    def test_a_lost_backup_is_made_again_before_deleting(self):
+        for damage in (os.remove, lambda p: Path(p).write_bytes(b"not a tar")):
+            with self.subTest(damage=damage):
+                self.setUp()
+                self.interrupted()
+                [backup] = self.backups()
+                damage(backup)
+                self.run_import()
+                self.assertFalse((self.task / "state.json").exists())
+                sound = [b for b in self.backups() if b.stat().st_size > 20]
+                self.assertEqual(len(sound), 1)
+                with tarfile.open(sound[0]) as tar:
+                    self.assertEqual(sorted(tar.getnames()), sorted(map(arc, self.before)))
+
+    def test_no_backup_again_means_no_deletion(self):
+        self.interrupted()
+        [backup] = self.backups()
+        backup.unlink()
+        with mock.patch.object(tarfile.TarFile, "addfile", side_effect=OSError(28, "No space left on device")):
+            lines = self.run_import()
+        self.assertTrue(any(x.startswith(f"WARN: BACKUP: {backup}: ") for x in lines), lines)
+        self.assertEqual({p: h for p, h in self.files(self.repo / ".tempo", self.cache).items()
+                          if not p.endswith(".task")}, self.before)
+        self.run_import()
+        self.assertFalse((self.task / "state.json").exists())
+        self.assert_gone(self.before)
+
+    def test_the_files_are_deleted_only_under_the_folders_locks(self):
+        self.write(self.task / ".procs.lock", "")
+        unlink, held = tempo_import._unlink_old, {}
+
+        def deleted(path, hash_):
+            if os.path.basename(path) in ("state.json", "procs.json"):
+                for lock in (".state.lock", ".procs.lock"):
+                    with open(self.task / lock, "a+") as f:
+                        try:
+                            tempo_os.lock(f, block=False)
+                        except OSError:
+                            held.setdefault(os.path.basename(path), []).append(lock)
+            return unlink(path, hash_)
+
+        with mock.patch.object(tempo_import, "_unlink_old", deleted):
+            self.run_import()
+        both = [".state.lock", ".procs.lock"]
+        self.assertEqual(held, {"state.json": both, "procs.json": both})
+        self.assertFalse((self.task / "state.json").exists())
+
     def killed_after_the_commit(self):
         def kill():
             raise Kill()
@@ -1698,6 +1789,19 @@ class Safe(Case):
         self.assertTrue(any(x.startswith(f"SKIPPED: {self.task}: ") and "without TEMPO_CACHE" in x for x in lines), lines)
         self.assertEqual((self.files(self.task), self.rows("tasks")), (before, []))
         self.assertTrue(record.is_file())
+
+    def test_values_the_store_cannot_hold(self):
+        cases = {"surrogate": '{"next": "\\ud800"}', "integer": '{"wait_seq": 18446744073709551616}',
+                 "infinite": '{"next": NaN}', "nul": '{"parent": "a\\u0000b"}', "deep": "[" * 100000}
+        for name, text in cases.items():
+            with self.subTest(name):
+                self.setUp()
+                self.old()
+                self.write(self.task / "state.json", text)
+                before = self.files(self.task)
+                lines = self.run_import()
+                self.assertTrue(any(x.startswith(f"SKIPPED: {self.task / 'state.json'}: ") for x in lines), lines)
+                self.assertEqual((self.files(self.task), self.rows("tasks")), (before, []))
 
 
 class Fleet(Case):

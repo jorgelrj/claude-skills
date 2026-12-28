@@ -834,5 +834,27 @@ class Guard(Base):
             self.assertEqual(self.hook(cmd, TEMPO_OWNER="4242"), "", cmd)
         self.assertTrue(self.var_denied('X="a b"; case "$1" in\n  y) $X;;\nesac', TEMPO_OWNER="4242"))
 
+    def test_kill_by_name_is_denied_only_in_a_tempo_session(self):
+        kill = 'kill -9 $(pgrep -f "some_tester")'
+        self.assertEqual(self.hook(kill), "")  # no TEMPO session: the hook does nothing
+        self.session()
+        out = json.loads(self.hook(kill, TEMPO_OWNER="4242"))["hookSpecificOutput"]
+        self.assertEqual(out["permissionDecision"], "deny")
+        self.assertIn("tempo_run.py stop <ID>", out["permissionDecisionReason"])
+        self.assertEqual(self.hook("TEMPO_ALLOW_KILL=1 pkill -f mine", TEMPO_OWNER="4242"), "")
+        spec = importlib.util.spec_from_file_location("guard_spawn", PLUGIN / "hooks" / "guard_spawn.py")
+        guard = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(guard)
+
+        def hit(command):  # as main() asks it
+            return bool(guard.KILLS.search(guard.QUOTED.sub("''", command)))
+
+        for cmd in ('cd x && sed -n 1p f; pkill -f "some_tester" -n', "killall node", "kill `pgrep node`",
+                    "pgrep -f dart | xargs kill -9", "sudo pkill node", "ps ax | grep x | xargs -n1 pkill -P", "echo $(pkill -f x)"):
+            self.assertTrue(hit(cmd), cmd)
+        for cmd in ("kill 1234", "grep -rn pkill .", "git commit -m 'guard: deny pkill and killall'", "pgrep -fl some_tester",
+                    "kill $PID; pgrep -f x"):
+            self.assertFalse(hit(cmd), cmd)
+
 if __name__ == "__main__":
     unittest.main()

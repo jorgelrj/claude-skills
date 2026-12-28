@@ -463,6 +463,64 @@ class Finish(unittest.TestCase):
         self.assertTrue((self.wt["int"] / "new.txt").is_file())
         self.assertIn("feat/PD-1", self.local())
 
+    def test_work_not_in_base_is_kept(self):
+        self.commit("c.txt", "never shipped", cwd=self.wt["wo"])
+        o = self.finish()
+        self.assertIn(f"REMOVED {self.wt['wo']}", o)  # committed: the branch still holds it
+        self.assertRegex(o, r"KEPT tempo/PD-1-s1-wo-01 \(1 commits not in feat/PD-1-s1; \d+ commits not in origin/main, "
+                            r"and their content is not there\)")
+        self.assertIn("tempo/PD-1-s1-wo-01", self.local())
+
+    def test_a_failing_teardown_line_keeps_the_worktree(self):
+        cfg = self.tmp / "cfg.py"
+        cfg.write_text("print('exit 3')\n")
+        o = self.finish("--cfg", f"{sys.executable} {cfg}")
+        self.assertIn(f"KEPT {self.wt['int']} (teardown failed: exit 3 from exit 3)", o)
+        self.assertTrue(self.wt["int"].is_dir())
+
+    def test_only_the_tasks_missing_worktree_is_forgotten(self):
+        ext = self.tmp / "ext" / "other-wip"  # not the task's, its volume unmounted for now
+        self.git(self.repo, "worktree", "add", "-q", "-b", "other/wip", str(ext), "main")
+        (self.tmp / "ext").rename(self.tmp / "ext-off")
+        shutil.rmtree(self.wt["wo"])
+        o = self.finish()
+        self.assertIn(f"REMOVED {self.wt['wo']} (tempo/PD-1-s1-wo-01; folder already gone)", o)
+        (self.tmp / "ext-off").rename(self.tmp / "ext")
+        listed = self.git(self.repo, "worktree", "list", "--porcelain")
+        self.assertIn(f"worktree {ext}", listed)
+        self.assertNotIn(f"worktree {self.wt['wo']}", listed)
+
+    def test_merged_into_another_base_is_kept(self):
+        self.git(self.repo, "push", "-q", "-f", "origin", "main", f"{self.heads['feat/PD-1']}:refs/heads/feat/PD-1")
+        self.git(self.repo, "push", "-q", "origin", f"{self.heads['feat/PD-1']}:refs/heads/release/x")
+        self.prs[2]["baseRefName"] = "release/x"
+        self.write_prs()
+        o = self.finish()
+        self.assertRegex(o, r"KEPT feat/PD-1 \(3 commits not in origin/main")
+        self.assertRegex(o, r"KEPT origin/feat/PD-1 \(PR https://x/pull/20 merged into release/x; 3 commits not in origin/main")
+        self.assertRegex(o, r"KEPT origin/feat/PD-1-s1 \(PR https://x/pull/15 closed into main;")
+        self.assertEqual(self.remote(), ["feat/PD-1", "feat/PD-1-s1", "feat/PD-1-s2", "main", "release/x"])
+
+    def test_reverted_merge_keeps_the_remote_branches(self):
+        self.git(self.repo, "pull", "-q", "--ff-only", "origin", "main")
+        self.git(self.repo, "revert", "--no-edit", "HEAD")
+        self.git(self.repo, "push", "-q", "origin", "main")
+        o = self.finish()
+        self.assertRegex(o, r"DELETED feat/PD-1 \w+ \(shipped\)")  # the local branch: its PR keeps the commits
+        self.assertRegex(o, r"KEPT origin/feat/PD-1-s1 \(PR https://x/pull/15 closed into main;")
+        self.assertRegex(o, r"KEPT origin/feat/PD-1-s2 \(PR https://x/pull/16 closed into main;")
+        self.assertEqual(self.remote(), ["feat/PD-1-s1", "feat/PD-1-s2", "main"])
+
+    def test_push_between_check_and_delete_is_kept(self):
+        real = self.wrap_git(f'case "$*" in *--delete*feat/PD-1-s2*)\n'
+                             f'  c=$("{shutil.which("git")}" -C "{self.origin}" -c user.name=t -c user.email=t@t commit-tree '
+                             f'feat/PD-1-s2^{{tree}} -p feat/PD-1-s2 -m race)\n'
+                             f'  "{shutil.which("git")}" -C "{self.origin}" update-ref refs/heads/feat/PD-1-s2 $c ;;\nesac')
+        self.assertTrue(real)
+        o = self.finish()
+        self.assertRegex(o, r"KEPT origin/feat/PD-1-s2 \(push --delete failed: ! \[rejected\].*\(stale info\)\)")
+        self.assertIn("feat/PD-1-s2", self.remote())
+
     def test_remote_tip_ahead_of_the_pr_head_is_kept(self):
         tree = self.git(self.repo, "rev-parse", "feat/PD-1-s2^{tree}")
         later = self.git(self.repo, "commit-tree", tree, "-p", "feat/PD-1-s2", "-m", "pushed after the PR closed")
