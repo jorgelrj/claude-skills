@@ -14,6 +14,8 @@ Same run twice. With --task, a command this task already runs, or already passed
   REUSED   the newest run of the same command line on this same commit passed, both trees clean: its summary is printed
            again. Tests (a known runner, or commands.test, test_one, test_local, test_related) passed in any worktree of
            the repo; typecheck and lint commands only in this one, since a later step may read what they built
+"Same" includes the environment the command gets (the caller's, without what only names the terminal or the session), and
+a run whose tree changed after its command started, even if it changed back, is neither joined nor reused.
 Nothing else is reused: no build, target, install or script. A run that failed, was killed or was stopped is never
 reused, nor is a pass that is older than such a failure. So after a shell that died, run the same command again.
 --again always starts a new run: for a flake check or a timing comparison.
@@ -77,7 +79,7 @@ Usage: tempo_run.py [--task DIR] [--in DIR] [--heavy] [--slots N] [--lock NAME] 
 Prints:
   RUN: <label>  EXIT: <code>  TIME: <m:ss>  WAITED: <m:ss>  LOG: <path>
   TREE: <sha> clean|dirty  AT: <top>   the git HEAD of the run's folder when it started, whether the tree had no
-                            change (untracked files count), and the top folder of that tree; TREE: none outside git
+                            change (untracked files count) then and at the end, and the top folder of that tree; TREE: none outside git
   WAITED FOR: <who held the slot>; <load 14.2 / 10 CPUs | memory 900 MB free, under 2048>[, started at the
                             <m:ss> cap]   after a wait of a second or more
   BEFORE RUN: exit <n>: <step>   a worktree.before_run step that failed; the command ran anyway. The steps run at
@@ -102,6 +104,7 @@ Exit: the command's exit code (128 + n when signal n ended it); 75 while it stil
 """
 import argparse
 import contextlib
+import hashlib
 import json
 import os
 import re
@@ -310,11 +313,42 @@ def tree(cwd):
         if head.returncode:
             return None, None
         # the task folder is TEMPO's own; no lock, so a parallel agent's git add never fails on index.lock
-        st = subprocess.run(["git", "--no-optional-locks", "status", "--porcelain", "--", ":/", ":(top,exclude).tempo"],
+        st = subprocess.run(["git", "--no-optional-locks", "status", "--porcelain", "--untracked-files=normal", "--", ":/", ":(top,exclude).tempo"],
                             cwd=cwd, capture_output=True, text=True, stdin=subprocess.DEVNULL, timeout=120)
         return head.stdout.strip(), st.returncode == 0 and not st.stdout.strip()
     except (OSError, subprocess.TimeoutExpired):
         return None, None
+
+
+def stamp(top):
+    """A hash of the times and sizes of the tracked files: it differs after an edit, even one put back since. "" when unknown."""
+    try:
+        r = subprocess.run(["git", "ls-files", "-z", "--", ":/", ":(top,exclude).tempo"], cwd=top, capture_output=True,
+                           stdin=subprocess.DEVNULL, timeout=120)
+    except (OSError, subprocess.TimeoutExpired):
+        return ""
+    if r.returncode:
+        return ""
+    h = hashlib.sha256()
+    for name in r.stdout.split(b"\0"):
+        try:
+            s = os.lstat(os.path.join(top, os.fsdecode(name))) if name else None
+        except (OSError, ValueError):
+            s = None
+        h.update(name + (b"\0%d %d %d\n" % (s.st_mtime_ns, s.st_ctime_ns, s.st_size) if s else b"\0-\n"))
+    return h.hexdigest()
+
+
+# what names the terminal, the shell or the Claude session, not the setup a command runs in
+SESSION_ENV = re.compile(r"_|PWD|OLDPWD|SHLVL|AI_AGENT|CLAUDE.*|TEMPO_(?:TAG|OWNER|RUN)|TERM|TERM_(?:PROGRAM|SESSION).*|COLORTERM|LC_TERMINAL.*|COLUMNS|LINES|"
+                         r"WINDOWID|STY|WINDOW|(?:TMUX|ITERM|HERDR|HC|KITTY|WEZTERM|GHOSTTY|SSH|XPC|VSCODE)_.*|TMUX|WT_SESSION|STARSHIP_.*|OSC7577_TOKEN|"
+                         r"SECURITYSESSIONID|__CF.*")
+
+
+def surroundings(env):
+    """A hash of the environment a command inherits: the same line may pass against one API_URL and fail against another."""
+    rows = sorted(f"{k}={v}" for k, v in env.items() if not SESSION_ENV.fullmatch(k))
+    return hashlib.sha256("\0".join(rows).encode("utf-8", "surrogatepass")).hexdigest()
 
 
 def tree_line(opts):
@@ -532,6 +566,14 @@ def worker(run, opts, cmd):
         except Exception:  # the load check never fails the run, nor keeps its slot taken
             pass
     waited += named_wait
+    watched, mark = bool(opts.get("task") and opts.get("clean") and opts.get("top")), ""
+    if watched:  # the wait may have been long: the tree the command really starts on counts
+        mark, now = stamp(opts["top"]), tree(opts["cwd"])
+        if now != (opts["head"], True):
+            watched = False
+            if now[0]:
+                opts["head"], opts["clean"] = now
+        (run / "stamp").write_text(mark if watched else "", encoding="utf-8")
     (run / "state").write_text("running", encoding="utf-8")
     start = time.monotonic()
     log, code, job, began, cannot, proc = Path(opts["log"]), 0, None, time.time(), None, None
@@ -576,6 +618,12 @@ def worker(run, opts, cmd):
     killed = code in (137, 143) and not (run / "stopped").exists()
     stopped, kept = ([], []) if cannot else reap_leftovers(run.name, proc, started=began, job=job, command=command_of(run))
     tempo_os.close_job(job)
+    if watched:
+        now = tree(opts["cwd"])
+        if now[0] and now != (opts["head"], True):
+            opts["clean"] = False
+        elif now[0] and mark and stamp(opts["top"]) == mark:
+            (run / "steady").touch()  # a proof of this commit: `twin` may reuse it
 
     fails, total, tail = summary(log, opts["tail"])
     rows = [f"RUN: {opts['label']}  EXIT: {code}  TIME: {clock(took)}  WAITED: {clock(waited + load_wait)}  LOG: {log.as_posix()}",
@@ -673,8 +721,11 @@ def twin(task, key, head, repeats):
                 passed = (run / "code").read_text(encoding="utf-8").strip() == "0"
             except OSError:
                 passed = False
-            return (run, False) if repeats and passed and not o.get("before") else None
+            return (run, False) if repeats and passed and not o.get("before") and (run / "steady").exists() else None
         if here:
+            with contextlib.suppress(FileNotFoundError):  # not written yet: the command has not started
+                if (run / "stamp").read_text(encoding="utf-8") != stamp(key["top"]):
+                    return None
             return (run, True) if alive(o.get("pid")) and not (run / "stopped").exists() else None
     return None
 
@@ -887,7 +938,7 @@ def main(argv=None):
     top, _, common = git_dirs(where) if head else (None, None, None)
     line = cmd[0] if len(cmd) == 1 else shlex.join(cmd)
     pre = env_prefix(env)  # a line from `tempo_config.py cmd` starts with it
-    key = {"line": line[len(pre):] if pre and line.startswith(pre) else line, "env": pre, "repo": common, "top": top,
+    key = {"line": line[len(pre):] if pre and line.startswith(pre) else line, "env": pre, "around": surroundings(os.environ), "repo": common, "top": top,
            "at": os.path.relpath(os.path.realpath(where), os.path.realpath(top)) if top else None}
     if task and tidy and not a.again:
         found = twin(task, key, head, repeats(key["line"], config))

@@ -66,6 +66,13 @@ class Moved(unittest.TestCase):
         new = self.rebased(a="1\n\n\n\n\n2\n")
         self.assertEqual(self.call("moved", new, "--base", self.base), (0, ["BOTH: a"]))
 
+    def test_moved_lists_a_file_the_base_renamed_under_both_names(self):
+        self.git("checkout", "-q", "main")
+        self.git("mv", "a", "z")
+        self.base = self.commit()
+        self.git("rebase", "-q", "main", "feat")
+        self.assertEqual(self.call("moved", self.git("rev-parse", "HEAD"), "--base", self.base), (0, ["BOTH: a", "BOTH: z"]))
+
     def test_carry_keeps_the_pass_only_when_nothing_else_changed(self):
         new = self.rebased(b="2\n")
         carry = lambda head: self.call("carry", head, "--cfg", CFG)

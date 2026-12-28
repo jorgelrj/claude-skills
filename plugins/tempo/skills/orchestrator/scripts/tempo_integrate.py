@@ -53,6 +53,7 @@ the packages the task changes. Prints
   REBASE: DONE  HEAD: <hash>  FROM: <old head>  BASE: <the commit --onto names>      exit 0
   BOTH: <path>[  DOC] | BOTH: NIL    the files the task and the base both changed: what a retest covers (tempo_base.py moved)
   ORDER: WO-NN <old tip>..<new tip>, RENUMBERED, ADR-REF, NOTE: lines
+    Run again after it succeeded, it moves nothing and gives the same FROM and BOTH until their retest is done.
   REBASE: SKIPPED (<command> fails after rebase, run <id>)      exit 1
   REBASE: AGENT | <reason>      exit 3: a conflict, or a dirty worktree; then, once they are known,
   OLD-BASE: <commit the task's own commits start after>  BASE: <new base>
@@ -443,11 +444,18 @@ class Integrate:
                         else f"cannot rebase {branch}: {((r.stderr or r.stdout).strip() or 'failed').splitlines()[-1]}")
 
     def put_back(self, moved):
-        """Every branch a rebase touched, at its old tip again, the task branch last: the worktree ends on it."""
+        """Every branch a rebase touched, at its old tip again, the task branch last: the worktree ends on it. An order's
+        own worktree may hold work that came in meanwhile: that is never reset away, but named."""
         lost = []
-        for tree, branch, tip in reversed(moved):
+        for tree, branch, tip, new in reversed(moved):
             if any(Path(tree, git(tree, "rev-parse", "--git-path", n)).exists() for n in ("rebase-merge", "rebase-apply")):
                 git(tree, "rebase", "--abort", ok=True)
+            if tree != self.wt:
+                if git(tree, "rev-parse", f"refs/heads/{branch}") == new and git(tree, "symbolic-ref", "-q", "HEAD", ok=True) == f"refs/heads/{branch}":
+                    git(tree, "reset", "-q", "--keep", tip, ok=True)
+                if git(tree, "rev-parse", f"refs/heads/{branch}") != tip:
+                    lost.append(f"{branch} to {tip}")
+                continue
             git(tree, "checkout", "-q", branch, ok=True)
             if git(tree, "symbolic-ref", "-q", "HEAD", ok=True) == f"refs/heads/{branch}":  # never reset another branch
                 git(tree, "reset", "-q", "--hard", tip, ok=True)
@@ -455,6 +463,28 @@ class Integrate:
                 lost.append(f"{branch} to {tip}")
         if lost:
             raise Agent(f"could not put back {', '.join(lost)}: do that first")
+
+    def undo(self, moved, setup):
+        """put_back, and the old base's dependencies again when the new base's were installed."""
+        self.put_back(moved)
+        if setup:
+            try:
+                self.setup(self.wt)
+            except Agent as e:
+                print(f"NOTE: the dependencies of the old base are not back: {e}")
+
+    def unrecorded(self, head, onto):
+        """Record a move onto `onto` that nobody wrote down (the session died after the integrator's). It shows when
+        the last integrated head is not in head's history, no recorded move leads there, and the base differs."""
+        report = self.d / "integration.md"
+        last = last_report(report.read_text(encoding="utf-8", errors="replace")) if report.exists() else None
+        if not last or not holds(self.a.repo, head, onto) or git(self.a.repo, "cat-file", "-e", f"{last.head}^{{commit}}", ok=True) is None:
+            return
+        if holds(self.a.repo, last.head, onto) or holds(self.a.repo, head, last.head) or any(holds(self.a.repo, head, m["to"]) for m in tempo_base.moves(self.d)):
+            return
+        both = tempo_base.shared(self.a.repo, tempo_base.fork(self.a.repo, self.a.base, last.head, onto), last.head, onto)
+        tempo_base.record(self.d, last.head, head, both)
+        self.notes.append("this move was not recorded before: a conflict in the BOTH files may have been resolved by hand, so review them")
 
     def rebase(self):
         a = self.a
@@ -482,13 +512,16 @@ class Integrate:
         old = tempo_base.fork(a.repo, a.base, was, onto)
         self.bases = f"\nOLD-BASE: {old}  BASE: {onto}"
         both = tempo_base.shared(a.repo, old, was, onto)
-        moved, tips = [(self.wt, a.task_branch, was)], []
+        self.unrecorded(was, onto)
+        left = tempo_base.pending(a.repo, self.d, was)
+        moved, tips, installed = [(self.wt, a.task_branch, was, None)], [], False
         try:
             self.replay(self.wt, onto, old, a.task_branch)
             a.base = onto
             self.settle_adrs()
             self.head = git(self.wt, "rev-parse", "HEAD")
             if any(p.rpartition("/")[2] in ta.MANIFESTS for p in git(self.wt, "diff", "--name-only", was, self.head).splitlines()):
+                installed = True
                 self.setup(self.wt)
             self.files = set(ta.files_at(self.wt, self.head))
             self.packages = ta.packages_in(self.files)
@@ -498,25 +531,35 @@ class Integrate:
             for cmd, kind in self.check_lines([(check, "check" if check == "typecheck" else "build")], {ta.package_of(p, self.packages) for p in code}) if code else ():
                 self.run(cmd, kind=kind)
                 if self.returned:
-                    self.put_back(moved)
+                    self.undo(moved, installed)
                     print(f"REBASE: SKIPPED ({cmd} fails after rebase, run {self.returned[0][3]})")
                     return 1
             for wo, order, tip, tree in orders:
                 # one cut from another order's branch (a chain) goes onto that order's new tip, which holds its commits already
                 below = next(((o, n) for o, n in reversed(tips) if o != was and holds(a.repo, tip, o)), None)
                 start, target = below or (was if holds(a.repo, tip, was) else git(a.repo, "merge-base", was, tip), self.head)
-                moved.append((tree, order, tip))
+                # the checks above are minutes old, and a rebase that never started must not be put back
+                if tree != self.wt and git(tree, "status", "--porcelain", "--untracked-files=no"):
+                    raise Agent(f"{tree} has uncommitted changes")
+                if git(a.repo, "rev-parse", f"refs/heads/{order}") != tip:
+                    raise Agent(f"{order} got a new commit during the rebase")
+                moved.append((tree, order, tip, None))
                 self.replay(tree, target, start, order)
-                tips.append((tip, git(a.repo, "rev-parse", f"refs/heads/{order}")))
+                new = git(a.repo, "rev-parse", f"refs/heads/{order}")
+                moved[-1] = (tree, order, tip, new)
+                tips.append((tip, new))
             if git(self.wt, "symbolic-ref", "-q", "HEAD", ok=True) != branch:
                 git(self.wt, "checkout", "-q", a.task_branch)
-        except BaseException:
-            self.put_back(moved)
+        except BaseException as e:
+            self.undo(moved, installed and isinstance(e, Exception))
             raise
         finally:
             self.drop_base_tree()
         if self.head != was:
             tempo_base.record(self.d, was, self.head, both)
+        elif left:  # it had moved already, and nothing shows that the retest is done
+            was = left[-1]["from"]
+        both = tempo_base.with_pending(both, left)
         print(f"REBASE: DONE  HEAD: {self.head}  FROM: {was}  BASE: {onto}")
         print("\n".join(tempo_base.both_lines(both, self.config) + [f"ORDER: {wo} {tip}..{new}" for (wo, *_), (tip, new) in zip(orders, tips)]
                         + self.edits + [f"NOTE: {n}" for n in self.notes]))

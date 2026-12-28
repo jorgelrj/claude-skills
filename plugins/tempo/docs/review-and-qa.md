@@ -132,7 +132,7 @@ The build runs too when there is no typecheck command, or when a lockfile, toolc
 - **Only what is new.** An integrate tests what changed since the last commit that passed; in a stack, since the pull request below. After a fix, only the failed tests and the tests the fix affects run.
 - **A failing test** runs again alone, then on the base commit. It is flaky, already failing on the base (neither stops the task), or a failure that goes back to the work order that owns it.
 - **Never a whole folder or suite.** When an order or a saved decision asks for one, TEMPO refuses it. `/tempo:verify` runs everything once, on demand.
-- **Never twice on one commit.** A test that passed on a clean commit is not run again there: a test the builder ran is not repeated by the integrate, and a long run whose shell died is joined or its result printed. A run that failed is never reused.
+- **Never twice on one commit.** A test that passed on a clean commit is not run again there: a test the builder ran is not repeated by the integrate, and a long run whose shell died is joined or its result printed. A run that failed is never reused, nor one from another environment or one whose files changed while it ran.
 - **On a newer base.** A script rebases the task and hands only a conflict to the integrator. Then only the files both the task and the base changed are tested again, whether git merged them cleanly or not. Code resolved by hand also gets a short review. A change in the base that breaks the task without touching one of its files is left to the PR's CI.
 - **What the pull request names:** a changed file with no known test, a file more than 20 tests import (those tests are skipped and counted), a test that cannot run here, and everything refused.
 

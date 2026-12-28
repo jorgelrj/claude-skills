@@ -540,6 +540,28 @@ class SameRun(Base):
         self.commit()
         self.assertEqual(self.call(test)[0], "RUN")
 
+    def test_a_pass_of_another_setup_or_a_changed_tree_is_not_reused(self):
+        test = "sh t.sh a_test.py"
+        self.call(test)
+        self.env.update(API="staging", TERM_SESSION_ID="other")
+        self.assertEqual(self.call(test)[:2], ("RUN", 2))
+        self.env["TERM_SESSION_ID"] = "third"
+        self.assertEqual(self.call(test)[:2], ("REUSED", 2))
+        script = (self.repo / "t.sh").read_text()
+        (self.repo / "t.sh").write_text(script + "echo '# x' >> t.sh; git checkout -q t.sh\n")  # an edit, put back before the end
+        self.commit()
+        self.assertEqual([self.call(test)[:2] for _ in (1, 2)], [("RUN", 3), ("RUN", 4)])
+        (self.repo / "t.sh").write_text(script + "echo x > left.txt\n")
+        self.commit()
+        self.assertRegex(self.call(test)[2].stdout, r"TREE: \w+ dirty")
+        (self.repo / "left.txt").unlink()
+        self.git("config", "status.showUntrackedFiles", "no")
+        (self.repo / "t.sh").write_text(script)
+        self.commit()
+        self.call(test)
+        (self.repo / "new.txt").write_text("x")
+        self.assertEqual(self.call(test)[0], "RUN")
+
     def test_a_run_that_still_goes_is_joined(self):
         (self.repo / "t.sh").write_text(f"echo x >> '{self.log.as_posix()}'\nwhile [ ! -f '{(self.tmp / 'go').as_posix()}' ]; do sleep 0.1; done\n")
         self.commit()
@@ -713,7 +735,9 @@ class Guard(Base):
         register(self.tmp / "cache", [task], {**self.env, "TEMPO_OWNER": "4242"})
         run = "python3 /p/tempo_run.py --task /t"
         self.assertIn("no result", self.hook(f"{run} wait /tmp/tempo-run-a --max 60 && git commit -m x", TEMPO_OWNER="4242").replace("without a result", "no result"))
-        for cmd in (f"{run} wait /tmp/tempo-run-a", f"cd /w && {run} wait /tmp/tempo-run-a", f"{run} -- 'make wait' && ls"):
+        for cmd in (f"{run} wait /tmp/a 2>&1 && ls", f"{run} wait /tmp/a | tail -5 && ls"):
+            self.assertIn("without a result", self.hook(cmd, TEMPO_OWNER="4242"), cmd)
+        for cmd in (f"{run} wait /tmp/tempo-run-a", f"{run} wait /tmp/a || true && ls", f"cd /w && {run} wait /tmp/tempo-run-a", f"{run} -- 'make wait' && ls"):
             self.assertEqual(self.hook(cmd, TEMPO_OWNER="4242"), "", cmd)
 
     def test_rm_through_an_unguarded_variable_is_denied_only_in_a_tempo_session(self):

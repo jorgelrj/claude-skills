@@ -84,7 +84,7 @@ WATCH = re.compile(r"""[^;&|`$()<>\n]*(?:tempo_state\.py["']?\s+watch|tempo_ci\.
 KILLS = re.compile(r"(^|[;&|(\n`])\s*(sudo\s+|xargs\s+(-\S+\s+)*)?(pkill|killall)(\s|$)|\bkill\b[^;&|]*(\$\(|`)\s*pgrep\b|\bpgrep\b[^;&]*\|\s*xargs\b[^;&|]*\bkill\b")
 
 # `tempo_run.py wait ID` exits 0 while the run still goes on, so nothing may follow it with &&.
-WAIT_THEN = re.compile(r"""tempo_run\.py["']?(?:\s+--task\s+\S+)*\s+wait\s[^;&|\n]*&&""")
+WAIT_THEN = re.compile(r"""tempo_run\.py["']?(?:\s+--task\s+\S+)*\s+wait\s(?:[^;&|\n]|>&[\d-]|&>|\|&?(?!\|))*&&""")
 
 
 def quoted_parens_hidden(command):

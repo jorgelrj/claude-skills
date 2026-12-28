@@ -381,6 +381,39 @@ class Rebase(Bench):
         out = self.onto(self.commit("main", {"m5.py": "VALUE = 1  # d\n"}))
         self.assertIn("BOTH: NIL", out)
 
+    def test_a_rebase_run_again_still_names_what_to_retest(self):
+        self.base = self.commit("main", {"m1.py": "VALUE = 1\n\n\n\n\nA = 1\n"})
+        self.commit("wo-1", {"m1.py": "VALUE = 1  # a\n\n\n\n\nA = 1\n"})
+        self.go()
+        was, old = self.git("rev-parse", "feat/x"), self.base
+        new = self.commit("main", {"m1.py": "VALUE = 1\n\n\n\n\nA = 2\n"})
+        first = self.onto(new)
+        self.assertEqual(self.onto(new), first)
+        self.base = old
+        self.assertEqual(self.onto(new), first)
+        (self.d / "base-moves.jsonl").unlink()  # the integrator moved it, and the session died before `moved`
+        again = self.onto(new)
+        self.assertIn(f"FROM: {was}", again)
+        self.assertIn("BOTH: m1.py", again)
+        self.assertIn("NOTE: this move was not recorded", again)
+        self.assertIn("RESULT: PASS", self.go("FIX", orders=()))
+        self.assertEqual(self.names_run(), ["test_m1"])
+        self.assertIn("BOTH: NIL", self.onto(new))
+
+    def test_work_that_came_into_an_order_meanwhile_is_kept(self):
+        self.commit("wo-1", {"m1.py": "VALUE = 1  # a\n"})
+        self.go()
+        for n in (2, 3):
+            self.commit(f"wo-{n}", {f"m{n}.py": "VALUE = 1  # b\n"}, self.git("rev-parse", "feat/x"))
+            self.git("worktree", "add", "-q", str(self.tmp / f"wo{n}"), f"wo-{n}")
+        tips = [self.git("rev-parse", b) for b in ("feat/x", "wo-2", "wo-3")]
+        edited = self.tmp / "wo3" / "m3.py"
+        self.config["commands"]["typecheck"] = f"echo 'VALUE = 5' > {shlex.quote(edited.as_posix())}"  # while the check runs
+        out = self.onto(self.commit("main", {"m5.py": "VALUE = 1  # c\n"}), orders=(2, 3))
+        self.assertIn("REBASE: AGENT | " + str(edited.parent) + " has uncommitted changes", out)
+        self.assertEqual(edited.read_text(), "VALUE = 5\n")
+        self.assertEqual([self.git("rev-parse", b) for b in ("feat/x", "wo-2", "wo-3")], tips)
+
     def test_orders_move_too_and_a_chain_stays_a_chain(self):
         one = self.commit("wo-1", {"m1.py": "VALUE = 1  # a\n"})
         self.commit("wo-2", {"m2.py": "VALUE = 1  # b\n"}, one)

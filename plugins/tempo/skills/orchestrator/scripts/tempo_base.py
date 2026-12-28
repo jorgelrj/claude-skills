@@ -33,7 +33,8 @@ Usage: tempo_base.py sync --repo R --branch B [--remote NAME] [--offline] [--tim
                            [--resolved PATH ...] [--cfg CMD]
        tempo_base.py carry --task DIR --repo R --from OLD_HEAD --to HEAD --cfg CMD
 `moved` prints one `BOTH: <path>` line per file, with `  DOC` at its end when no build, lint or test reads it, or
-`BOTH: NIL`. --resolved: a file whose conflict was resolved by hand is always listed.
+`BOTH: NIL`. --resolved: a file whose conflict was resolved by hand is always listed. So are the files of an earlier move
+that no passed integrate or QA covers yet.
 `carry` prints `CARRY: OK <report> holds at <head>` (twice changes nothing), or `CARRY: NO | <why>` and exits 3: QA has to
 run. It refuses when QA did not pass, or code changed between the head QA saw and OLD_HEAD, or after the move.
 `sync` prints:
@@ -59,7 +60,7 @@ if sys.platform == "win32":  # the console code page cannot carry every characte
 
 
 def git(repo, *args, timeout=60, check=True):
-    p = subprocess.run(["git", "-C", repo, *args], capture_output=True, text=True, timeout=timeout)
+    p = subprocess.run(["git", "-C", repo, *args], capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=timeout)
     if check and p.returncode != 0:
         raise RuntimeError(f"git {' '.join(args)}: {(p.stderr or p.stdout).strip()}")
     return p
@@ -216,9 +217,12 @@ def fork(repo, recorded, head, base):
 
 
 def shared(repo, old, head, base):
-    """The files both sides changed since `old`, a rename as both its names. Git may have merged them without a word."""
-    theirs = set(names(repo, old, base))
-    return [p for p in names(repo, old, head) if p in theirs]
+    """The files both sides changed since `old`, a rename as both its names. Git may have merged them without a word.
+    One the base renamed is listed under its new name too: that is where git put the task's edit."""
+    theirs, mine = set(names(repo, old, base)), names(repo, old, head)
+    parts = git(repo, "diff", "--name-status", "-M", "--diff-filter=R", "-z", old, base).stdout.split("\0")
+    renamed = dict(zip(parts[1::3], parts[2::3]))  # status, old name, new name
+    return list(dict.fromkeys(q for p in mine if p in theirs for q in (p, renamed.get(p)) if q))
 
 
 def both_lines(paths, config):
@@ -232,19 +236,49 @@ def record(task, old, new, both):
 
 
 def moves(task):
-    """The recorded moves of the task branch, oldest first; a line that cannot be read is left out."""
+    """The recorded moves of the task branch, oldest first, one recorded twice as one; a line that cannot be read is left out."""
     try:
         lines = (Path(task) / MOVES).read_text(encoding="utf-8").splitlines()
     except OSError:
         return []
-    out = []
+    out = {}
     for line in lines:
         try:
             m = json.loads(line)
-            out.append({"from": str(m["from"]), "to": str(m["to"]), "both": [str(p) for p in m["both"]]})
+            both = out.setdefault((str(m["from"]), str(m["to"])), [])
+            both += [str(p) for p in m["both"] if str(p) not in both]
         except (ValueError, KeyError, TypeError):
             continue
+    return [{"from": old, "to": new, "both": both} for (old, new), both in out.items()]
+
+
+def pending(repo, task, head):
+    """The recorded moves that led to head and whose retest is not done, oldest first: a session may have died after a
+    move. Done means that the last QA PASS covers it, or, before any PASS, a passed integration.md."""
+    import tempo_audit  # inside functions: `sync` needs none of it
+    import tempo_evidence
+    import tempo_integrate
+    read = lambda p: p.read_text(encoding="utf-8", errors="replace") if p and p.exists() else ""
+    task, done = Path(task), []
+    qa = read(tempo_audit.newest(task, r"qa-r(\d+)\.md"))
+    seen = tempo_audit.qa_head(qa) if re.match(r"[-*\s]*PASS\b", tempo_audit.section(qa, 6)) else None
+    if seen:
+        done = [c for c, _ in tempo_evidence.trail(repo, task / "stamp-moves.txt", seen)]
+    elif (last := tempo_integrate.last_report(read(task / "integration.md"))) and last.passed:
+        done = [last.head]
+    out = []
+    for m in reversed(moves(task)):
+        if not ancestor(repo, m["to"], head):
+            continue
+        if any(ancestor(repo, m["to"], c) for c in done):
+            break
+        out.insert(0, m)
+        head = m["from"]
     return out
+
+
+def with_pending(both, left):
+    return list(dict.fromkeys([*both, *(p for m in left for p in m["both"])]))
 
 
 def commit(repo, ref):
@@ -268,8 +302,9 @@ def moved(a):
         raise RuntimeError(f"{a.new} does not hold the base {a.base}")
     both = shared(a.repo, fork(a.repo, a.old_base, old, base), old, base)
     both += [p for p in a.resolved if p not in both]
-    if old != new and {"from": old, "to": new, "both": both} not in moves(a.task):
+    if old != new and not any((m["from"], m["to"]) == (old, new) and set(both) <= set(m["both"]) for m in moves(a.task)):
         record(a.task, old, new, both)
+    both = with_pending(both, pending(a.repo, a.task, new))
     print("\n".join(both_lines(both, config_of(a.cfg, a.repo) if a.cfg else {})))
     return 0
 
