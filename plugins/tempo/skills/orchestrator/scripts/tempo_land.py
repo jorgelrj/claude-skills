@@ -20,10 +20,11 @@ Usage: tempo_land.py <command> [args]
                                    nothing. --docs-only applies the docs of a task that was dropped, nothing else.
   run    --scheduled               every task of this machine that waits on a merge, and nothing else. It leaves a
                                    task alone that a live session or fleet supervisor finishes by itself. What failed
-                                   for want of the network or a login is tried again later, at growing intervals.
+                                   for want of the network or a login, or a PR that `gh` cannot read, is tried again
+                                   later, at growing intervals.
   note                             what the last message of a run says on the time after the merge. LANDING: JOB, or
-                                   LANDING: BY-HAND when no scheduled job is installed, it stopped, or it cannot read
-                                   GitHub. Exit 0
+                                   LANDING: BY-HAND when no scheduled job is installed, it stopped, was installed with
+                                   the landing turned off, or cannot read GitHub. Exit 0
   probe                            what this process can reach: `gh`, and the ticket tool of each checkout that moves
                                    tickets at the merge. One JSON line. The install step runs it from the job itself.
 
@@ -78,6 +79,9 @@ PR_URL = re.compile(r"^https?://([^/]+)/([^/]+/[^/]+)/pull/(\d+)")
 FIELDS = "state,mergeCommit,headRefOid,headRefName,baseRefName"
 WATCHING = re.compile(r"CI-WAIT: (?:watch PR|the fleet watches|children watch their PRs)")
 OTHER_FLOWS = ("QA", "INV")
+STEP_MAX = 120         # seconds one script it calls may take
+GIT_MAX, TEARDOWN_MAX = 60, 120  # seconds, in the scheduled run: well below tempo_notify.LAND_MAX, so one task that hangs
+#                                  is put off and the others still land
 CHAIN = 25             # PRs of one stack followed at most
 TICKET_TRIES = 24      # about a day; a ticket that cannot be moved this often is left to the person
 RETRY_MINUTES = (5, 15, 60)
@@ -121,11 +125,18 @@ def cfg(repo, *args):
 
 def state(*args):
     """One tempo_state.py command. Unread when it refuses."""
-    r = subprocess.run([sys.executable, str(HERE / "tempo_state.py"), "--no-import", *map(str, args)],
-                       stdin=subprocess.DEVNULL, capture_output=True, text=True, encoding="utf-8", errors="replace")
+    r = script(HERE / "tempo_state.py", "--no-import", *args)
     if r.returncode:
         raise Unread("tempo_state.py: " + ((r.stderr or r.stdout).strip().splitlines() or [f"exit {r.returncode}"])[-1])
     return r.stdout
+
+
+def script(path, *args):
+    try:
+        return subprocess.run([sys.executable, str(path), *map(str, args)], stdin=subprocess.DEVNULL, capture_output=True,
+                              text=True, encoding="utf-8", errors="replace", timeout=STEP_MAX)
+    except (OSError, subprocess.TimeoutExpired) as e:
+        raise Unread(f"{path.name}: {e}") from e
 
 
 class Reads:
@@ -295,19 +306,40 @@ def unread_prs(st):
     return [e for e in st.get("prs") or [] if (e.get("state") or "OPEN") not in ("MERGED", "CLOSED")]
 
 
+def put_off(st, url, now):
+    """Whether a PR that `gh` could not read is not asked for again yet."""
+    return now < float((((st.get("landing") or {}).get("unread") or {}).get(url) or {}).get("next") or 0)
+
+
+def to_ask(st, waits):
+    """The PRs of a task whose merge the scheduled run still has to look at: the open ones, and those a session recorded
+    as merged without landing them, which tempo_state.py marks `pending` and a task parked at its merge shows itself."""
+    here = st.get("landing") or {}
+    return unread_prs(st) + [e for e in st.get("prs") or [] if e.get("state") == "MERGED" and (waits or here.get("pending"))
+                             and e["url"] not in (here.get("prs") or {})]
+
+
 def due(st, kids, scheduled, now):
-    """Whether a task has something to land. The scheduled run takes a task only from the merge it sees itself: one whose
-    PRs were all recorded as merged before is settled, or its session was at it."""
+    """Whether a task has something to land. For the scheduled run, a DONE task whose PRs an older TEMPO recorded as merged
+    is settled."""
     found = [s for s in [st, *(k for _, k in kids)] if s]
     if st.get("flow") in OTHER_FLOWS or not any(s.get("prs") for s in found):
         return False
     here = st.get("landing") or {}
-    if any(unread_prs(s) for s in found):
-        return True
-    if here.get("done"):
-        return bool(here.get("left")) and not scheduled
-    # a child's record counts too: a run that was cut short may have written that one only
-    return not scheduled or (any(s.get("landing") for s in found) and now >= float(here.get("next") or 0))
+    if scheduled:
+        if any(not put_off(s, e["url"], now) for s in found for e in to_ask(s, parked(st))):
+            return True
+        # a child's record counts too: a run that was cut short may have written that one only
+        return not here.get("done") and any((s.get("landing") or {}).get("prs") for s in found) \
+            and now >= float(here.get("next") or 0)
+    return any(unread_prs(s) for s in found) or not here.get("done") or bool(here.get("left"))
+
+
+def later(here, at):
+    """Put the next try off, at growing intervals."""
+    if at >= float(here.get("next") or 0):
+        n = int(here.get("tries") or 0)
+        here.update(tries=n + 1, next=at + 60 * RETRY_MINUTES[min(n, len(RETRY_MINUTES) - 1)])
 
 
 class Landing:
@@ -332,11 +364,16 @@ class Landing:
     def read_prs(self, d, st):
         """[(entry, verdict)] of one task folder, and what GitHub said recorded in its state."""
         known = (st.get("landing") or {}).get("prs") or {}
-        found = []
+        found, at = [], time.time()
         for e in st.get("prs") or []:
             v = known.get(e["url"])
-            found.append((e, v if v and v.get("final") else verdict(e, root_of(d), self.reads)))
+            if not (v and v.get("final")):
+                v = {"state": None, "final": None, "put_off": True} if not self.by_hand and put_off(st, e["url"], at) \
+                    else verdict(e, root_of(d), self.reads)
+            found.append((e, v))
         for e, v in found:
+            if v.get("put_off"):
+                continue
             if v["state"] is None:  # its recorded state stays, so the next run asks again
                 self.out("RETRY", f"{e['url']}: {v['why']}", d)
             elif v.get("unread"):
@@ -360,7 +397,21 @@ class Landing:
             changed = False
             for e in s.get("prs") or []:
                 v = next((v for x, v in found if x["url"] == e["url"]), None)
-                if not v or v["state"] not in ("MERGED", "CLOSED"):
+                if not v or v.get("put_off"):
+                    continue
+                if v["state"] is None:
+                    if not self.by_hand:
+                        later(s.setdefault("landing", {}).setdefault("unread", {}).setdefault(e["url"], {}), at)
+                        changed = True
+                    continue
+                here = s.get("landing") or {}
+                if (here.get("unread") or {}).pop(e["url"], None):
+                    changed = True
+                    if not here["unread"]:
+                        del here["unread"]
+                    if not here:
+                        del s["landing"]
+                if v["state"] not in ("MERGED", "CLOSED"):
                     continue
                 if e.get("state") != v["state"]:
                     e["state"], changed = v["state"], True
@@ -370,6 +421,8 @@ class Landing:
                     if prs.get(e["url"]) != keep:
                         prs[e["url"]], changed = keep, True
                         s["landing"].pop("done", None)
+                    if s["landing"].pop("pending", None):
+                        changed = True
             return changed
         tempo_state.change(d, record)
         return found
@@ -421,7 +474,7 @@ class Landing:
                 else:
                     where += ["--layer", "package"]
                 self.apply(d, ["--repo", root, "--sha", self.docs_commit(root, found), *where])
-            except (Unread, ValueError, KeyError, IndexError) as e:
+            except (Unread, RuntimeError, ValueError, KeyError, IndexError) as e:
                 self.again(f"{layer}: {e}", d)
 
     def docs_commit(self, root, found):
@@ -437,9 +490,7 @@ class Landing:
         raise Unread("the merge commit is not in this checkout, and neither is its base")
 
     def apply(self, d, args):
-        r = subprocess.run([sys.executable, str(DOCS), "apply", "--task-dir", str(d), "--keep-changed", *map(str, args),
-                            *(["--dry-run"] if self.dry else [])],
-                           stdin=subprocess.DEVNULL, capture_output=True, text=True, encoding="utf-8", errors="replace")
+        r = script(DOCS, "apply", "--task-dir", d, "--keep-changed", *args, *(["--dry-run"] if self.dry else []))
         if r.returncode:
             raise Unread((r.stderr.strip().splitlines() or [f"exit {r.returncode}"])[-1])
         for line in r.stdout.splitlines():
@@ -548,15 +599,23 @@ class Landing:
         final = next((v["final"] for e, v in found if v["final"] and (not main or e["url"] == main["url"])
                       and not e.get("checkout")), None)
         try:
+            if not final and st.get("base_branch") and made_here(st["base_branch"]):
+                # its own base is another task's branch: work that is only there never shipped
+                final = (self.reads.config(root).get("git") or {}).get("base_branch") or tempo_branches.remote_default(root, "origin")
+                if not final:
+                    return self.out("HOLD", f"its base {st['base_branch']} is a task's branch, and the final base is not known", d)
             lines = finish(root, d, self.reads.config(root), self.dry, final,
                            [(v["branch"], v["head"]) for _, v in found if v["final"]])
         except (Unread, RuntimeError, OSError) as e:
             return self.again(f"cleanup: {e}", d)
+        lost = [x for x in lines if x.startswith("KEPT ") and not (found and RETRY.search(x)) and UNSHIPPED.search(x)
+                and not x.startswith(tuple(safe)) and not re.search(r"\(PR \S+ (?:merged|closed) into .* not there\)$", x)]
         for line in lines:
-            if line.startswith("KEPT ") and found and RETRY.search(line):
+            if line.startswith("KEPT ") and found and (RETRY.search(line) or (
+                    # free once the person switches away; a worktree that a person has to look at holds it until then
+                    line.endswith(IN_USE) and not lost and not line.startswith(tuple(safe)))):
                 self.again(line, d)
-            elif (line.startswith("KEPT ") and UNSHIPPED.search(line) and not line.startswith(tuple(safe))
-                  and not re.search(r"\(PR \S+ (?:merged|closed) into .* not there\)$", line)):
+            elif line in lost:
                 self.leave(line, d)
             elif not line.startswith("#"):
                 self.out("CLEANUP", line, d)
@@ -567,6 +626,9 @@ class Landing:
         members = [(self.d, self.st), *self.kids]
         plain = self.st.get("flow") in OTHER_FLOWS  # it only looked at a PR
         read = [(d, st, self.read_prs(d, st) if st and not plain else []) for d, st in members]
+        if not self.by_hand and any(v["state"] == "MERGED" for _, _, found in read for _, v in found):
+            # before the steps: a run killed in one of them comes back to this task later, after the others
+            tempo_state.change(self.d, lambda s: later(s.setdefault("landing", {}), time.time()))
         for d, st, found in read:
             if found:
                 self.docs(d, st, found)
@@ -584,7 +646,8 @@ class Landing:
             if mine and self.end(d, st):
                 self.cleanup(d, found)
             elif st and done(st) and self.own:  # asked for by hand: what is safe goes, whatever its PRs do
-                self.cleanup(d, found)
+                if not any(v["state"] == "MERGED" and not v["final"] for _, v in found):  # on HOLD: all of it stays
+                    self.cleanup(d, found)
             elif mine:
                 ended = False
         whole = whole and ended
@@ -597,8 +660,7 @@ class Landing:
         left, again, at = list(dict.fromkeys(self.left)), bool(self.retry), time.time()
 
         def record(s):
-            here = s.get("landing")
-            if here is None and not (whole or again or merged):
+            if not (whole or again or merged):
                 return False
             here = s.setdefault("landing", {})
             before = json.dumps(here, sort_keys=True)
@@ -606,17 +668,17 @@ class Landing:
             if whole and not again:
                 here.setdefault("done", dt.datetime.now().strftime("%Y-%m-%d %H:%M"))
                 here.pop("next", None), here.pop("tries", None)
-            elif at >= float(here.get("next") or 0):  # an open follow-up or a task at work is looked at again too
-                n = int(here.get("tries") or 0)
-                here.update(tries=n + 1, next=at + 60 * RETRY_MINUTES[min(n, len(RETRY_MINUTES) - 1)])
+            else:  # an open follow-up or a task at work is looked at again too
+                later(here, at)
             return json.dumps(here, sort_keys=True) != before
         tempo_state.change(self.d, record, event={"ev": "land", "left": len(left), "retry": len(self.retry)})
 
 
 # lines of `finish` that another run may settle, and those that name work found nowhere else
-RETRY = re.compile(r"builds on it|could not|failed|not fetched|cannot be checked|moved while checking")
+RETRY = re.compile(r"builds on it|could not|failed|not fetched|cannot be checked|moved while checking|remove refused")
+IN_USE = "(checked out in a worktree)"
 UNSHIPPED = re.compile(r"commits? not in|not there|uncommitted|submodule commits|neither in the base|locked|pushed after it|"
-                       r"not one of the task's|folder gone")
+                       r"not one of the task's|folder gone|too many to copy")
 
 
 def finish(root, d, config, dry, final=None, heads=()):
@@ -682,10 +744,15 @@ def wanted(d, st, kids, a, now):
 def cmd_run(a, say=print):
     if a.scheduled:
         if os.environ.get("TEMPO_LAND") == "0":
+            job_record(off=True)
             return 0
-        os.environ.setdefault("GIT_TERMINAL_PROMPT", "0")  # nobody is there to answer
-        os.environ.setdefault("GIT_SSH_COMMAND", "ssh -o BatchMode=yes")
+        if job_seen().get("off"):
+            job_record()
+        # nobody is there to answer. No GIT_SSH_COMMAND: it would win over the key the person set in core.sshCommand
+        os.environ.setdefault("GIT_TERMINAL_PROMPT", "0")
+        os.environ.setdefault("SSH_ASKPASS_REQUIRE", "never")
         os.environ.setdefault("GH_PROMPT_DISABLED", "1")
+        tempo_branches.GIT_MAX, tempo_branches.TEARDOWN_MAX = GIT_MAX, TEARDOWN_MAX
     with tempo_state.lease("landing", wait=0 if a.scheduled else 120) as mine:
         if not mine:
             if not a.scheduled:
@@ -693,13 +760,21 @@ def cmd_run(a, say=print):
             return 0 if a.scheduled else 1
         reads, now = Reads(), time.time()
         todo = [u for u in units(a) if wanted(*u, a, now)]
+        todo.sort(key=lambda u: float((u[1].get("landing") or {}).get("next") or 0))  # one just tried goes last
         reads.fetch([e["url"] for _, st, kids in todo for s in [st, *(k for _, k in kids)] if s for e in s.get("prs") or []
-                     if not (((s.get("landing") or {}).get("prs") or {}).get(e["url"]) or {}).get("final")])
+                     if PR_URL.match(str(e["url"])) and not (a.scheduled and put_off(s, e["url"], now))
+                     and not (((s.get("landing") or {}).get("prs") or {}).get(e["url"]) or {}).get("final")])
         if a.scheduled and reads.asked:
-            job_record(reads.why if reads.failed == reads.asked else None)
-        if reads.asked and reads.failed == reads.asked and a.scheduled:  # one line, not one for each PR at each tick
-            say(f"LAND: GitHub cannot be read: {reads.why}")
-            return 0
+            why = None
+            if reads.failed == reads.asked:  # is it `gh`, or only PRs that are gone?
+                try:
+                    gh("api", "user", "--jq", ".login")
+                except Unread as e:
+                    why = str(e)
+            job_record(why or "ok")
+            if why:  # one line, not one for each PR at each tick
+                say(f"LAND: GitHub cannot be read: {why}")
+                return 0
         ran = []
         for d, st, kids in todo:
             job = Landing(d, st, kids, reads, say, a.dry_run, own=not a.scheduled and not a.task)
@@ -720,22 +795,27 @@ def job_file():
     return Path(tempo_procs.HOME_CACHE) / "notify" / JOB_FILE
 
 
-def job_record(why):
-    """What the scheduled job could reach, for `note`."""
+def job_record(gh=None, off=False):
+    """What the scheduled job could reach, or that it was installed with the landing turned off, for `note`."""
     try:
         import tempo_notify
-        tempo_notify.write_json(job_file(), {"at": time.time(), "gh": why or "ok"})
+        tempo_notify.write_json(job_file(), {"at": time.time(), **({"gh": gh} if gh else {}), **({"off": True} if off else {})})
     except OSError:
         pass
+
+
+def job_seen():
+    try:
+        seen = json.loads(job_file().read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        seen = None
+    return seen if isinstance(seen, dict) else {}
 
 
 def cmd_note(a, say=print):
     import tempo_notify_install as install
     jobs, last = install.installed(), install.last_tick()
-    try:
-        seen = json.loads(job_file().read_text(encoding="utf-8")).get("gh")
-    except (OSError, ValueError, AttributeError):
-        seen = None
+    seen = job_seen()
     try:
         quiet = (dt.datetime.now() - dt.datetime.strptime(last, install.STAMP)).total_seconds() / 60
     except ValueError:
@@ -747,8 +827,10 @@ def cmd_note(a, say=print):
         why = "no scheduled job is installed (`/tempo:notify install` adds it)"
     elif quiet is None or quiet > max(60, 3 * every):
         why = f"the scheduled job has not run since {last}" if quiet is not None else "the scheduled job never ran"
-    elif seen not in (None, "ok"):
-        why = f"the scheduled job cannot read GitHub ({seen})"
+    elif seen.get("off"):
+        why = "the scheduled job was installed with TEMPO_LAND=0 (`/tempo:notify install` without it turns the landing on)"
+    elif seen.get("gh") not in (None, "ok"):
+        why = f"the scheduled job cannot read GitHub ({seen['gh']})"
     else:
         say("LANDING: JOB After the merge the scheduled job moves the ticket, applies the local docs and cleans up.")
         return 0

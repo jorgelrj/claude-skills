@@ -28,7 +28,8 @@ import json, os, pathlib, subprocess, sys
 stub, a = pathlib.Path(os.environ["STUB"]), sys.argv[1:]
 prs = json.loads((stub / "prs.json").read_text())
 if a[:2] == ["pr", "view"]:
-    print(json.dumps(next(p for p in prs if p["url"] == a[2])))
+    found = next((p for p in prs if p["url"] == a[2]), None)
+    print(json.dumps(found)) if found else sys.exit("could not resolve to a PullRequest")
 elif a[:2] == ["pr", "list"]:
     key, name = ("--base", "baseRefName") if "--base" in a else ("--head", "headRefName")
     want = a[a.index("--state") + 1].upper()
@@ -171,6 +172,70 @@ class Land(unittest.TestCase):
         self.assertEqual(self.branches(), ["main"])
         self.assertTrue(tempo_state.read(d)["landing"]["done"])
 
+    def test_cleanup_deletes_nothing_of_a_task_merged_only_into_the_pr_below(self):
+        self.task("T-001", "feat/a", 1)
+        self.task("T-002", "feat/b", 2, base="feat/a", start="feat/a")
+        self.merge(2, "feat/a")
+        out = self.run_land("--repo", str(self.repo))
+        self.assertIn(f"HOLD: repo/T-002 {PR}2", out)
+        self.assertEqual(["feat/b" in self.branches(x) for x in (self.repo, self.origin)], [True, True], out)
+
+    def test_a_pr_that_cannot_be_read_holds_up_no_other_task(self):
+        a = self.task("T-001", "feat/a", 1)
+        b = self.task("T-002", "feat/b", 2)
+        self.merge(1, "main")
+        self.tracker = "WARN: AB-1 not moved"
+        self.run_land()
+        self.prs, self.tracker = [p for p in self.prs if not p["url"].endswith("/2")], "MOVED: AB-1 -> In QA"
+        self.save()
+        self.due_now(a)
+        out = self.run_land()
+        self.assertIn(f"RETRY: repo/T-002 {PR}2: gh: could not resolve", out)
+        self.assertIn("merged", tempo_state.read(a)["synced"])
+        self.assertEqual(L.job_seen()["gh"], "ok")
+        self.assertNotIn("T-002", self.run_land())  # put off
+        self.assertGreater(tempo_state.read(b)["landing"]["unread"][f"{PR}2"]["next"], 0)
+
+    def test_a_merge_that_a_dead_session_recorded_is_landed(self):
+        for n, more in ((1, {"stage": "CI-WAIT", "status": "RUNNING", "next": "CI-WAIT: watch PR 1"}), (2, {})):
+            d = self.task(f"T-00{n}", f"feat/{n}", n, **more)
+            self.git(self.repo, "fetch", "-q", "origin")
+            self.merge(n, "main")
+            r = _inproc.run_main(tempo_state.main, ["pr", str(d), "merged", f"{PR}{n}"], cwd=self.repo)
+            self.assertEqual(r.returncode, 0, r.stderr)
+            self.assertIn(f"LANDED: repo/T-00{n}", self.run_land())
+            self.assertTrue(tempo_state.read(d)["landing"]["done"])
+        self.assertEqual(self.branches(), ["main"])
+
+    def test_a_branch_the_person_has_checked_out_goes_once_it_is_free(self):
+        d = self.task("T-001", "feat/a", 1)
+        self.merge(1, "main")
+        self.git(self.repo, "switch", "-q", "feat/a")
+        self.assertIn("RETRY: repo/T-001 KEPT feat/a (checked out in a worktree)", self.run_land())
+        self.git(self.repo, "switch", "-q", "main")
+        self.due_now(d)
+        self.run_land()
+        self.assertEqual((self.branches(), bool(tempo_state.read(d)["landing"]["done"])), (["main"], True))
+
+    def test_a_task_that_hangs_is_put_off_and_goes_after_the_others(self):
+        for n in (1, 2):
+            self.task(f"T-00{n}", f"feat/{n}", n)
+            self.git(self.repo, "fetch", "-q", "origin")
+            self.merge(n, "main")
+        seen, real = [], L.Landing.docs
+
+        def docs(job, d, st, found):
+            seen.append(d.name)
+            if len(seen) == 1:
+                raise KeyboardInterrupt  # the tick killed it
+            return real(job, d, st, found)
+        with mock.patch.object(L.Landing, "docs", docs):
+            with self.assertRaises(KeyboardInterrupt):
+                L.main(["run", "--scheduled"])
+            self.run_land()
+        self.assertNotEqual(seen[0], seen[1])
+        self.assertEqual(len(seen), 2)
+
     def test_a_doc_the_person_changed_is_skipped_and_listed(self):
         d = self.task("T-001", "feat/a", 1)
         (self.home / "arch.md").write_text("# Arch\n\nmine\n")
@@ -243,6 +308,11 @@ class Land(unittest.TestCase):
         with mock.patch.object(tempo_notify_install, "installed", return_value=["cron"]), \
                 mock.patch.object(tempo_notify_install, "last_tick", return_value=now), \
                 mock.patch.object(tempo_notify_install, "settings", return_value={"notify": {}}):
+            self.assertRegex(note(), "^LANDING: JOB ")
+            with mock.patch.dict(os.environ, {"TEMPO_LAND": "0"}):
+                L.main(["run", "--scheduled"])
+            self.assertRegex(note(), "^LANDING: BY-HAND .*installed with TEMPO_LAND=0")
+            self.run_land()
             self.assertRegex(note(), "^LANDING: JOB ")
             L.job_record("gh: not logged in")
             self.assertRegex(note(), r"^LANDING: BY-HAND .*cannot read GitHub \(gh: not logged in\)")

@@ -38,7 +38,9 @@ its worktrees are ended. Then:
              branches: two checkouts can share an absolute root and a task id. Never the main checkout, never
              another task's. A worktree that fails any of this but holds a task branch or bears a task id is
              KEPT and named. One is removed only when it is not locked and `git status` lists nothing (ignored
-             files, such as setup's links, do not count, but each is named on an IGNORED line). With --cfg, the worktree's teardown lines (`<cfg> teardown --worktree`) run first;
+             files, such as setup's links, do not count, but each is named on an IGNORED line, and those that no build
+             made and the main checkout lacks, an edited .env say, are copied to worktree-files/<worktree>/ in the
+             task folder first; more than 500 of them or 20 MB keep the worktree). With --cfg, the worktree's teardown lines (`<cfg> teardown --worktree`) run first;
              a failed one keeps the worktree. Then `git worktree remove` without --force, so git still refuses a
              file written after the check; its reason is printed. Git refuses every worktree with initialized
              submodules (setup fills them), so such a worktree is checked again after teardown, its submodules
@@ -109,14 +111,16 @@ KEPT <branch> (<reason>); SKIPPED <task branch> when it does not exist; PUSHED <
 finish also prints REMOVED <worktree> (<branch>), WOULD-REMOVE or KEPT <worktree> (<reason>), and the remote's
 lines as <remote>/<branch>. Before the REMOVED or WOULD-REMOVE line of a worktree that holds git-ignored files (a build
 folder, an .env, a QA tool install, inside its submodules too; links left out), an IGNORED <worktree> (<n> git-ignored paths go with it: ...) line
-names them: git deletes them with the worktree.
+names them: git deletes them with the worktree. A SAVED (or WOULD-SAVE) line after it names those that were copied, and where to.
 Exit 0 ok, 1 error.
 """
 import argparse
+import filecmp
 import fnmatch
 import json
 import os
 import re
+import shutil
 import subprocess
 import sys
 from pathlib import Path
@@ -134,8 +138,15 @@ if sys.platform == "win32":  # the console code page cannot carry every characte
             _s.reconfigure(encoding="utf-8", errors="replace")
 
 
+GIT_MAX = None      # seconds one git call may take; the scheduled landing sets both
+TEARDOWN_MAX = 600  # seconds one teardown line may take
+
+
 def git(repo, *args, check=True):
-    r = subprocess.run(["git", "-C", str(repo), *args], capture_output=True, text=True)
+    try:
+        r = subprocess.run(["git", "-C", str(repo), *args], capture_output=True, text=True, timeout=GIT_MAX)
+    except subprocess.TimeoutExpired as e:
+        raise RuntimeError(f"git {' '.join(args)}: no answer in {GIT_MAX} s") from e
     if check and r.returncode != 0:
         raise RuntimeError(f"git {' '.join(args)}: {r.stderr.strip()}")
     return r
@@ -433,7 +444,7 @@ def run_teardown(repo, cfg, path):
         if not line.strip() or line.lstrip().startswith("#"):
             continue
         try:
-            t = subprocess.run(tempo_os.shell(line), cwd=repo, capture_output=True, text=True, timeout=600,
+            t = subprocess.run(tempo_os.shell(line), cwd=repo, capture_output=True, text=True, timeout=TEARDOWN_MAX,
                                stdin=subprocess.DEVNULL)
         except (OSError, subprocess.TimeoutExpired) as e:
             return f"teardown failed: {e}"
@@ -443,6 +454,13 @@ def run_teardown(repo, cfg, path):
 
 
 IGNORED_SHOWN = 8
+# git-ignored folders that tools make again
+BUILT = re.compile(r"(?:node_modules|bower_components|build|dist|out|target|obj|vendor|tmp|temp|logs|coverage|htmlcov|_build|"
+                   r"dist-newstyle|test-results|playwright-report|Pods|DerivedData|__pycache__|venv|\.venv|\.tox|\.nox|\.eggs|"
+                   r"\.gradle|\.kotlin|\.cxx|\.build|\.swiftpm|\.dart_tool|\.next|\.nuxt|\.svelte-kit|\.angular|\.turbo|\.expo|"
+                   r"\.terraform|\.nyc_output|\.stack-work|\.playwright-mcp|\.?[\w-]*cache|cmake-build-.*|.*\.egg-info)")
+SAVED = "worktree-files"  # in the task folder
+SAVE_FILES, SAVE_BYTES = 500, 20_000_000
 
 
 def submodule_paths(path):
@@ -464,6 +482,55 @@ def ignored_files(path):
         pre = Path(os.path.relpath(d, path)).as_posix() + "/" if d != path else ""
         found += [pre + rel for rel in r.stdout.splitlines() if rel and not Path(d, rel.rstrip("/")).is_symlink()]
     return found
+
+
+def to_save(repo, path, ignored):
+    """The files among a worktree's `ignored` paths that may be a person's own, as relative paths: not in a build folder,
+    not a link, and not the same as the main checkout's file (setup copied it)."""
+    found = []
+    for rel in ignored:
+        if any(BUILT.fullmatch(x) for x in Path(rel).parts[:None if rel.endswith("/") else -1]):
+            continue
+        files = [Path(rel)]
+        if rel.endswith("/"):
+            files = []
+            for top, dirs, names in os.walk(Path(path, rel)):
+                if "pyvenv.cfg" in names or "CACHEDIR.TAG" in names:  # a virtual environment, a cache
+                    dirs[:] = []
+                    continue
+                dirs[:] = [x for x in dirs if not BUILT.fullmatch(x)]
+                files += [Path(os.path.relpath(Path(top, x), path)) for x in names]
+        for f in files:
+            here, main = Path(path, f), Path(repo, f)
+            if here.is_symlink() or not here.is_file() or f.suffix == ".pyc" or f.name == ".DS_Store":
+                continue
+            if not (main.is_file() and filecmp.cmp(here, main, shallow=False)):
+                found.append(f)
+    return found
+
+
+def save_ignored(repo, path, ignored, folder, dry):
+    """Copy the git-ignored files of worktree `path` that may be a person's own to `folder`/<worktree>. None, or why the
+    worktree has to stay."""
+    try:
+        files = to_save(repo, path, ignored)
+        if not files:
+            return None
+        names = ", ".join(f.as_posix() for f in files[:IGNORED_SHOWN]) + (
+            f", and {len(files) - IGNORED_SHOWN} more" if len(files) > IGNORED_SHOWN else "")
+        if len(files) > SAVE_FILES or sum(Path(path, f).stat().st_size for f in files) > SAVE_BYTES:
+            return f"{len(files)} git-ignored files that no build made are too many to copy: {names}"
+        to = Path(folder, Path(path).name)
+        if not dry:
+            to.mkdir(parents=True, exist_ok=True)
+            Path(folder, ".gitignore").write_text("*\n", encoding="utf-8")  # an .env never gets committed
+            for f in files:
+                Path(to, f).parent.mkdir(parents=True, exist_ok=True)
+                shutil.copy2(Path(path, f), Path(to, f))
+        print(f"{'WOULD-SAVE' if dry else 'SAVED'} {path} ({names} -> {to})")
+    except OSError as e:
+        return f"its git-ignored files could not be copied: {e}"
+    return None
 
 
 def submodule_git_dirs(modules):
@@ -558,9 +625,9 @@ def has_submodules(path):
     return r.returncode == 0 and Path(r.stdout.strip(), "modules").is_dir()
 
 
-def finish_worktrees(repo, ids, others, branches, tips, wroot, base, merge_tree, cfg, dry):
+def finish_worktrees(repo, ids, others, branches, tips, wroot, base, merge_tree, cfg, dry, saved):
     """Remove the task's own clean worktrees: directly under wroot (git.worktree_root) and named for one of ids.
-    Returns the branches they held. A worktree anywhere else that holds one of the task's branches is kept."""
+    Returns the branches they held. `saved`: where their git-ignored files that no build made go. A worktree anywhere else that holds one of the task's branches is kept."""
     freed = set()
     for w in worktrees(repo):
         p = Path(w["path"])
@@ -614,6 +681,10 @@ def finish_worktrees(repo, ids, others, branches, tips, wroot, base, merge_tree,
         if lost:
             more = f", and {len(lost) - IGNORED_SHOWN} more" if len(lost) > IGNORED_SHOWN else ""
             print(f"IGNORED {path} ({len(lost)} git-ignored paths go with it: {', '.join(lost[:IGNORED_SHOWN])}{more})")
+            why = save_ignored(repo, path, lost, saved, dry)
+            if why:
+                print(f"KEPT {path} ({why})")
+                continue
         if dry:
             print(f"WOULD-REMOVE {path} ({what})")
             freed.add(w["branch"])
@@ -929,7 +1000,8 @@ def finish(repo, task_dir, patterns, remote, cfg, dry, worktrees_only=False, ext
         if s.get("flow") in NOT_OWNER_FLOWS and s.get("task_branch") and s["task_branch"] not in task_branches:
             print(f"KEPT {s['task_branch']} (flow {s['flow']} of {i}: a branch it looked at, not one TEMPO made)")
     tips = [t for b in seen for t in task_tips(repo, b)]
-    freed = finish_worktrees(repo, ids, others, branches, tips, wroot, base, merge_tree, cfg, dry)
+    freed = finish_worktrees(repo, ids, others, branches, tips, wroot, base, merge_tree, cfg, dry,
+                             Path(task_dir) / SAVED)
     if worktrees_only:
         return
     busy = checked_out(repo) - (freed if dry else set())

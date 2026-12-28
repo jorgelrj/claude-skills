@@ -12,6 +12,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import state_seed  # noqa: E402
 import tempo_state  # noqa: E402
@@ -419,14 +420,16 @@ class Finish(unittest.TestCase):
     def test_finish_names_the_ignored_files_a_worktree_takes_with_it(self):
         """keel port: git worktree remove deletes ignored files without asking, so finish names them first."""
         with open(self.repo / ".git" / "info" / "exclude", "a") as f:
-            f.write("build/\n.env.local\nsdk\n")
+            f.write("build/\n.env.local\nsdk\nlocal/\n")
         (self.wt["int"] / "build").mkdir()
         (self.wt["int"] / "build" / "app.bin").write_text("x")
         (self.wt["int"] / ".env.local").write_text("TOKEN=1")
+        (self.wt["int"] / "local").mkdir()
+        (self.wt["int"] / "local" / "big.db").write_text("x" * 100)
         (self.wt["int"] / "sdk").symlink_to(self.tmp)  # a link setup made: nothing is lost with it
         dry = self.finish("--dry-run")
         line = next(l for l in dry.splitlines() if l.startswith(f"IGNORED {self.wt['int']} "))
-        self.assertEqual(line, f"IGNORED {self.wt['int']} (3 git-ignored paths go with it: .env.local, build/, node_modules/)")
+        self.assertEqual(line, f"IGNORED {self.wt['int']} (4 git-ignored paths go with it: .env.local, build/, local/, node_modules/)")
         self.assertLess(dry.index(line), dry.index(f"WOULD-REMOVE {self.wt['int']} "))
         self.assertNotIn(f"IGNORED {self.wt['wo']}", dry)  # nothing ignored there
         for n in range(10):
@@ -434,8 +437,14 @@ class Finish(unittest.TestCase):
             (self.wt["int"] / f"node_modules{n}").mkdir()
         with open(self.repo / ".git" / "info" / "exclude", "a") as f:
             f.write("node_modules*\n")
+        self.assertFalse((self.repo / ".tempo" / "T-001" / "worktree-files").exists())
+        with mock.patch.object(tempo_branches, "SAVE_BYTES", 50), mock.patch("builtins.print") as said:
+            why = tempo_branches.save_ignored(self.repo, self.wt["int"], [".env.local", "build/", "local/"], self.tmp / "x", False)
+        self.assertEqual((why, said.called), ("2 git-ignored files that no build made are too many to copy: .env.local, local/big.db", False))
         o = self.finish()
-        self.assertRegex(o, rf"IGNORED {re.escape(str(self.wt['int']))} \(13 git-ignored paths go with it: (?:[^,]+, ){{7}}[^,]+, and 5 more\)")
+        saved = self.repo / ".tempo" / "T-001" / "worktree-files" / self.wt["int"].name
+        self.assertEqual(sorted(p.relative_to(saved).as_posix() for p in saved.rglob("*") if p.is_file()), [".env.local", "local/big.db"])
+        self.assertRegex(o, rf"IGNORED {re.escape(str(self.wt['int']))} \(14 git-ignored paths go with it: (?:[^,]+, ){{7}}[^,]+, and 6 more\)")
         self.assertIn(f"REMOVED {self.wt['int']} (feat/PD-1)", o)
 
     def test_qa_and_inv_tasks_never_delete_the_branch_they_looked_at(self):

@@ -72,7 +72,7 @@ WATCHER_STALE = 300    # seconds: a watcher whose heartbeat is older is gone
 HOLD_POLL = 15.0       # seconds between two looks of a hold timer
 REPEAT_FOR = 60.0      # seconds a refused write is tried again after something went out
 REPEAT_PAUSE = 1.0
-LAND_MAX = 600         # seconds one landing may take before the next tick goes on with it
+LAND_MAX = 240         # seconds one landing may take, less than a tick: the next one goes on, with the tasks it did not reach first
 READS = ("tasks", "fleet", "campaign", "notify")  # the import groups the notifier reads
 CAMPAIGN_FINAL = ("DONE", "PARTIAL", "STOPPED")
 FALLBACK = {"enabled": True, "session_hold_minutes": 10, "tick_minutes": 5, "quiet_hours": None, "stale_after_days": 3,
@@ -1418,7 +1418,8 @@ def cmd_tick(say=print):
 
 
 def land(say=print):
-    """Finish the tasks whose PR merged, in a process of its own: what goes wrong there never costs a reminder."""
+    """Finish the tasks whose PR merged, in a process of its own and after the reminders went out: what goes wrong there
+    delays the next ones by LAND_MAX at most."""
     try:
         import tempo_notify_install
         tempo_notify_install.answer_probe()

@@ -289,7 +289,7 @@ def open_prs(st):
 
 def still_open(st, cache):
     """open_prs less those GitHub's last good answer says merged or closed: the record lags until
-    `tempo_state.py pr <dir> refresh` (/tempo:cleanup) writes it, and the dashboard never writes. A later look gh did
+    tempo_land.py (the scheduled job, /tempo:cleanup) writes it, and the dashboard never writes. A later look gh did
     not answer keeps that answer's fields (live), so its `error` does not bring the PR back."""
     return [e for e in open_prs(st) if (cache.get(e["url"]) or {}).get("state") not in CLOSED]
 
