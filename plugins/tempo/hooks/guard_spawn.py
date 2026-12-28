@@ -55,6 +55,9 @@ It also denies a command that waits on standard input nobody feeds: `cat > f` or
 a bare `read`. The Bash tool's stdin never ends, so the command hangs until its timeout, moves to the background and
 stays there after the task is done (issue #285: a builder lost 2 minutes and the session never went idle).
 
+It also denies `tempo_run.py wait <ID> && ...`: that wait exits 0 while the run still goes on, so what follows would start
+without a result (#357).
+
 Outside TEMPO sessions it does nothing else. Any error in the hook lets the command through. When the store cannot be read,
 it also says that the guard is off, and why.
 """
@@ -79,6 +82,9 @@ WATCH = re.compile(r"""[^;&|`$()<>\n]*(?:tempo_state\.py["']?\s+watch|tempo_ci\.
 # Only where a command starts (line start, after ; & | ( $( or a backtick, also behind sudo or xargs): a grep for
 # the word, a file name or a message that mentions it is not a kill.
 KILLS = re.compile(r"(^|[;&|(\n`])\s*(sudo\s+|xargs\s+(-\S+\s+)*)?(pkill|killall)(\s|$)|\bkill\b[^;&|]*(\$\(|`)\s*pgrep\b|\bpgrep\b[^;&]*\|\s*xargs\b[^;&|]*\bkill\b")
+
+# `tempo_run.py wait ID` exits 0 while the run still goes on, so nothing may follow it with &&.
+WAIT_THEN = re.compile(r"""tempo_run\.py["']?(?:\s+--task\s+\S+)*\s+wait\s(?:[^;&|\n]|>&[\d-]|&>|\|&?(?!\|))*&&""")
 
 
 def quoted_parens_hidden(command):
@@ -929,7 +935,8 @@ def check(raw, broke=None, limit=None):
         except Exception as e:
             _crashed(broke, "standard-input check", e)
             waits = None
-        if not kills and not rm and not cdglob and not var and not waits and not flag and not script:
+        chained = bool(WAIT_THEN.search(command))
+        if not kills and not rm and not cdglob and not var and not waits and not flag and not script and not chained:
             if not (bg or detaches(command)):
                 return None
             if re.search(r"tempo_procs\.py|tempo_run\.py|TEMPO_ALLOW_DETACH=1", command):
@@ -992,6 +999,10 @@ def check(raw, broke=None, limit=None):
         return _deny(f"TEMPO guard: `{waits}` waits on standard input and nothing feeds it, so the command would hang until its "
                      "timeout and stay behind as a background shell after the task ends. Feed it (a heredoc, a pipe or < file), "
                      "write an empty file with `: > file`, or drop it if it is a leftover. Do not ask the user.")
+    if chained:
+        return _deny("TEMPO guard: `tempo_run.py wait <ID>` exits 0 while the run still goes on, so what follows `&&` would start "
+                     "without a result. Run the wait alone, again while it prints RUNNING, and read the EXIT in its RUN line; "
+                     "then run the next command in a call of its own. Do not ask the user.")
     if kills:
         return {"hookSpecificOutput": {
             "hookEventName": "PreToolUse",

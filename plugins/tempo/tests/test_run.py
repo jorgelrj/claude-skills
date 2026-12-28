@@ -476,7 +476,7 @@ class Stop(Base):
         d = self.task()
         runs = []
         for _ in range(2):
-            r = self.run_py(SCRIPTS / "tempo_run.py", "--task", d, "--max", "1", "--", mark)
+            r = self.run_py(SCRIPTS / "tempo_run.py", "--task", d, "--max", "1", "--again", "--", mark)
             self.assertEqual(r.returncode, 75, r.stderr)
             runs.append(r.stdout.split("ID: ")[1].split("  ")[0])
         self.addCleanup(self.run_py, SCRIPTS / "tempo_run.py", "stop", runs[1])
@@ -492,9 +492,109 @@ class Stop(Base):
         self.assertEqual([(Path(runs[0]).name, 130, False)], [(e["id"], e["exit"], e["killed"]) for e in self.events(d)])
         after = pgrep()
         self.assertTrue(after and after < before, (before, after))  # its processes are gone, the other run's are alive
-        self.assertEqual(self.run_py(SCRIPTS / "tempo_run.py", "wait", runs[1], "--max", "1").returncode, 75)
+        self.assertEqual(self.run_py(SCRIPTS / "tempo_run.py", "wait", runs[1], "--max", "1").returncode, 0)  # still running is an answer
         self.assertIn("already ended", self.run_py(SCRIPTS / "tempo_run.py", "stop", runs[0]).stdout)
         self.assertEqual(self.run_py(SCRIPTS / "tempo_run.py", "stop", self.tmp / "nope").returncode, 2)
+
+
+class SameRun(Base):
+    """#357: a run whose shell died is joined, or its pass is reused, on the same clean commit only."""
+
+    def setUp(self):
+        super().setUp()
+        self.d = self.task("version: 1\ncommands:\n  test_one: 'sh t.sh {pattern}'\n  lint: 'sh t.sh lint'\n")
+        self.repo, self.log = self.d.parents[1], self.tmp / "ran.txt"
+        for k in ("AUTHOR", "COMMITTER"):
+            self.env.update({f"GIT_{k}_NAME": "t", f"GIT_{k}_EMAIL": "t@example.test"})
+        (self.repo / "t.sh").write_text(f"echo x >> '{self.log.as_posix()}'\ntest \"$1\" != bad\n")
+        (self.repo / ".git/info/exclude").write_text(".tempo/\n")
+        self.commit()
+
+    def git(self, *args):
+        subprocess.run(["git", "-C", str(self.repo), *args], check=True, capture_output=True, env=self.env)
+
+    def commit(self):
+        self.git("add", "-A")
+        self.git("commit", "-q", "--allow-empty", "-m", "x")
+
+    def call(self, cmd, *args, where=None):
+        """The first word of the answer, and how often the script has really run."""
+        r = self.run_py(SCRIPTS / "tempo_run.py", "--task", self.d, "--in", where or self.repo, *args, "--", cmd)
+        return r.stdout.split(":")[0], len(self.log.read_text().split()), r
+
+    def test_a_pass_is_reused_on_the_same_commit_only(self):
+        test, lint = "sh t.sh a_test.py", "sh t.sh lint"
+        self.assertEqual(self.call(test)[:2], ("RUN", 1))
+        word, n, r = self.call(test)
+        self.assertEqual((word, n, r.returncode), ("REUSED", 1, 0))
+        self.assertIn("RUN: sh t.sh a_test.py  EXIT: 0", r.stdout)
+        self.assertEqual(self.call(test, "--again")[1], 2)
+        self.assertEqual(self.call(lint)[1], 3)
+        other = self.tmp / "T-001-wo-01"
+        self.git("worktree", "add", "-q", "--detach", str(other))
+        self.assertEqual(self.call(test, where=other)[:2], ("REUSED", 3))  # a builder's pass counts for the integrate
+        self.assertEqual(self.call(lint, where=other)[:2], ("RUN", 4))  # a check may leave what a later step reads
+        self.assertEqual(self.call("sh t.sh bad")[1] + 1, self.call("sh t.sh bad")[1])  # a failure is never reused
+        (self.repo / "new.txt").write_text("x")
+        self.assertEqual(self.call(test)[0], "RUN")
+        self.commit()
+        self.assertEqual(self.call(test)[0], "RUN")
+
+    def test_a_pass_of_another_setup_or_a_changed_tree_is_not_reused(self):
+        test = "sh t.sh a_test.py"
+        self.call(test)
+        self.env.update(API="staging", TERM_SESSION_ID="other")
+        self.assertEqual(self.call(test)[:2], ("RUN", 2))
+        self.env["TERM_SESSION_ID"] = "third"
+        self.assertEqual(self.call(test)[:2], ("REUSED", 2))
+        script = (self.repo / "t.sh").read_text()
+        (self.repo / "t.sh").write_text(script + "echo '# x' >> t.sh; git checkout -q t.sh\n")  # an edit, put back before the end
+        self.commit()
+        self.assertEqual([self.call(test)[:2] for _ in (1, 2)], [("RUN", 3), ("RUN", 4)])
+        (self.repo / "t.sh").write_text(script + "echo x > left.txt\n")
+        self.commit()
+        self.assertRegex(self.call(test)[2].stdout, r"TREE: \w+ dirty")
+        (self.repo / "left.txt").unlink()
+        self.git("config", "status.showUntrackedFiles", "no")
+        (self.repo / "t.sh").write_text(script)
+        self.commit()
+        self.call(test)
+        (self.repo / "new.txt").write_text("x")
+        self.assertEqual(self.call(test)[0], "RUN")
+
+    def test_a_run_started_by_another_run_reuses_the_pass(self):
+        """The integrate goes through tempo_run.py itself, which exports the config's env and puts tool folders on PATH."""
+        config = self.d.parent / "config.yaml"
+        config.write_text(config.read_text() + "env:\n  API: local\n")
+        (self.repo / ".git/info/exclude").write_text(".tempo/\nnode_modules/\n")
+        (self.repo / "node_modules" / ".bin").mkdir(parents=True)
+        self.env["EMPTY"] = ""
+        self.assertEqual(self.call("sh t.sh a_test.py")[:2], ("RUN", 1))
+        inner = [sys.executable, SCRIPTS / "tempo_run.py", "--task", self.d, "--in", self.repo, "--", "sh t.sh a_test.py"]
+        r = self.run_py(SCRIPTS / "tempo_run.py", "--task", self.d, "--in", self.repo, "--", *inner)
+        self.assertIn("REUSED: ", r.stdout)
+
+    def test_a_run_that_still_goes_is_joined(self):
+        (self.repo / "t.sh").write_text(f"echo x >> '{self.log.as_posix()}'\nwhile [ ! -f '{(self.tmp / 'go').as_posix()}' ]; do sleep 0.1; done\n")
+        self.commit()
+        _, _, first = self.call("sh t.sh a_test.py", "--max", "1")
+        run = first.stdout.split("ID: ")[1].split("  ")[0]
+        self.addCleanup(self.run_py, SCRIPTS / "tempo_run.py", "stop", run)
+        word, n, again = self.call("sh t.sh a_test.py", "--max", "1")
+        self.assertEqual((word, n, again.returncode), ("JOINED", 1, 75))
+        self.assertIn(f"ID: {run}", again.stdout)
+        w = self.run_py(SCRIPTS / "tempo_run.py", "wait", run, "--max", "1")
+        self.assertEqual((w.returncode, w.stdout.startswith("RUNNING (no result yet): ")), (0, True), w.stdout)
+        (self.tmp / "go").touch()
+        self.assertEqual(self.call("sh t.sh a_test.py")[1:2], (1,))
+
+    def test_only_tests_and_checks_are_reused(self):
+        cfg = {"commands": {"test_one": "cd {package} && melos {tests}", "typecheck_scoped": "tsc -p {package}", "build": "npm run test-build"},
+               "targets": [{"name": "web", "scoped_command": "flutter test --platform chrome {tests}"}]}
+        for cmd, says in (("cd a && melos b_test.dart", "commit"), ("npx jest a.test.ts", "commit"), ("tsc -p a", "tree"), ("npm run test-build", ""),
+                          ("cd a && melos b_test.dart && ./deploy", ""), ("npx jest a.test.ts > out.txt", ""), ("npm install", ""), ("npm run migrate", ""),
+                          ("flutter test --platform chrome a_test.dart", ""), ("flutter test a_test.dart", "commit")):
+            self.assertEqual(tempo_run.repeats(cmd, cfg), says, cmd)
 
 
 class WindowsStart(Base):
@@ -640,6 +740,17 @@ class Guard(Base):
         r = self.run_py(PLUGIN / "hooks" / "guard_spawn.py", stdin=json.dumps({"tool_input": ti}), **env)
         self.assertEqual(r.returncode, 0, r.stderr)
         return r.stdout
+
+    def test_nothing_is_chained_after_a_wait(self):
+        task = self.tmp / "repo" / ".tempo" / "T-001"
+        state_seed.seed_task(task.parent, task.name, {"status": "RUNNING"})
+        register(self.tmp / "cache", [task], {**self.env, "TEMPO_OWNER": "4242"})
+        run = "python3 /p/tempo_run.py --task /t"
+        self.assertIn("no result", self.hook(f"{run} wait /tmp/tempo-run-a --max 60 && git commit -m x", TEMPO_OWNER="4242").replace("without a result", "no result"))
+        for cmd in (f"{run} wait /tmp/a 2>&1 && ls", f"{run} wait /tmp/a | tail -5 && ls"):
+            self.assertIn("without a result", self.hook(cmd, TEMPO_OWNER="4242"), cmd)
+        for cmd in (f"{run} wait /tmp/tempo-run-a", f"{run} wait /tmp/a || true && ls", f"cd /w && {run} wait /tmp/tempo-run-a", f"{run} -- 'make wait' && ls"):
+            self.assertEqual(self.hook(cmd, TEMPO_OWNER="4242"), "", cmd)
 
     def test_rm_through_an_unguarded_variable_is_denied_only_in_a_tempo_session(self):
         # Claude Code asks Jorge about these ("possibly-empty variable path"); the hook makes the agent rewrite them (#132).

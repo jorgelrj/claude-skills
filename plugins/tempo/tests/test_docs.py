@@ -1147,18 +1147,14 @@ class StampConflictText(unittest.TestCase):
             self.assertIn(words, rule)
         self.assertNotIn("take the union", rule)
 
-    def test_a_stamp_only_update_is_not_retested(self):
+    def test_a_base_update_that_touches_no_criterion_is_not_retested(self):
         step = self.text("skills/orchestrator/SKILL.md", "- 2.5 `CONFLICT:`", "- 2.6 `CLOSED:`")
-        for words in ("stamp-moves.txt", ".acks.json", "resolved paths", "ACK-SKIPPED", "no QA"):
-            self.assertIn(words, step)
-        audit = self.text("agents/verifier.md", "## Mode AUDIT", "4. Repro guard")
-        self.assertEqual(audit.count("stamp-moves.txt") >= 2, True, audit)
-
-    def test_a_stamp_only_skip_needs_no_other_unchecked_change(self):
-        step = self.text("skills/orchestrator/SKILL.md", "- 2.5 `CONFLICT:`", "- 2.6 `CLOSED:`")
-        for words in ("sole change since the last QA-checked head", "doc-only move", "append `<R> <FROM>`",
+        for words in ("stamp-moves.txt", ".acks.json", "resolved paths", "ACK-SKIPPED", "`BOTH: NIL`", "no QA", "<base> carry",
                       "a CI round that also changes code still runs its QA before its push"):
             self.assertIn(words, step)
+        self.assertNotIn("smoke pass of every LIVE", step)
+        audit = self.text("agents/verifier.md", "## Mode AUDIT", "4. Repro guard")
+        self.assertEqual(audit.count("stamp-moves.txt") >= 2, True, audit)
 
 
 class OfferText(unittest.TestCase):
