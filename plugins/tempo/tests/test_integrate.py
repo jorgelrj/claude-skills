@@ -186,6 +186,13 @@ class Affected(Bench):
         self.assertIn("RESULT: PASS", self.go("FIX"))
         self.assertIn(": pytest m1.py", self.ran)  # what was red, without the file the fix removed
 
+    def test_a_test_file_of_another_name_counts_as_run(self):
+        self.config["commands"]["test_one"], self.config["tests"] = ": {pattern}", {"always": ["flow.cy.txt"]}
+        self.base = self.commit("main", {"flow.cy.txt": ""})
+        self.commit("wo-1", {"tool.py": ""})
+        self.assertIn("RESULT: PASS", self.go())
+        self.assertIn(": flow.cy.txt", self.ran)
+
     def test_a_whole_folder_is_refused_wherever_it_is_asked_for(self):
         self.config["tests"] = {"always": ["sub/"], "when": [{"paths": ["m1.py"], "run": "test_m5.py"}]}
         self.commit("wo-1", {"m1.py": "VALUE = 1  # a\n", "tool.py": "", "sub/data.txt": ""})
@@ -386,6 +393,9 @@ class Parts(unittest.TestCase):
         self.assertEqual(read(fewer) - read(base), set())
         self.assertEqual(read(base + "/r/new.ts\n  1:2  error  Unexpected any\n") - read(base), {"/new.ts: #:# error Unexpected any"})
         self.assertEqual(read(base + "b.ts:3:1 - error TS1: x\n") - read(base), {"b.ts:#:# - error TS1: x (3)"})
+        for was, now in (("error: could not compile `a` (lib) due to 2 previous errors; 1 warning emitted", "error: could not compile `a` (lib) due to 1 previous error"),
+                         ("BUILD FAILED in 1m 12s", "BUILD FAILED in 45s")):
+            self.assertEqual(read(now), read(was))
 
     def test_covers(self):
         self.assertTrue(ti.covers(["lint"], ['export A="1"; lint'], {"a"}))

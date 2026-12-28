@@ -143,10 +143,13 @@ TEARDOWN_MAX = 600  # seconds one teardown line may take
 
 
 def git(repo, *args, check=True):
+    # stopped halfway, a removal leaves a worktree with files missing, which then looks like uncommitted work for ever
+    limit = None if args[:2] == ("worktree", "remove") else GIT_MAX
     try:
-        r = subprocess.run(["git", "-C", str(repo), *args], capture_output=True, text=True, timeout=GIT_MAX)
+        r = subprocess.run(["git", "-C", str(repo), *args], capture_output=True, text=True, encoding="utf-8",
+                           errors="replace", timeout=limit)
     except subprocess.TimeoutExpired as e:
-        raise RuntimeError(f"git {' '.join(args)}: no answer in {GIT_MAX} s") from e
+        raise RuntimeError(f"git {' '.join(args)}: no answer in {limit} s") from e
     if check and r.returncode != 0:
         raise RuntimeError(f"git {' '.join(args)}: {r.stderr.strip()}")
     return r
@@ -476,11 +479,11 @@ def ignored_files(path):
     (setup's links: the files stay where they point), and so is anything git cannot list."""
     found = []
     for d in [path, *submodule_paths(path)]:
-        r = git(d, "ls-files", "--others", "--ignored", "--exclude-standard", "--directory", check=False)
+        r = git(d, "ls-files", "--others", "--ignored", "--exclude-standard", "--directory", "-z", check=False)
         if r.returncode != 0:
             continue
         pre = Path(os.path.relpath(d, path)).as_posix() + "/" if d != path else ""
-        found += [pre + rel for rel in r.stdout.splitlines() if rel and not Path(d, rel.rstrip("/")).is_symlink()]
+        found += [pre + rel for rel in r.stdout.split("\0") if rel and not Path(d, rel.rstrip("/")).is_symlink()]
     return found
 
 
@@ -502,6 +505,8 @@ def to_save(repo, path, ignored):
                 files += [Path(os.path.relpath(Path(top, x), path)) for x in names]
         for f in files:
             here, main = Path(path, f), Path(repo, f)
+            if not os.path.lexists(here):  # a name this system reads in another way: never remove it unsaved
+                raise OSError(f"{f} is not found")
             if here.is_symlink() or not here.is_file() or f.suffix == ".pyc" or f.name == ".DS_Store":
                 continue
             if not (main.is_file() and filecmp.cmp(here, main, shallow=False)):

@@ -103,6 +103,8 @@ def failed_names(text):
 
 WRONG = re.compile(r"error|warning|fail|✗|✘|✖", re.I)
 TOTAL = re.compile(r"[^\w#]*(?:found )?# (?:problem|error|warning)s?(?=[\s.,(]*(?:$|#|(?:in|and|found|generated|total)\b))", re.I)
+AMOUNT = re.compile(r"(?<=due to )# previous errors?(?:; # warnings? emitted)?|(?<=generated )# warnings?|"  # cargo's counts
+                    r"(?<= in )(?:#[hm] )*#(?:\.#)?m?s$")  # Gradle's time
 
 
 def problems(text, root=""):
@@ -119,6 +121,7 @@ def problems(text, root=""):
             if alone:
                 continue
         name = re.sub(r"\s+", " ", re.sub(r"\b\d+", "#", line)).strip()
+        name = AMOUNT.sub("#", name)
         if WRONG.search(line) and not TOTAL.match(name):
             seen[file + name] = seen.get(file + name, 0) + 1
     return {name if n == 0 else f"{name} ({n + 1})" for name, times in seen.items() for n in range(times)}

@@ -447,6 +447,25 @@ class Finish(unittest.TestCase):
         self.assertRegex(o, rf"IGNORED {re.escape(str(self.wt['int']))} \(14 git-ignored paths go with it: (?:[^,]+, ){{7}}[^,]+, and 6 more\)")
         self.assertIn(f"REMOVED {self.wt['int']} (feat/PD-1)", o)
 
+    def test_an_ignored_file_with_an_accent_is_saved_and_a_removal_has_no_time_limit(self):
+        with open(self.repo / ".git" / "info" / "exclude", "a", encoding="utf-8") as f:
+            f.write("*.local\nnotas-*/\n")
+        (self.wt["int"] / "configuração.local").write_text("x")
+        (self.wt["int"] / "notas-ação").mkdir()
+        (self.wt["int"] / "notas-ação" / "a.txt").write_text("x")
+        limits, real = {}, subprocess.run
+
+        def run(cmd, *a, **k):
+            if cmd[0] == "git":
+                limits[" ".join(cmd[3:5])] = k.get("timeout")
+            return real(cmd, *a, **k)
+        with mock.patch.object(tempo_branches, "GIT_MAX", 60), mock.patch.object(tempo_branches.subprocess, "run", run):
+            o = self.finish()
+        self.assertIn(f"REMOVED {self.wt['int']} (feat/PD-1)", o)
+        saved = self.repo / ".tempo" / "T-001" / "worktree-files" / self.wt["int"].name
+        self.assertEqual(sum(p.is_file() for p in saved.rglob("*")), 2, o)
+        self.assertEqual((limits["worktree remove"], limits["worktree list"]), (None, 60))
+
     def test_qa_and_inv_tasks_never_delete_the_branch_they_looked_at(self):
         """/tempo:qa records the PR author's head as task_branch (orchestrator 12.4): it is not TEMPO's to delete,
         even when that PR closed with its content in the base and the branch matches the work-order globs."""
