@@ -255,7 +255,9 @@ def done(st):
 
 def finishes_itself(d, st, kids):
     """Whether a live session, or the supervisor of a headless fleet worker, sees the merge and ends the task."""
-    if tempo_state.live_session([d, *(k for k, _ in kids)]):
+    # only a RUNNING one has a watch: a session whose task waits on the person ended its turn
+    if any(s and s.get("status") == "RUNNING" for s in [st, *(k for _, k in kids)]) \
+            and tempo_state.live_session([d, *(k for k, _ in kids)]):
         return True
     key = st.get("fleet")
     rec = tempo_state.record("fleet", key) if key else None

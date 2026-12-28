@@ -3678,9 +3678,9 @@ class Body(Base):
         self.assertEqual(acts["blocked"], [{"label": "Resume", "fill": "/tempo:campaign resume camp-1 B "}])
         self.assertEqual(acts["failed"], [{"label": "Retry", "fill": "/tempo:campaign retry camp-1 C"},
                                           {"label": "Skip", "fill": "/tempo:campaign skip camp-1 C"}])
-        self.assertEqual(acts["merge"], [{"label": "Resume", "fill": "/tempo:campaign resume camp-1 F"}])
+        self.assertEqual(acts["merge"], [])
         self.assertEqual(c["needs_you"][-1]["pr"], u)
-        self.assertEqual(tc.watch_step({}, 0)[0][-2:], [f"NEEDS YOU: camp-1 merge: F {u} (resume it once merged)",
+        self.assertEqual(tc.watch_step({}, 0)[0][-2:], [f"NEEDS YOU: camp-1 merge: F {u}",
                                                         f"NEEDS YOU: camp-1 closed-pr: E {closed['url']}"])
 
     def test_a_closed_pr_of_a_live_node_offers_only_a_skip_that_stops_it(self):

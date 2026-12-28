@@ -22,7 +22,7 @@ class CommandTest(unittest.TestCase):
         text = read("commands/stale.md")
         self.assertTrue(text.startswith("---\ndescription:"))
         self.assertIn("argument-hint: [--yes] [--root DIR: adds DIR to the machine-wide scan]", text)
-        in_order(self, text, ["scan", "finish", "--dry-run", "--guarded", "without `--dry-run`", "3.2.1", "<stale> archive"])
+        in_order(self, text, ["scan", "finish", "--dry-run", "--guarded", "without `--dry-run`", "<land> run --task <dir> --docs-only", "<stale> archive"])
         in_order(self, text, ["`<stale> scan", "--dry-run", "<stale> drop --task", "--guarded"])
         self.assertIn("never drop, remove, delete or move anything by hand", text.lower())
         self.assertIn("cleanup.md", text)

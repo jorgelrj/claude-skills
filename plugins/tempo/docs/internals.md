@@ -131,7 +131,8 @@ All are Python, standard library only, except `tempo_config.py` (PyYAML, jsonsch
 | `orchestrator/scripts/tempo_report.py` | collects a run's context and files a TEMPO issue |
 | `orchestrator/scripts/tempo_notify.py` | the notifier: `wait` starts its `alert`; a scheduler runs `tick` (reminders, quiet hours, the daily digest, one per Slack destination and one Pushover digest for the machine); `relay` alerts a held worker question at once, `hold` is the timer that alerts it when the hold ends; `test`, `list`, `dismiss`, `preview`, and `install`, `uninstall`, `status` for the scheduler |
 | `orchestrator/scripts/tempo_notify_channels.py` | the channels the notifier sends through: Pushover, Slack (webhook or bot), the desktop banner; redacts secrets from what it prints |
-| `orchestrator/scripts/tempo_notify_install.py` | installs, removes and reports the scheduled `tick` (launchd, systemd or cron) |
+| `orchestrator/scripts/tempo_notify_install.py` | installs, removes and reports the scheduled `tick` (launchd, systemd, cron or schtasks), and tests `gh` and the ticket tool from the job itself |
+| `orchestrator/scripts/tempo_land.py` | after a merge, with no session: moves the ticket, applies the staged local docs, ends a parked task, removes its worktrees and branches; run by `tick` and `/tempo:cleanup` |
 | `orchestrator/scripts/tempo_ticket.py` | the ticket ledger, and which cards the tracker sync may move |
 | `orchestrator/scripts/tempo_dash.py` | the dashboard's local, read-only server; serves `dashboard.html`, `/api/tasks` and `/api/prs`; `list` and `prs` in the terminal |
 | `orchestrator/scripts/tempo_inv.py` | `find` lists a ticket's investigations; `check` says which answers are stale at a run's head. Writes nothing |

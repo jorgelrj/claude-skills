@@ -60,7 +60,7 @@ On native Windows the same scripts use job objects and Git Bash; there, nothing 
 
 ## Worktrees and branches
 
-Each builder works in its own git worktree under `git.worktree_root` (default `.tempo/worktrees/`) on a local `tempo/...` branch. At the end, `tempo_branches.py finish` removes the task's clean worktrees and deletes branches whose work landed. It never removes a worktree with uncommitted files or a branch with commits found nowhere else; those print `KEPT` with the reason. `/tempo:cleanup` runs it for every DONE task, after a dry run you approve.
+Each builder works in its own git worktree under `git.worktree_root` (default `.tempo/worktrees/`) on a local `tempo/...` branch. At the end, `tempo_branches.py finish` removes the task's clean worktrees and deletes branches whose work landed. It never removes a worktree with uncommitted files or a branch with commits found nowhere else; those print `KEPT` with the reason. It also keeps a branch that an open PR or a waiting task builds on. After a merge the scheduled job (`/tempo:notify install`) and `/tempo:cleanup` run it without a question; `/tempo:cleanup --dry-run` only shows what would go, and `TEMPO_LAND=0` turns the scheduled run off.
 
 ## Before adopting
 

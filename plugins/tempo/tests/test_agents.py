@@ -101,10 +101,9 @@ class ManyTasks(unittest.TestCase):
         return next(x for x in (PLUGIN / rel).read_text(encoding="utf-8").splitlines() if x.lstrip("- ").startswith(start))
 
     def test_a_step_over_many_tasks_reads_the_list(self):
-        for rel, start in (("skills/orchestrator/SKILL.md", "12.6.1 "), ("skills/distill/SKILL.md", "2.1 "),
-                           ("commands/cleanup.md", "3. "), ("commands/cleanup.md", "3.2.2 ")):
+        for rel, start in (("skills/orchestrator/SKILL.md", "12.6.1 "), ("skills/distill/SKILL.md", "2.1 ")):
             line = self.line(rel, start)
-            self.assertRegex(line, r"list --json|step 3's list", f"{rel} {start}")
+            self.assertIn("list --json", line, f"{rel} {start}")
             self.assertNotIn("`<state> show <dir> --json`)", line, f"{rel} {start}")
         self.assertNotIn("show <dir>` of each", self.line("commands/resume.md", "3. "))
 
