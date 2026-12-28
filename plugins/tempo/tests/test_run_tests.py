@@ -162,7 +162,7 @@ class Affected(Runner):
 
 
 class Parts(Runner):
-    """`--part K/N` runs one of N parts of the chosen files; CI runs the parts as jobs of their own."""
+    """`--part K/N` runs one of N parts of the chosen files."""
 
     NAMES = ("test_a", "test_b", "test_c", "test_ci")
 

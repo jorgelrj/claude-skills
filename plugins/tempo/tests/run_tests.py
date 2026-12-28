@@ -6,7 +6,7 @@
                                                              changed since origin/develop, else every test
     python3 plugins/tempo/tests/run_tests.py test_state ...  these files only
     python3 plugins/tempo/tests/run_tests.py --part 2/3      the second of three parts; each file is in exactly one
-                                                             part (CI runs the parts as jobs of their own)
+                                                             part
 
 Each job is one test file, or one slice of a slow file, in its own process with its own HOME, TEMPO_CACHE,
 TEMPO_LOCK_DIR and temp folder. The tests are the ones `python -m unittest discover -s tests` loads. The exit code is

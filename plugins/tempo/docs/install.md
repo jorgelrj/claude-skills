@@ -106,21 +106,6 @@ python3 -m unittest discover -s plugins/tempo/tests -v
 
 This takes about 20 minutes. It needs a Python with a fixed SQLite too (above): on any other the store tests fail. Without uv and without the two modules, the config tests do not run and say so on stderr. Some tests (FIFOs, `pgrep`) skip on Windows. Check the plugin's manifest and files with `claude plugin validate .`.
 
-### On GitHub
+### Before a merge
 
-`.github/workflows/tempo-tests.yml` runs every test on each pull request into `develop`, whatever paths it changes, on `ubuntu-latest` and on `macos-latest`. Each runner runs the suite as three jobs, `--part 1/3` to `3/3`, because one macOS job took 12 to 14 minutes. A test file is in exactly one part, and a new test file needs no change to the workflow. The check is not required for merging: it shows green or red on the PR, and `develop` has no branch protection.
-
-It pins what decides the result:
-
-- Python 3.12.16, installed by uv 0.13.13. The uv version decides which build of that Python is installed, and so which SQLite. Some SQLite versions have the WAL-reset bug, so `tests/check_sqlite.py` fails the job before the suite starts unless it is 3.51.3 or later, 3.50.7 or a later 3.50, or 3.44.6 or a later 3.44.
-- Node 22, for the `node` tests of the dashboard.
-- The `claude` CLI 2.1.357, for the panel tests. `claude plugin test` and `claude plugin validate` need no account.
-
-These tests are skipped on a runner, counted over its three jobs together:
-
-| Skip reason | Runner | Why |
-| --- | --- | --- |
-| `job objects are Windows only` | both | They test Windows job objects. There is no Windows runner. |
-| `osascript is macOS only` | `ubuntu-latest` | Linux has no `osascript`. The macOS job runs these tests. |
-| `no Claude Code process above the test run` | both | The runner does not start the tests from Claude Code. `test_reorient.py` still runs that test on a copied tree with a `TEMPO_OWNER` mark. |
-| `the disk tells letter cases apart` | `ubuntu-latest` | The test (`test_fleet_scope.py`) needs a disk that ignores letter case. The macOS job runs it. |
+The repo has no CI. Run the tests that match the change on your own machine before a merge into `develop`, and merge only when they pass.
