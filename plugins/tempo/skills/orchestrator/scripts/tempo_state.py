@@ -5464,7 +5464,7 @@ def _run(argv, importing):
             sys.stdout.write(render(st))
         return 0
     if a.cmd == "wait" and a.refused is not None:
-        a.refused = " ".join(a.refused.split())
+        a.refused = " ".join("".join(c if c.isprintable() else " " for c in a.refused).split())  # it is printed raw
         if not a.refused or not a.file or a.clear:
             sys.exit("tempo_state: wait --refused needs the file of the question and why its answer does not count")
     if a.cmd == "wait" and a.file == "state.md":  # no such file is written: the task's words are in task.md

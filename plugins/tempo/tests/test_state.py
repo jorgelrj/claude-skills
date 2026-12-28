@@ -757,7 +757,7 @@ class Waiting(Base):
     def test_a_refused_answer_asks_the_same_question_again(self):
         self.init()
         self.state("wait", "esc-1.md", "--kind", "external")
-        self.state("wait", "esc-1.md", "--refused", "only your\n own word counts")
+        self.state("wait", "esc-1.md", "--refused", "only \x1b\x07your\n own word counts")
         st = self.json()
         self.assertEqual((st["wait_seq"], st["wait_kind"], st["refused"], st["waiting"]),
                          (2, "external", "only your own word counts", "esc-1.md"))

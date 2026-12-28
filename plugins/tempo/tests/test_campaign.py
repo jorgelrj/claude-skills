@@ -2038,6 +2038,19 @@ class UnreadableRecords(Base):
         self.assertEqual(tc.watch_step(mem, 0)[0], [])
         self.assertEqual({k: v for k, v in mem["camp-2"].items() if k != "unread"}, reported)
 
+    def test_a_wait_on_a_damaged_record_stays_up_until_it_is_stopped(self):
+        self.two()
+        with mock.patch.object(tc, "sleep", self.pass_time):
+            self.assertIn("CAMPAIGN: camp-2 UNREADABLE", self.run_main("status", "camp-2", "--wait", "--max", "3"))
+            out = self.run_main("status", "camp-2", "--wait", "--max", "3")
+            self.assertNotIn("UNREADABLE", out)
+            self.assertIn("the watcher ends after 3 s", out)
+            self.run_main("stop", "camp-2")
+            self.assertIn("CAMPAIGN: camp-2 is not live; the watcher ends",
+                          self.run_main("status", "camp-2", "--wait", "--max", "3"))
+        with mock.patch.object(tc, "stored_status", return_value=None):  # the store itself cannot be asked
+            self.run_main("status", "camp-2", "--wait", "--max", "3", code=1)
+
     def test_a_watcher_memory_that_cannot_be_read_is_not_an_empty_one(self):
         self.campaign(self.plan([node("A")]))
         state_seed.seed_record("watcher", "campaign", {"pid": 1})
@@ -4126,6 +4139,11 @@ class Watcher(Base):
                                  r"\(answer not taken: only your own word counts\)$")
         self.tick()
         self.assertEqual(self.step(mem), [])
+        self.fleet_set("A", not_taken="answer not taken: say which one")  # the node stayed WAITING
+        self.at(self.clock + 121)
+        self.tick()
+        self.assertEqual([x.split(" (")[1] for x in self.step(mem)], ["answer not taken: say which one)"])
+        self.assertEqual(self.step(mem), [])
 
     def test_the_pr_line_shows_a_conflict_and_a_changes_request(self):
         # #239: step 12 forbids the session its own gh look, so the `  PR:` line must carry what blocks the merge.
@@ -4487,6 +4505,18 @@ class ResumeStopped(Base):
         tc.update("camp-1", lambda r: r.update(state="STOPPED"))
         self.campaign(self.plan([node("A")], cid="camp-2"))
         self.refused_unchanged("A (camp-2)")
+
+    def test_release_says_what_the_stop_of_a_parked_worker_left_open(self):
+        self.running("A")
+        tc.update("camp-1", lambda r: r.update(state="DONE"))
+        u, line = "https://github.com/o/r/pull/", "STOP: A ABORTED; could not end the session, it may still run"
+        head = {"dir": "/nowhere/.tempo/A", "branch": "feat/A", "base": "main", "url": u + "1"}
+        with mock.patch.multiple(tc, stack_ready=lambda *a: True, node_branches=lambda *a: ([head], []),
+                                 not_delivered=lambda *a: None, end_task=lambda *a: None,
+                                 stop_own=lambda *a: (("ABORTED", "x"), line)):
+            out = self.run_main("release", "camp-1", "--pr", u + "9")
+        self.assertEqual(out.splitlines(), [line, f"CLOSE: {u}1"])
+        self.assertEqual(self.st("A"), "DONE")
 
 class NotUtf8(Base):
     def test_a_byte_that_is_not_utf8_in_its_command_does_not_hide_it(self):

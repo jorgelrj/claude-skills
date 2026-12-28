@@ -3410,7 +3410,13 @@ def cmd_status(a):
     if a.watch or a.wait:
         if a.json:
             raise Refused("--watch and --wait print lines: no --json")
-        if a.id and load(a.id) is None:
+        try:
+            missing = bool(a.id) and load(a.id) is None
+        except tempo_os.Unreadable:  # a damaged record is the watcher's to name; a store that cannot be asked is not
+            if stored_status(a.id) is None:
+                raise
+            missing = False
+        if missing:
             raise Missing(f"no campaign {a.id}")
         return watch(once=not a.watch, max_s=a.max, cid=a.id)
     if a.id:
@@ -3522,9 +3528,10 @@ def watch_step(mem, since, only=None):
         qs, merges, closed, stalls, sigs, blocked_prs = [], [], [], [], [], []
         for nd in c["needs_you"]:
             if nd["kind"] in ("question", "gate-pr"):
-                sig = f"q|{nd['node']}|{rec['nodes'][nd['node']].get('fleet_moves')}|{nd['question']}"
+                why = rec["nodes"][nd["node"]].get("not_taken")  # it can change while the node stays WAITING
+                sig = f"q|{nd['node']}|{rec['nodes'][nd['node']].get('fleet_moves')}|{nd['question']}" + \
+                    (f"|{why}" if why else "")
                 if sig not in m["needs"]:
-                    why = rec["nodes"][nd["node"]].get("not_taken")
                     qs.append(f"{nd['node']} {nd['question'] or nd['text']}" + (f" ({why})" if why else ""))
             elif nd["kind"] == "merge":
                 sig = f"m|{nd['node']}|{nd['pr']}"
@@ -4011,6 +4018,8 @@ def cmd_release(a):
             if not why and parked:
                 end, text = stop_own(n, plan_node(rec, nid)["key"], "delivered in the stacked PR")
                 why = None if end else text
+                if end:
+                    print(text)  # it names what the stop left open
             if not why and parked:
                 update(a.id, lambda r: r["nodes"][nid].update(status="DONE", reason="delivered in the stacked PR",
                                                               wait_kind=None, ended_at=now()))
