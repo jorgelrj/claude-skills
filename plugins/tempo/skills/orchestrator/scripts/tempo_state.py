@@ -37,6 +37,7 @@ Usage: tempo_state.py <command> <task-dir> [args]
             [--task-branch B] [--base-commit H] [--pr URL] [--review-limit N] [--review-extensions N] [--ci-limit N]
             [--autopilot on|off] [--critical on|off [--gate ANSWER]] [--pattern on|off] [--review-hold off]
             [--draft on|off] [--from ID]
+            [--linked on|off]                    (tempo_base.py link sets it: the PR is in one GitHub stack with those below)
             [--base-branch B] [--pr-base B] [--below COMMIT:BRANCH:URL]...
                                                  (the options tempo_base.py below prints once the work under the task
                                                   moved; an empty --pr-base or --below clears it)
@@ -4936,6 +4937,7 @@ def _edit(a, d, st, slow, out):
         if a.pattern: st["pattern"] = a.pattern == "on"
         if a.explain: st["explain"] = a.explain == "on"
         if a.draft: st["draft"] = a.draft == "on"
+        if a.linked: st["linked"] = a.linked == "on"
         if a.from_task: st["from"] = a.from_task
         if a.stage in BUILT_STAGES and st.get("explain") and (a.mode or st.get("mode", "FULL")) == "FULL":
             sys.exit(f"tempo_state: --explain is pending: raise the stop that carries the explanation (GATE-EXPLAIN, GATE-SPEC or GATE-PLAN, orchestrator 4.4.1) and wait for "
@@ -5462,6 +5464,7 @@ def _run(argv, importing):
     s_.add_argument("--review-hold", choices=["off"], help="drop a held review count (Jorge chose to ship at LOOP-LIMIT)")
     s_.add_argument("--gate", help="Jorge's answer to the gate that turned critical on or off after TRIAGE")
     s_.add_argument("--draft", choices=["on", "off"], help="the PR opens or stays a draft (orchestrator 1.0.6)")
+    s_.add_argument("--linked", choices=["on", "off"], help="whether the PR and those below it are one GitHub stack; tempo_base.py link sets it")
     s_.add_argument("--from", dest="from_task", help="the investigation task this one builds on (orchestrator 1.0.8)")
     wa = sp.add_parser("watch"); wa.add_argument("dir"); wa.add_argument("--file", required=True, action="append", help="an agent's live output file; repeat it, each with its --agent, to watch several")
     wa.add_argument("--idle", type=float, default=900); wa.add_argument("--poll", type=float, default=30)

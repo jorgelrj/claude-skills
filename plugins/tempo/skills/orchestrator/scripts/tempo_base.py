@@ -81,7 +81,9 @@ Resolve and commit there, then run the same command again: it goes on from that 
 Exit 0 OK or UPDATED, 2 STOP, 3 CARRY: NO or BASE: AGENT, 1 usage or unexpected git error.
 """
 import argparse
+import contextlib
 import hashlib
+import io
 import json
 import os
 import re
@@ -673,7 +675,13 @@ def delivery(task, config):
 def link(a):
     import tempo_state
 
+    def keep(word):  # the campaign reads it: only a linked stack merges from its top
+        with contextlib.redirect_stdout(io.StringIO()), contextlib.suppress(SystemExit, tempo_state.StoreError):
+            tempo_state.main(["set", str(a.task), "--linked", word])
+
     def no(why):
+        if below:
+            keep("off")
         print(f"LINK: NO | {why}")
         return 0
 
@@ -712,6 +720,7 @@ def link(a):
     lines = [x for x in r.stdout.splitlines() if x] or [(r.stderr.strip() or f"exit {r.returncode}").splitlines()[-1]]
     if r.returncode:
         return no(" ".join(lines))
+    keep("on")
     print(f"LINK: OK {lines[-1].partition(': ')[2]}")
     return 0
 

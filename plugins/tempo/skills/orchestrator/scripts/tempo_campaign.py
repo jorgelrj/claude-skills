@@ -812,17 +812,18 @@ def edge_hours(plan, cost, edges):
             {e["to"]: round(now_at[e["to"]] - then[e["to"]], 1) for e in edges})
 
 
-def pr_lines_of(plan, linked=True):
+def pr_lines_of(plan, linked=True, apart=()):
     """The lines of PRs, in dependency order: {nodes: bottom to top, after: the nodes to merge before the first one}. Each
     line is one GitHub stack. A node on several separate PRs starts its own, as does the second one on the same PR: a
-    stack has no branches. Nothing links on top of those either. linked false: every node is its own line."""
+    stack has no branches. Nothing links on top of those either. linked false: every node is its own line. apart: nodes
+    whose PR is in no stack with the one below."""
     needs = {i: [e["from"] for e in incoming(plan, i) if kind_of(e) == "code"] for i in node_ids(plan)}
     under, lines, where, loose = {}, [], {}, set()
     for i in topo(plan) or []:
         under[i] = set(needs[i]).union(*(under[d] for d in needs[i]))
         tops = [d for d in needs[i] if not any(d in under[o] for o in needs[i])]
         below = where[tops[0]] if len(tops) == 1 else None
-        if linked and below and tops[0] not in loose and below["nodes"][-1] == tops[0]:
+        if linked and i not in apart and below and tops[0] not in loose and below["nodes"][-1] == tops[0]:
             below["nodes"].append(i)
             where[i] = below
             continue
@@ -831,6 +832,18 @@ def pr_lines_of(plan, linked=True):
         if tops:
             loose.add(i)
     return lines
+
+
+def github_lines(rec):
+    """pr_lines_of as it is on GitHub: an ended node whose task did not link its PR (a repo without stacks, a worker of an
+    older version) stands apart. A linked one holds all those below it."""
+    plan, nodes = rec["plan"], rec["nodes"]
+    apart = {i for i in node_ids(plan) if nodes[i]["status"] == "DONE" and not nodes[i].get("linked")}
+    for i in reversed(topo(plan) or []):
+        if nodes[i].get("linked"):
+            apart -= {i, *(e["from"] for e in incoming(plan, i) if kind_of(e) == "code")}
+            nodes = {**nodes, **{e["from"]: {**nodes[e["from"]], "linked": True} for e in incoming(plan, i) if kind_of(e) == "code"}}
+    return pr_lines_of(plan, stacked(rec), apart)
 
 
 # ---------------------------------------------------------------- check
@@ -2880,6 +2893,13 @@ def tick(cid):
             rec = update(cid, lambda r: r["nodes"][nid].update(conflicts=files)) or rec
         elif not clash and n.get("conflicts") is not None:
             rec = update(cid, lambda r: r["nodes"][nid].update(conflicts=None)) or rec
+        if n["status"] == "DONE" and n.get("task_dir") and any(kind_of(e) == "code" for e in incoming(rec["plan"], nid)):
+            try:
+                linked = (read_state(n["task_dir"]) or {}).get("linked")
+            except tempo_state.StoreError:
+                continue
+            if linked != n.get("linked"):
+                rec = update(cid, lambda r: r["nodes"][nid].update(linked=linked)) or rec
     # step 4: a FAILED node with retries left is run again by admission (step 8), so caps, pause and holds apply
     use = usage_now(rec["settings"], t)  # files only, outside the lock
     due = []
@@ -3216,13 +3236,13 @@ def needs_of(rec, nodes, state):
             n["status"] == "DONE" and all(p.get("state") == "MERGED" for p in x["prs"]))
 
     # the highest PR of each line that can merge now: merging it merges those below it (GitHub), or it stands alone
-    for line in pr_lines_of(rec["plan"], stacked(rec)) if state not in FINAL_STATES else ():
+    for line in github_lines(rec) if state not in FINAL_STATES else ():
         left = list(itertools.takewhile(lambda x: x["status"] == "DONE" and green(x) and not blocked(x),
                                         [by_id[i] for i in line["nodes"] if not settled(by_id[i])]))
         if left and all(settled(by_id[i]) for i in line["after"]):
             top = left[-1]
             merges[top["id"]] = (top, f"{top['id']}: its green PR waits on your merge" + (
-                f"; it is the top of {' > '.join(x['id'] for x in left)}, and as one GitHub stack it merges those below it too" if left[1:] else ""),
+                f"; it is the top of {' > '.join(x['id'] for x in left)}, one GitHub stack: it merges those below it too" if left[1:] else ""),
                 next((p["url"] for p in top["prs"] if p.get("state") == "OPEN"), None))
     for x in nodes:
         for w in x["waits_on"]:
@@ -3768,15 +3788,14 @@ def write_summary(rec):
     lines += ["", "## Merge order", ""]
     k = 0
     open_prs = {i: [p["url"] for p in rec["nodes"][i].get("prs") or [] if p.get("state") in ("OPEN", "?")] for i in order}
-    for line in pr_lines_of(plan, stacked(rec)):
+    for line in github_lines(rec):
         left = [i for i in line["nodes"] if open_prs[i]]
         first = [i for i in line["after"] if open_prs[i]]
         after = f" (after {', '.join(first)})" if first else ""
         if left[1:]:
             k += 1
-            lines.append(f"{k}. {left[-1]} {open_prs[left[-1]][0]}{after}: the top of {' > '.join(left)}. As one GitHub stack it "
-                         f"merges those below it too. If GitHub shows no stack, merge them bottom to top, each onto the base "
-                         f"once the one below has merged:")
+            lines.append(f"{k}. {left[-1]} {open_prs[left[-1]][0]}{after}: the top of {' > '.join(left)}. They are one GitHub stack: "
+                         f"it merges those below it too.")
             lines += [f"   - {i} {u}" for i in left for u in open_prs[i]]
         else:
             for u in (u for i in left for u in open_prs[i]):

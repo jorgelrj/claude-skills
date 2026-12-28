@@ -14,7 +14,6 @@ import io
 import json
 import os
 import re
-import shlex
 import shutil
 import signal
 import subprocess
@@ -392,10 +391,10 @@ class Check(Base):
                           edge("D", "C", "after-merge", "description", "C's description: needs D deployed")])
         got, lines = self.check(plan)
         self.assertTrue(got)
-        self.assertIn("EDGE: B > C (stack): C starts 2 h later, the plan takes 2 h longer: Jira: C is blocked by B", lines)
+        self.assertIn("EDGE: B > C (stack): C starts 5.2 h later, the plan takes 0.8 h longer: Jira: C is blocked by B", lines)
         self.assertIn("EDGE: D > C (after-merge): C starts 0 h later, the plan takes 0 h longer, plus the time until you merge "
                       "D's PR (inferred): C's description: needs D deployed", lines)
-        self.assertIn("COST: 1 code (needs the code): 2 h of ~6.8 h", lines)
+        self.assertIn("COST: 1 code (needs the code): 0.8 h of ~6.8 h", lines)
         self.assertIn("COST: 1 merged (needs the merge): 0 h of ~6.8 h, plus the time until you merge", lines)
         self.assertIn("WARN: edge A > B (after-pr) only orders: B waits, and starts without A's code. Drop it, or make it `code` or "
                       "`merged`", lines)
@@ -626,7 +625,9 @@ class Edges(Base):
         self.tick()
         for n, (low, up) in enumerate(zip(ids, ids[1:]), 1):
             self.assertEqual(self.started()[-1], low)
-            self.fleet_set(low, status="DONE", pr_status=[{"url": f"https://github.com/o/r/pull/{n}", "state": "OPEN", "ci": "green"}])
+            d = self.repo / ".tempo" / low
+            state_seed.seed_task(d.parent, low, {"status": "DONE", "stage": "DONE", "linked": n > 1})
+            self.fleet_set(low, status="DONE", task_dir=str(d), pr_status=[{"url": f"https://github.com/o/r/pull/{n}", "state": "OPEN", "ci": "green"}])
             ended = self.clock
             while up not in self.started():
                 self.at(self.clock + self.rec()["settings"]["poll_seconds"])
@@ -4072,7 +4073,7 @@ class Poll(Base):
         self.tick()
         self.fleet_set("A", status="DONE", pr_status=[{"url": self.URL, "state": "CLOSED", "ci": "-"}])
         self.tick()
-        self.assertEqual((self.st("A"), self.st("B")), ("DONE", "PENDING"))
+        self.assertEqual((self.st("A"), self.st("B")), ("DONE", "BLOCKED-BY"))
         n = self.reads()
         self.at(self.clock + 10)
         self.tick()
@@ -4298,7 +4299,8 @@ class Watcher(Base):
         self.fleet_set("A", pr_status=[{"url": u, "state": "CLOSED", "ci": "green"}])  # A stays DONE
         self.at(self.clock + 300)
         self.tick()
-        self.assertEqual(self.step(mem), [f"NEEDS YOU: camp-1 closed-pr: A {u}"])
+        self.assertEqual(self.step(mem), [f"NODE: camp-1/B BLOCKED-BY B A: its PR {u} was closed without a merge",
+                                          f"NEEDS YOU: camp-1 closed-pr: A {u}"])
         self.assertEqual(self.step(mem), [])
 
     def test_a_campaign_that_ended_before_the_watcher_is_not_reported(self):
@@ -4344,13 +4346,16 @@ class Summary(Base):
             pr = {"url": f"https://github.com/o/r/pull/{n}", "state": "OPEN", "ci": "green"}
             r["nodes"][k].update(status="DONE", prs=[pr])
         r["nodes"]["C"].update(status="SKIPPED", reason="skipped by you")
+        one_by_one = "1. A https://github.com/o/r/pull/1\n2. B https://github.com/o/r/pull/2 (after A)"
+        self.assertIn(one_by_one, tc.write_summary(r).read_text())  # GitHub did not link them: the top would merge into A's branch
+        r["nodes"]["B"]["linked"] = True
         text = tc.write_summary(r).read_text()
         self.assertIn("- C SKIPPED Title C: skipped by you", text)
         self.assertIn("1. B https://github.com/o/r/pull/2: the top of A > B.", text)
         self.assertIn("   - A https://github.com/o/r/pull/1\n   - B https://github.com/o/r/pull/2", text)
         r["settings"]["delivery"] = "per-node"
         text = tc.write_summary(r).read_text()
-        self.assertIn("1. A https://github.com/o/r/pull/1\n2. B https://github.com/o/r/pull/2 (after A)", text)
+        self.assertIn(one_by_one, text)
 
 
 class EndToEnd(Base):
@@ -4589,17 +4594,6 @@ class NotUtf8(Base):
 
 class NoImport(unittest.TestCase):
     """A campaign's own calls start no import: its command already did, and an import deletes old files."""
-
-    def test_its_state_commands(self):
-        for code in (0, 1):  # 1: the DONE is refused, so the wait is set again
-            with self.subTest(code=code), mock.patch.object(tc, "read_state", return_value={"waiting": "w.md"}), \
-                    mock.patch.object(tc.subprocess, "run",
-                                      side_effect=lambda cmd, **kw: subprocess.CompletedProcess(
-                                          cmd, code if "set" in cmd else 0, "", "")) as run:
-                tc.end_task("/nowhere/.tempo/T-001")
-                calls = [c.args[0][2:4] for c in run.call_args_list]
-                self.assertEqual(calls, [["--no-import", "wait"], ["--no-import", "set"]]
-                                 + ([["--no-import", "wait"]] if code else []))
 
     def test_its_fleet_commands(self):
         with mock.patch.object(tc.subprocess, "run", return_value=subprocess.CompletedProcess([], 0, "", "")) as run:

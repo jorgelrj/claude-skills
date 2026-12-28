@@ -46,7 +46,7 @@ A task is found by its folder. The `.task` file in the folder holds the task's i
 
 A task ends as DONE, FAILED, ABORTED or DROPPED. DROPPED is written only by `tempo_state.py drop` (through `tempo_stale.py drop`): the task is given up on, its folder stays until it is archived, and `tempo_state.py wait` refuses it. Its `dropped` field holds `at`, `why`, `by`, the `evidence` and `guards` the scan found, the `followups` it carried and the `children` dropped with it. A `drop` and a `revive` event are added; `revive` (only through `/tempo:resume <task> revive`) clears the field and sets the task RUNNING again.
 
-Key `below`: the unmerged work a task builds on, one `branch`, `head` and `url` per PR (`--below`, which `tempo_base.py pick` and `below` print). Its base is `base_branch` at `base_commit`.
+Key `below`: the unmerged work a task builds on, one `branch`, `head` and `url` per PR (`--below`, which `tempo_base.py pick` and `below` print). Its base is `base_branch` at `base_commit`. `linked`: whether its PR is in one GitHub stack with those below; a campaign names the top PR of a stack only then.
 
 Keys added in 0.44.0: `pr_base` and `draft` (`--base`, `--draft`), `from` (`--from <inv-id>`), `fleet` (the fleet key, copied from `$TEMPO_FLEET` at `init`), and `review_audit` (`result` OK, FAIL or ACCEPTED, `missing`, `unreviewed`, `head`, `at`), written by `reviews --record`. Flows `QA` and `INV` start at QA and INVESTIGATE and may move only to DONE; they refuse `--parent`, `--mode PLAN-ONLY`, `--explain`, `--draft`, `--pr-base` and `--from`, and a QA FAIL prints no LOOP-LIMIT line. A PR entry's `quiet` (`at`, `head`, `notes`, `base_red`) is what the watch found when the PR was green and quiet.
 

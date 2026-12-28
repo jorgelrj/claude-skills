@@ -285,10 +285,12 @@ class Links(Bench):
     def test_the_whole_line_is_linked_bottom_to_top(self):
         self.assertEqual(self.link("feat/a", "feat/b"), "OK stack 7  PRS: #1 #2 #3")
         self.assertEqual(self.asked, [f"{URL}1,{URL}2,{URL}3"])
+        self.assertIs(self.state()["linked"], True)
 
     def test_a_repo_that_cannot_link_and_per_node_delivery_keep_chained_prs(self):
         self.answer = (9, "STACK: OFF the repository o/r does not offer stacked pull requests\n")
         self.assertIn("NO | STACK: OFF", self.link("feat/b"))
+        self.assertIs(self.state()["linked"], False)
         self.config["campaign"] = {"delivery": "per-node"}
         self.assertIn("NO | campaign.delivery is per-node", self.base("link", "--task", self.d)["LINK"])
         # the plan's own choice wins over the repo's
