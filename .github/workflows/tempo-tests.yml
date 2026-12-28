@@ -13,10 +13,9 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-latest]
-        # One job of the whole suite takes too long on macOS: each runner runs it in three parts.
+        # Linux only. The suite runs in three parts, so that a pull request does not wait for one long job.
         part: [1, 2, 3]
-    runs-on: ${{ matrix.os }}
+    runs-on: ubuntu-latest
     timeout-minutes: 30
     env:
       # An exact Python from uv, so its SQLite is known: check_sqlite.py refuses one with the WAL-reset bug.

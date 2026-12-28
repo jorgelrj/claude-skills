@@ -108,7 +108,7 @@ This takes about 20 minutes. It needs a Python with a fixed SQLite too (above): 
 
 ### On GitHub
 
-`.github/workflows/tempo-tests.yml` runs every test on each pull request into `develop`, whatever paths it changes, on `ubuntu-latest` and on `macos-latest`. Each runner runs the suite as three jobs, `--part 1/3` to `3/3`, because one macOS job took 12 to 14 minutes. A test file is in exactly one part, and a new test file needs no change to the workflow. The check is not required for merging: it shows green or red on the PR, and `develop` has no branch protection.
+`.github/workflows/tempo-tests.yml` runs every test on each pull request into `develop`, whatever paths it changes, on `ubuntu-latest` only. The suite runs as three jobs, `--part 1/3` to `3/3`. Nothing in CI runs on macOS or Windows: run the tests there yourself when a change depends on the system. A test file is in exactly one part, and a new test file needs no change to the workflow. The check is not required for merging: it shows green or red on the PR, and `develop` has no branch protection.
 
 It pins what decides the result:
 

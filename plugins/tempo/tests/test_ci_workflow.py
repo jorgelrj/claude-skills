@@ -56,12 +56,12 @@ class Workflow(unittest.TestCase):
         self.assertRegex(on, r"(?m)^  pull_request:\n    branches: \[develop\]$")
         self.assertNotRegex(on, r"paths|types|branches-ignore")
 
-    def test_it_runs_on_linux_and_macos_and_one_failure_does_not_cancel_the_other(self):
-        self.assertIn("os: [ubuntu-latest, macos-latest]", self.text)
-        self.assertIn("runs-on: ${{ matrix.os }}", self.text)
+    def test_it_runs_on_linux_only_and_one_failure_does_not_cancel_the_others(self):
+        self.assertEqual(re.findall(r"(?m)^\s*runs-on: (.+)$", self.text), ["ubuntu-latest"])
+        self.assertNotIn("macos", self.text)
         self.assertIn("fail-fast: false", self.text)
 
-    def test_each_runner_runs_every_part_of_the_suite(self):
+    def test_the_jobs_run_every_part_of_the_suite(self):
         total = int(re.search(r"run_tests\.py --part \$\{\{ matrix\.part \}\}/(\d+)$", self.text, re.M).group(1))
         parts = re.search(r"(?m)^\s*part: \[(.*)\]$", self.text).group(1)
         self.assertEqual(total, 3)
