@@ -3177,6 +3177,37 @@ class Export(Case):
         out.write_text("\n".join([json.dumps(header), *lines[1:]]) + "\n", encoding="utf-8")
         self.assertIn("not an export", db(self, "load", out, code=1))
 
+    @unittest.skipUnless(os.path.exists("/dev/stdin"), "no /dev/stdin")
+    def test_what_is_no_export_on_stdin_is_refused_and_makes_no_store(self):
+        for given in (b"{}\n", b""):
+            with self.subTest(given):
+                r = subprocess.run([sys.executable, str(SCRIPTS / "tempo_state.py"), "db", "load", "/dev/stdin"],
+                                   cwd=str(self.tmp), input=given, capture_output=True, timeout=120)
+                said = (r.stdout + r.stderr).decode()
+                self.assertEqual(r.returncode, 1, said)
+                self.assertIn("it is not an export of `db export`", said)
+                self.assertFalse((self.tmp / "cache" / "tempo.db").exists())
+
+
+class LoadFromStdin(Case):
+    @unittest.skipUnless(os.path.exists("/dev/stdin"), "no /dev/stdin")
+    def test_an_export_on_stdin_loads_as_the_named_file_does(self):
+        self.made(next="one")
+        out = self.tmp / "a.jsonl"
+        db(self, "export", out)
+        os.environ["TEMPO_CACHE"] = str(self.tmp / "named")
+        loaded = re.search(r"LOADED: [1-9]\d* rows", db(self, "load", out))[0]
+        for how in ("piped", "redirected"):
+            with self.subTest(how), open(out, "rb") as f:
+                os.environ["TEMPO_CACHE"] = str(self.tmp / how)  # an empty store
+                given = {"input": f.read()} if how == "piped" else {"stdin": f}
+                r = subprocess.run([sys.executable, str(SCRIPTS / "tempo_state.py"), "db", "load", "/dev/stdin"],
+                                   cwd=str(self.tmp), capture_output=True, timeout=120, **given)
+                said = (r.stdout + r.stderr).decode()
+                self.assertEqual(r.returncode, 0, said)
+                self.assertIn(loaded, said)
+                self.assertEqual(tempo_state.read(self.task)["next"], "one")
+
 
 class Broken(Case):
     def home_store(self):
