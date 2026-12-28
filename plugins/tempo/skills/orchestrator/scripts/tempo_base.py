@@ -46,12 +46,17 @@ run. It refuses when QA did not pass, or code changed between the head QA saw an
   HEAD: <full sha>                           the base commit to record (not on STOP)
 Exit 0 OK or UPDATED, 2 STOP, 3 CARRY: NO, 1 usage or unexpected git error.
 """
-import argparse
-import json
-import re
-import subprocess
 import sys
 from pathlib import Path
+
+if __name__ == "__main__":  # on a fixed Python, before anything else
+    import tempo_python  # noqa: E402
+    tempo_python.switch(required=not tempo_python.helps())
+
+import argparse  # noqa: E402
+import json  # noqa: E402
+import re  # noqa: E402
+import subprocess  # noqa: E402
 
 if sys.platform == "win32":  # the console code page cannot carry every character a task or a hook holds
     for _s in (sys.stdin, sys.stdout, sys.stderr):
