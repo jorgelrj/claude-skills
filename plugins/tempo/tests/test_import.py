@@ -1602,6 +1602,17 @@ class Reloaded(Case):
         self.assertTrue([x for x in lines if x.startswith("CONFLICT:")], lines)
         self.assertEqual(self.files(self.task), before)
 
+    @unittest.skipUnless(os.path.exists("/dev/stdin"), "no /dev/stdin")
+    def test_an_export_on_stdin_names_what_it_records_as_imported(self):
+        self.old(events=[{"n": i} for i in range(3)])
+        self.killed_after_commit()
+        out = self.saved(self.LOSE_EVENT)
+        r = subprocess.run([sys.executable, str(SCRIPTS / "tempo_state.py"), "db", "load", "/dev/stdin"],
+                           input=out.read_bytes(), capture_output=True, timeout=120)
+        said = (r.stdout + r.stderr).decode()
+        self.assertEqual(r.returncode, 0, said)
+        self.assertIn("JUDGED AGAIN:", said)
+
     def test_a_task_whose_row_was_lost_is_imported_from_its_files(self):
         other = self.repo / ".tempo" / "T-002"
         self.old()
@@ -3116,6 +3127,11 @@ class DbCommands(CommandLine):
                 self.assertTrue(self.cli(*args, code=4).stderr.startswith("NOT IMPORTED: "))
         self.assertEqual(self.old_files(), before)
         self.assertFalse(self.store.exists())
+
+    def test_load_of_an_unknown_users_path_waits(self):
+        self.old()
+        r = self.cli("db", "load", "~no-such-user-here/a.jsonl", code=4)
+        self.assertTrue(r.stderr.startswith("NOT IMPORTED: "), r.stderr)
 
     def test_a_lost_store_does_not_wait(self):
         self.old()

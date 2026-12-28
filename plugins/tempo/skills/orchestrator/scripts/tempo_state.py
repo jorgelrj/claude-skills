@@ -3840,16 +3840,18 @@ def _incomplete(left_out):
     return tempo_db.shown(f"INCOMPLETE: left out: {count}: {', '.join(named)}")
 
 
-def _marked_in(file):
-    """The groups the export `file` records as imported; none when it cannot be read as one."""
+def _marked_in(text):
+    """The groups the export `text` records as imported; none when it cannot be read as one."""
     found = set()
+    lines = text.split("\n")
+    if not lines[-1]:
+        lines.pop()
     try:
-        with open(file, encoding="utf-8") as f:
-            for line in f:
-                value = json.loads(line)
-                if value.get("table") == "imports":
-                    found.add(value["row"]["import_group"])
-    except (OSError, ValueError, KeyError, TypeError, AttributeError):
+        for line in lines:
+            value = json.loads(line)
+            if value.get("table") == "imports":
+                found.add(value["row"]["import_group"])
+    except (ValueError, KeyError, TypeError, AttributeError):
         return set()
     return found
 
@@ -3981,13 +3983,9 @@ def _storable(value):
     return value is None or type(value) is float
 
 
-def _read_export(file):
-    """({table: rows}, what a partial export left out) of an export file, checked as a whole before anything is
-    written to the store."""
-    try:
-        text = Path(file).expanduser().read_text(encoding="utf-8")
-    except (OSError, UnicodeDecodeError) as e:
-        raise _load_refused(file, [f"it cannot be read: {e}"]) from e
+def _read_export(file, text):
+    """({table: rows}, what a partial export left out) of the `text` of the export `file`, checked as a whole before
+    anything is written to the store."""
     lines = text.split("\n")
     if lines and not lines[-1]:
         lines.pop()
@@ -4211,7 +4209,12 @@ def _replace_row(db, table, key, row):
 
 
 def db_load(a):
-    _refuse_waiting(_marked_in(a.file))
+    # read once: a pipe has nothing left for a second read
+    try:
+        text, unread = Path(a.file).expanduser().read_text(encoding="utf-8"), None
+    except (OSError, UnicodeDecodeError, RuntimeError) as e:  # RuntimeError: ~ of an unknown user
+        text, unread = "", e  # refused below, after what waits and the store are looked at
+    _refuse_waiting(_marked_in(text))
     store = _backend()
     given_up = False  # the file at the default place leads nowhere, and is moved aside once the export is accepted
     try:
@@ -4227,7 +4230,9 @@ def db_load(a):
         location = found["location"]
         with store.read() as db:
             _newer(db, location)
-    rows, left_out = _read_export(a.file)
+    if unread:
+        raise _load_refused(a.file, [f"it cannot be read: {unread}"]) from unread
+    rows, left_out = _read_export(a.file, text)
     again = 0
     if left_out:
         print(_incomplete(left_out))
