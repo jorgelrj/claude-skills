@@ -194,7 +194,9 @@ Usage: tempo_state.py <command> <task-dir> [args]
                                                  TEMPO WAITING: <task> <stage> <task dir>/<ESC-FILE>).
                                                  A new wait sets waiting_since and wait_kind (--kind question|external|pause;
                                                  else external for pr.md at CI-WAIT, else question) and starts tempo_notify.py
-                                                 alert, detached; --clear removes them and notified_via, and starts close
+                                                 alert, detached; --clear removes them and notified_via, and starts close.
+                                                 --refused WHY: the answer does not count: the same question is asked again
+                                                 as a new wait of the same kind, and WHY goes to Jorge with it
   notified  <dir> --seq N --step S --channel C --result R
                                                  (tempo_notify.py's record of one send: notified_via and an event; prints
                                                  `stale` and records nothing when the task no longer waits on seq N)
@@ -4972,17 +4974,21 @@ def _edit(a, d, st, slow, out):
         if a.clear:
             if st.get("waiting") and int(st.get("wait_seq") or 0):
                 out.notify_job = ("close", int(st["wait_seq"]))
-            for k in ("waiting_since", "wait_kind", "notified_via"):
+            for k in ("waiting_since", "wait_kind", "notified_via", "refused"):
                 st.pop(k, None)
             st["waiting"], st["status"] = None, "RUNNING"
         elif a.file:
-            if st.get("status") != "WAITING-ON-JORGE" or st.get("waiting") != a.file:
+            same = st.get("status") == "WAITING-ON-JORGE" and st.get("waiting") == a.file
+            if not same or a.refused:
                 # a new question (or the same file asked again after an answer): the fleet tells them apart by it
                 st["wait_seq"] = int(st.get("wait_seq") or 0) + 1
                 at = os.environ.get("TEMPO_NOTIFY_NOW", "")  # the notifier's test clock stamps the wait too
                 st["waiting_since"] = at if re.fullmatch(r"\d{4}-\d\d-\d\d \d\d:\d\d", at) else now()
-                st["wait_kind"] = a.kind or ("external" if a.file == "pr.md" and st.get("stage") == "CI-WAIT" else "question")
+                st["wait_kind"] = a.kind or (same and st.get("wait_kind")) or ("external" if a.file == "pr.md" and st.get("stage") == "CI-WAIT" else "question")
                 st.pop("notified_via", None)  # the history of an earlier question is not this one's
+                st.pop("refused", None)
+                if a.refused:
+                    st["refused"] = a.refused
                 out.notify_job = ("alert", st["wait_seq"])
             st["waiting"], st["status"] = a.file, "WAITING-ON-JORGE"
         else:
@@ -5336,6 +5342,7 @@ def _run(argv, importing):
     ov = sp.add_parser("overlap"); ov.add_argument("dir"); ov.add_argument("--head", required=True)
     wt = sp.add_parser("wait"); wt.add_argument("dir"); wt.add_argument("file", nargs="?"); wt.add_argument("--clear", action="store_true")
     wt.add_argument("--kind", choices=WAIT_KINDS, help="what the wait is for (default: external at CI-WAIT on pr.md, else question)")
+    wt.add_argument("--refused", metavar="WHY", help="the answer does not count, and why: ask the same question again")
     nt = sp.add_parser("notified", help="the notifier records one send (tempo_notify.py only)"); nt.add_argument("dir")
     nt.add_argument("--seq", type=int, required=True); nt.add_argument("--step", required=True)
     nt.add_argument("--channel", required=True); nt.add_argument("--result", required=True)
@@ -5426,6 +5433,10 @@ def _run(argv, importing):
         else:
             sys.stdout.write(render(st))
         return 0
+    if a.cmd == "wait" and a.refused is not None:
+        a.refused = " ".join(a.refused.split())
+        if not a.refused or not a.file or a.clear:
+            sys.exit("tempo_state: wait --refused needs the file of the question and why its answer does not count")
     if a.cmd == "wait" and a.file == "state.md":  # no such file is written: the task's words are in task.md
         a.file = "task.md"
 

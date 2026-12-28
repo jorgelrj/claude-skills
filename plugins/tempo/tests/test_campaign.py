@@ -4065,6 +4065,25 @@ class Watcher(Base):
     def step(self, mem, since=0):
         return tc.watch_step(mem, since)[0]
 
+    def test_an_answer_that_was_not_taken_is_told_once_with_the_question(self):
+        self.campaign(self.plan([node("A")]))
+        self.tick()
+        self.wait_as("A", "question")
+        mem = {}
+        self.tick()
+        self.step(mem)
+        self.fleet_set("A", status="RUNNING")
+        self.wait_as("A", "question")  # answered and refused between two polls
+        self.fleet_set("A", not_taken="answer not taken: only your own word counts")
+        self.at(self.clock + 121)
+        self.tick()
+        got = [x for x in self.step(mem) if x.startswith("NEEDS YOU")]
+        self.assertEqual(len(got), 1)
+        self.assertRegex(got[0], r"^NEEDS YOU: camp-1 1 new: A \S+/esc-1\.md "
+                                 r"\(answer not taken: only your own word counts\)$")
+        self.tick()
+        self.assertEqual(self.step(mem), [])
+
     def test_the_pr_line_shows_a_conflict_and_a_changes_request(self):
         # #239: step 12 forbids the session its own gh look, so the `  PR:` line must carry what blocks the merge.
         # The node's pr_status is what the fleet's own look gives for the PR (gh answering only the fields asked for).

@@ -46,6 +46,11 @@ class SliceWait(F.Base):
         self.assertTrue(rec["answered"], "the answer is not recorded against the slice's question")
         tempo_fleet.tick(rec)  # the slice still shows the answered question: it is not asked again
         self.assertNotEqual(tempo_fleet.load("K-1")["status"], "WAITING")
+        (self.fake / "hc.json").write_text(F.json.dumps({"next": 2, "sent": [], "terms": {}}))
+        tempo_fleet.tick(tempo_fleet.load("K-1"))  # the session ended before it used the answer: the question again
+        rec = tempo_fleet.load("K-1")
+        self.assertEqual(rec["status"], "WAITING", rec["reason"])
+        self.assertIn("the question is still open", rec["reason"])
 
 
 if __name__ == "__main__":

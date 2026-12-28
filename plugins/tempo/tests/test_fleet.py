@@ -1325,6 +1325,10 @@ class Closing(Faked):
                                                                       alive.append(False))):
             return tempo_fleet.close_parked(rec, "q")
 
+    def test_a_pr_wait_that_was_resumed_and_reported_again_is_closed(self):
+        self.assertFalse(self.close(self.parked(answered="q")))
+        self.assertTrue(self.close(self.parked(answered="q", reopened="q")))
+
     def test_a_session_being_closed_by_another_is_left_alone(self):
         self.assertFalse(self.close(self.parked(closing=time.time() - 5)))
         self.assertEqual(FakeBackend.ended, [])
@@ -2221,6 +2225,45 @@ class Hc(Base):
         rec = self.record(terminal="t1", task="T-001", task_dir=str(d), status="WAITING", reason="waits")
         tempo_fleet.wake(rec, "take a", by_you=True)
         return d
+
+    def look_after(self, seconds):
+        """One supervisor look `seconds` from now, at a session whose turn ended."""
+        self.set_hc("t1", status="done")
+        later = time.time() + seconds
+        with mock.patch.object(tempo_fleet, "now", lambda: later):
+            tempo_fleet.tick(tempo_fleet.load("K-1"))
+        return tempo_fleet.load("K-1")
+
+    def test_an_answer_that_leaves_the_question_open_is_reported_once_and_can_be_sent_again(self):
+        # #337: the words were swallowed, or the turn ended without using them
+        self.held_worker()
+        self.assertEqual(self.look_after(60)["status"], "RUNNING")
+        seen = {}
+        tempo_fleet.watch_step(seen, 0)
+        rec = self.look_after(130)
+        self.assertEqual(rec["status"], "WAITING")
+        why = f"answer sent {tempo_fleet.hhmm(rec['answer_at'])}; the question is still open"
+        self.assertTrue(rec["reason"].endswith(f"/esc-1.md ({why})"), rec["reason"])
+        self.assertIn(why, "\n".join(tempo_fleet.watch_step(seen, 0)[0]))
+        self.assertEqual(self.look_after(200)["reason"], rec["reason"])  # a later look says the same
+        self.assertEqual(tempo_fleet.watch_step(seen, 0)[0], [])
+        with contextlib.redirect_stdout(io.StringIO()), mock.patch.object(tempo_fleet, "ensure_supervisor"):
+            tempo_fleet.main(["resume", "K-1"])
+        self.assertEqual([m for _, m in self.hc()["sent"]], ["/tempo:resume T-001 take a"] * 2)
+        rec = self.look_after(1)
+        self.assertEqual((rec["status"], rec["reopened"], rec["not_taken"]), ("RUNNING", None, None))
+
+    def test_a_refused_answer_is_reported_at_the_next_look_until_the_next_answer(self):
+        d = self.held_worker()
+        self.state("wait", d, "esc-1.md", "--refused", "only your own word counts")
+        for _ in range(2):
+            rec = self.look_after(1)
+            self.assertEqual((rec["status"], rec["not_taken"]),
+                             ("WAITING", "answer not taken: only your own word counts"))
+            self.assertTrue(rec["reason"].endswith("/esc-1.md (answer not taken: only your own word counts)"))
+        tempo_fleet.wake(rec, "take b", by_you=True)
+        self.assertEqual((self.look_after(1)["status"], tempo_fleet.load("K-1")["not_taken"]), ("RUNNING", None))
+        self.assertIn("answer sent", self.look_after(130)["not_taken"])  # the refusal was of the answer before
 
     def test_two_keys_never_share_a_terminal_name(self):
         for impl, limit in ((tempo_fleet.Hc, 32), (tempo_fleet.Tmux, None)):
@@ -4965,7 +5008,7 @@ class DeadWorker(Base):
             tempo_fleet.update("K-1", status="RUNNING", reason=None)
             told.reset_mock()
             self.assertEqual(self.looks(alive, dead, dead, dead), ["RUNNING", "RUNNING", "WAITING", "WAITING"])
-            self.assertEqual(told.call_count, 1)
+            self.assertEqual(len({c.args[2] for c in told.call_args_list}), 1)  # `tell` sends the same text once
         self.assertIn("its Claude process ended before it used your answer", tempo_fleet.load("K-1")["reason"])
         self.assertEqual(self.command("resume", "K-1")["pending"], "/tempo:resume T-001 take b")
 

@@ -703,6 +703,17 @@ class Waiting(Base):
                        env={**self.env, "TEMPO_NOTIFY_NOW": "2026-12-18 23:10"})
         self.assertEqual(self.json()["waiting_since"], "2026-12-18 23:10")
 
+    def test_a_refused_answer_asks_the_same_question_again(self):
+        self.init()
+        self.state("wait", "esc-1.md", "--kind", "external")
+        self.state("wait", "esc-1.md", "--refused", "only your\n own word counts")
+        st = self.json()
+        self.assertEqual((st["wait_seq"], st["wait_kind"], st["refused"], st["waiting"]),
+                         (2, "external", "only your own word counts", "esc-1.md"))
+        self.state("wait", "--refused", "why", code=1)  # names no question
+        self.state("wait", "--clear")
+        self.assertNotIn("refused", self.json())
+
     def test_autopilot_never_accepts_an_ask(self):
         self.init("--autopilot")
         r = subprocess.run(self.cmd("decide", "ASK", "--question", "Another branch works the ticket. Go on?",

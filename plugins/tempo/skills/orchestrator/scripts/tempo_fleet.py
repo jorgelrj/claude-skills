@@ -207,6 +207,7 @@ RESET_RE = re.compile(r"(?i)resets?\s+(?:at\s+)?(?:(?:[A-Z][a-z]{2,8})\s+(\d{1,2
                       r"(?:\s*\(([^)]+)\))?")
 WORKING_RE = re.compile(r"(?i)esc to interrupt")
 PARK_GRACE = 120.0  # idle seconds before the session of a worker parked on its PR's merge is closed
+ANSWER_GRACE = 120.0  # idle seconds after an answer before a question that is still open is reported again
 LEDGER_MAX = 600  # how long a supervisor repeats a ledger row the store refuses
 SENDING_MAX = 300.0  # seconds a `sending` mark holds: longer than wake's probe and send can take
 TMUX_DIALOG_RE = re.compile(r"(?im)^\W*\d+\. (?:yes|no)\b|esc to cancel|enter to confirm")
@@ -2239,7 +2240,7 @@ def wake(rec, words=None, only_from=None, by_you=False, lift=None, drop_mark=Fal
             if statuses is not None and cur.get("status") not in statuses:
                 return False
             cur.update(fields)
-            cur.update(sending=None, sending_words=None, typed_unsure=None)
+            cur.update(sending=None, sending_words=None, typed_unsure=None, reopened=None, not_taken=None)
             if not relaunch:
                 cur["session_closed"] = None  # it took the words, so it is open
             if rec.get("task"):  # a `/tempo:resume` is on its way: its `--clear` takes it off (on_clear). A new run
@@ -2374,22 +2375,40 @@ def wait_text(rec, st):
     return "; ".join((waiting_line(rec, st) or "").splitlines()) or st.get("next") or "a question"
 
 
+def refusal(st):
+    """What the worker said when it refused the last answer (`tempo_state.py wait --refused`), its own or a waiting
+    child's or slice's; None when it refused none."""
+    waits = [st] if st.get("status") == "WAITING-ON-JORGE" else [cs for _, cs in child_waits(st)]
+    return "; ".join(f"answer not taken: {w['refused']}" for w in waits if w.get("refused")) or None
+
+
 def stop_for_jorge(rec, st, ended=False, again=False, note=""):
     """state.json waits on Jorge: report it and wait for his answer. Never resume such a task without words.
     Checked in the write's transaction against the record as it is now: an answer that came in since this step loaded
     it (wake recorded `answered` for this question, or a RELAUNCH) is on its way and is never reported over.
-    again: the answered question is still open and the run that had it ended: report it again all the same.
-    note: why it is asked again, after the line."""
-    line = wait_text(rec, st) + note
-    # a PR wait asks nothing: its line already says that `resume` picks it up
-    reason = line + (" (session ended; the answer starts a new one)" if ended and not pr_wait(st) else "")
+    again: the answered question is still open and its run ended or went quiet: report it again all the same. The
+    record keeps that in `reopened` until the next answer, and in `not_taken` why (note, else when the answer went in; or
+    the worker's own refusal), so that every later look says the same."""
+    line = asks = wait_text(rec, st)
     q = asked(st)
     left = []
 
     def wait(cur):
-        if (q and not again and cur.get("answered") == q) or cur.get("status") == "RELAUNCH" or cur.get("stop"):
+        nonlocal line
+        if ((not again and q and not unanswered(cur, st)) or cur.get("status") == "RELAUNCH" or cur.get("stop")
+                or (again and cur.get("sent_at") != rec.get("sent_at"))):
             left.append(True)
             return False
+        if not q or cur.get("reopened") != q:
+            back = bool(q) and again and cur.get("answered") == q
+            why = note or (refusal(st) if q and not back else None)  # a refusal is of the answer before the last
+            if back and not why and cur.get("answer_at") and not pr_wait(st):
+                why = f"answer sent {hhmm(cur['answer_at'])}; the question is still open"
+            cur.update(reopened=q if back else None, not_taken=why or None)
+        if cur.get("not_taken"):
+            line = f"{asks} ({cur['not_taken']})"
+        # a PR wait asks nothing: its line already says that `resume` picks it up
+        reason = line + (" (session ended; the answer starts a new one)" if ended and not pr_wait(st) else "")
         cur.update(status="WAITING", reason=reason, limit_until=None, typed_unsure=None)
 
     cur = _change(rec["key"], wait)
@@ -2411,7 +2430,8 @@ def close_parked(rec, question):
     that works or shows a dialog, stays open. The mark `closing` goes in first, so that no words are typed into a session
     that is being ended. Whether it ended the session; the next poll tries again when it did not."""
     def parked(r):
-        return not (r.get("status") != "WAITING" or r.get("stop") or r.get("answered") == question
+        return not (r.get("status") != "WAITING" or r.get("stop")
+                    or (r.get("answered") == question and r.get("reopened") != question)
                     or r.get("run_id") != rec.get("run_id") or now() - float(r.get("sending") or 0) < SENDING_MAX
                     or now() - float(r.get("closing") or 0) < SENDING_MAX)
 
@@ -2459,9 +2479,10 @@ def close_parked(rec, question):
 
 
 def unanswered(rec, st):
-    """The question state.json waits on, unless Jorge's answer to it is already on its way."""
+    """The question state.json waits on, unless Jorge's answer to it is already on its way. An answer that was not
+    taken (`reopened`) is not: `answered` and `answer` stay, so that a bare `resume KEY` can send it again."""
     q = asked(st)
-    return q if q and rec.get("answered") != q else None
+    return q if q and (rec.get("answered") != q or rec.get("reopened") == q) else None
 
 
 def merge_watch(rec, st):
@@ -2801,7 +2822,7 @@ def _headless_step(rec):
         return None
     if info["limit"]:
         return handle_limit(rec, info["resets_at"])
-    if st and st.get("status") == "WAITING-ON-JORGE":
+    if asked(st):
         stop_for_jorge(rec, st, again=True)
         return None
     # Only a run that ended at its watch (3.12.1 step 1.1) is detached; one that ended inside a CI round (the stage
@@ -2897,8 +2918,8 @@ def claude_ended(b, rec, st, began, unseen):
     if asked(st):  # answered (an open question without an answer never gets here): the answer went with the process
         if rec["status"] != "WAITING":
             took = "used your answer" if rec.get("answer") else "took the resume"
-            stop_for_jorge(end_run(rec), st, again=True, note=f" ({CLAUDE_ENDED} before it {took}; "
-                                                              f"`resume {rec['key']}` sends it again in a new session)")
+            stop_for_jorge(end_run(rec), st, again=True, note=f"{CLAUDE_ENDED} before it {took}; "
+                                                              f"`resume {rec['key']}` sends it again in a new session")
         return poll_seconds(rec)
     if rec.get("pause") or unwoken(rec, st):
         park_or_wake(rec, st)
@@ -2973,7 +2994,7 @@ def forget_answered(rec, question):
     def forget(cur):  # the answered question is gone: a new one counts again (unless an answer just came)
         if not cur.get("answered") or cur["answered"] == question:
             return False
-        cur["answered"] = None
+        cur.update(answered=None, reopened=None, not_taken=None)
 
     return _change(rec["key"], forget) or rec
 
@@ -3044,7 +3065,7 @@ def _session_step(rec):
             rec = update(rec["key"], session_closed=True) or rec
         if runs and not runs[-1].get("end"):
             rec = end_run(rec)
-        if question and rec.get("answered") != question:
+        if unanswered(rec, st):
             stop_for_jorge(rec, st, ended=True)
         elif not question and unwoken(rec, st):
             park_or_wake(rec, st)
@@ -3071,7 +3092,7 @@ def _session_step(rec):
             return None
         if hit:
             return handle_limit(update(rec["key"], terminal=rec.get("terminal")) or rec, reset)
-        if st and st.get("status") == "WAITING-ON-JORGE":
+        if question:
             stop_for_jorge(rec, st, ended=True, again=True)
             return None
         if rec.get("pause") or unwoken(rec, st):
@@ -3087,7 +3108,7 @@ def _session_step(rec):
     rec, lost = claude_lost(b, rec, p, st)
     if lost is not None and not unanswered(rec, st):
         return claude_ended(b, rec, st, began, unseen) if lost else poll_seconds(rec)
-    if question and rec.get("answered") != question:
+    if unanswered(rec, st):
         if rec["status"] == "WAITING" and p.get("status") == "working":
             rec = update(rec["key"], last_working=now()) or rec
         rec = stop_for_jorge(rec, st)  # under the lock: an answer that came in during this step is not reported over
@@ -3132,6 +3153,10 @@ def _session_step(rec):
     if hit:  # at the watch too: its verdict wakes the session, and the account may refuse that first turn
         return handle_limit(rec, reset)
     if rec.get("typed_unsure") and rec["status"] == "STALLED":  # until it works, asks or gets new words
+        return poll_seconds(rec)
+    # an answered question (an open one never gets here) that an idle session leaves open: the answer was not taken
+    if question and p.get("status") in ("idle", "done") and now() - quiet_since(rec) >= ANSWER_GRACE:
+        stop_for_jorge(rec, st, again=True)
         return poll_seconds(rec)
     stall = float(rec["fleet"].get("stall_minutes", 45)) * 60
     if unseen and st["status"] == "DONE" and now() - quiet_since(rec) > min(stall, DONE_GRACE):

@@ -1543,6 +1543,7 @@ def sync(rec, by_key, t, unknown=()):
         n["status"] = st
         n["reason"] = r.get("reason") or ""
         n["fleet_reason"] = r.get("reason") or ""
+        n["not_taken"] = r.get("not_taken")
         if n["pause"] and st != "PAUSED":
             n["reason"] = "pause pending" + (f" · {n['reason']}" if n["reason"] else "")
         if planned:
@@ -3518,7 +3519,8 @@ def watch_step(mem, since, only=None):
             if nd["kind"] in ("question", "gate-pr"):
                 sig = f"q|{nd['node']}|{rec['nodes'][nd['node']].get('fleet_moves')}|{nd['question']}"
                 if sig not in m["needs"]:
-                    qs.append(f"{nd['node']} {nd['question'] or nd['text']}")
+                    why = rec["nodes"][nd["node"]].get("not_taken")
+                    qs.append(f"{nd['node']} {nd['question'] or nd['text']}" + (f" ({why})" if why else ""))
             elif nd["kind"] == "merge":
                 sig = f"m|{nd['node']}|{nd['pr']}"
                 if sig not in m["needs"]:  # only a worker parked at WAITING needs a resume after the merge
