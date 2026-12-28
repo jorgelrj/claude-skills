@@ -34,7 +34,8 @@ ASSIGN = re.compile(r"(?:\[[\w.\[\], ]+\]\s*)?\$(?:\{([^}\n]*)\}|([\w:.]+))(?:\[
 BLOCKS = {"if", "elseif", "else", "foreach", "for", "while", "do", "switch", "try", "catch", "finally", "trap",
           "function", "filter", "begin", "process", "end", "param", "until"}
 LEADS = {"return", "exit", "throw", "else", "do"}  # keywords with a command right behind them
-WRAPPERS = {"nohup", "setsid", "winpty", "env", "sudo", "xargs", "time"}  # programs that run the one they are given
+# programs that run the one they are given: those of guard_push.py, and winpty
+WRAPPERS = {"env", "sudo", "timeout", "nice", "time", "xargs", "nohup", "command", "builtin", "exec", "setsid", "winpty"}
 SHELLS = {"sh", "bash", "zsh", "dash", "ksh"}
 JOBS = {"start-job", "sajb", "start-threadjob"}
 PROCESS_START = re.compile(r"(?:\[[\w.]+\])*\[(?:system\.)?diagnostics\.process\]::start\b", re.I)
@@ -372,7 +373,7 @@ class Reading:
             if cmd.target and cmd.words:
                 value = cmds[k + 1:k + 2]
                 known = value and value[0].words and not value[0].target and not any(c.piped for c in cmds[k + 2:k + 3])
-                out[self._texts(cmd.words[:1])[0].lower()] = _listed(self._held(value[0]) if known else None)
+                out[(self._texts(cmd.words[:1]) or [""])[0].lower()] = _listed(self._held(value[0]) if known else None)
         return out
 
     def _name(self, cmd):
@@ -451,6 +452,9 @@ class Reading:
         for w in words:
             if w.sub:
                 self._all(w.sub)
+                if cmd.params or name in ("function", "filter"):  # a default value is not what the caller gives
+                    for var, _ in (a for c in w.sub for a in c.assigns):
+                        self._vars.pop(var, None)
             if w.block:
                 (self._group if name in JOBS else lambda run, a: run(a))(self._all, w.block)
         if cmd.target:  # these variables get a value that is not followed
@@ -459,9 +463,6 @@ class Reading:
                 if m and not w.quoted:
                     self._vars.pop(m[1].lower(), None)
             return
-        if cmd.params or name in ("function", "filter"):  # a default value is not what the caller gives
-            for var, _ in (a for w in words for c in w.sub or [] for a in c.assigns):
-                self._vars.pop(var, None)
         if cmd.background:
             self.starts.append("a trailing &")
         if cmd.assigns:
@@ -532,6 +533,8 @@ class Reading:
                     old[field] = [UNKNOWN] if op and op != "+" else (old.get(field, []) if op else []) + _listed(held)
             elif not op:
                 self._vars[var] = held
+            elif op == "+" and isinstance(old, dict) and isinstance(held, dict):
+                self._vars[var] = {**old, **held}
             elif op == "+" and isinstance(old, list):
                 self._vars[var] = old + _listed(held)
             elif op == "+" and isinstance(old, str) and held is not None and not isinstance(held, dict):
@@ -587,7 +590,7 @@ class Reading:
                 if name in WRAPPERS:
                     k = next((k for k, a in enumerate(words) if stem(a) in SHELLS | {"git"}), 0)
                 plain = stem(words[k])
-                self._line(*words[:k], plain if plain in SHELLS | {"git"} else words[k], *words[k + 1:])
+                self._line(*([name] if k else []), *words[1:k], plain if plain in SHELLS | {"git"} else words[k], *words[k + 1:])
 
     def _powershell(self, args, piped):
         k = 0
