@@ -20,11 +20,13 @@ Usage: tempo_state.py <command> <task-dir> [args]
   init      <dir> --task ID --flow FEATURE|BUG|WORKSPACE|QA|INV --title T --base-branch B --base-commit H
             [--task-branch NAME] [--mode FULL|PLAN-ONLY] [--parent DIR] [--review-limit N] [--qa-limit N]
             [--review-extensions N] [--autopilot] [--ci-limit N] [--explain]
-            [--pr-base B] [--draft] [--from ID]
+            [--pr-base B] [--below COMMIT:BRANCH:URL]... [--draft] [--from ID]
                                                  (--pr-base: this run's PR base (`--base`, orchestrator 1.0.5), shown
                                                   by `show` in §1; unset, SHIP uses the config's pr.base. --draft: the
                                                   PR opens as a draft and the task never enters CI-WAIT (1.0.6); refused on
                                                   a WORKSPACE flow or with --parent.
+                                                  --below: unmerged work the task builds on, shown in §1 as
+                                                  `Builds on:`; the options tempo_base.py pick prints (1.0.9).
                                                   --from: the investigation task this one builds on (1.0.8).
                                                   Flow QA (/tempo:qa) starts at stage QA and flow INV
                                                   (/tempo:investigate) at INVESTIGATE; each moves only to DONE:
@@ -35,6 +37,9 @@ Usage: tempo_state.py <command> <task-dir> [args]
             [--task-branch B] [--base-commit H] [--pr URL] [--review-limit N] [--review-extensions N] [--ci-limit N]
             [--autopilot on|off] [--critical on|off [--gate ANSWER]] [--pattern on|off] [--review-hold off]
             [--draft on|off] [--from ID]
+            [--base-branch B] [--pr-base B] [--below COMMIT:BRANCH:URL]...
+                                                 (the options tempo_base.py below prints once the work under the task
+                                                  moved; an empty --pr-base or --below clears it)
             [--explain on|off]                   (on while --explain waits for Jorge's answer: a FULL task cannot
                                                   enter BUILD or a later stage until it is off, orchestrator 3.6.1)
                                                  (DONE clears the agents still listed in flight, and the next
@@ -375,6 +380,18 @@ def pr_entry(url, base=None, checkout=None, depends_on=(), state="OPEN"):
             "base": base, "checkout": checkout, "depends_on": list(depends_on), "state": state}
 
 
+def below_entries(values):
+    """The `--below <commit>:<branch>:<PR url>` options of tempo_base.py pick and below; an empty one is none at all."""
+    out = []
+    for v in filter(None, values):
+        head, _, rest = v.partition(":")
+        branch, _, url = rest.partition(":")
+        if not re.fullmatch(r"[0-9a-f]{7,64}", head) or not branch:
+            sys.exit(f"tempo_state: --below {v}: give <commit>:<branch>:<PR url>, as tempo_base.py prints it")
+        out.append({"branch": branch, "head": head, "url": url or "-"})
+    return out
+
+
 def migrate(s):
     """A state written before several PRs per task: `pr` becomes the first entry of `prs`; `pr` stays the main PR's URL."""
     if "prs" not in s:
@@ -654,6 +671,8 @@ def render(s):
         f"Task branch: {s.get('task_branch') or 'NIL'}",
         f"Parent: {s.get('parent') or 'NIL'}",
     ] + ([f"PR base: {s['pr_base']}"] if s.get("pr_base") else [])
+      + [f"Builds on: {x['branch']} at {x['head']} ({x['url']}), not merged yet" + ("" if x["branch"] == s["base_branch"] else "; merged in")
+         for x in s.get("below") or []]
       + (["Draft PR: yes (watched as a draft; Jorge marks it ready)"] if s.get("draft") else [])
       + ([f"From: {s['from']}"] if s.get("from") else [])
       + ([f"Pull request: {shown_pr(s)}"] if shown_pr(s) else [])
@@ -4902,6 +4921,12 @@ def _edit(a, d, st, slow, out):
                 st["prs"].insert(0, new)
             st["pr"] = main_pr(st)["url"]  # the `pr` field holds the entry's URL: `12` and `#12` never replace a full link
         if a.task_branch: st["task_branch"] = a.task_branch
+        if a.base_branch: st["base_branch"] = a.base_branch
+        if a.pr_base is not None:  # empty: the config's PR base again
+            st["pr_base"] = a.pr_base or None
+        if a.below is not None: st["below"] = below_entries(a.below)
+        if a.base_branch and main_pr(st) and st["base_branch"] != main_pr(st).get("base"):
+            main_pr(st)["base"] = st.get("pr_base") or st["base_branch"]
         if a.base_commit: st["base_commit"] = a.base_commit
         if a.review_limit is not None: st["counters"]["review_limit"] = a.review_limit
         if a.review_extensions is not None: st["counters"]["review_extensions"] = a.review_extensions
@@ -5414,6 +5439,7 @@ def _run(argv, importing):
         i.add_argument(a, required=True)
     i.add_argument("--flow", required=True, choices=["FEATURE", "BUG", "WORKSPACE", "QA", "INV"])
     i.add_argument("--pr-base", help="this run's PR base, from --base (orchestrator 1.0.5)")
+    i.add_argument("--below", action="append", help="<commit>:<branch>:<PR url> of unmerged work the task builds on, from tempo_base.py pick (orchestrator 1.0.9)")
     i.add_argument("--draft", action="store_true", help="open the PR as a draft; it is watched as a draft (orchestrator 1.0.6)")
     i.add_argument("--from", dest="from_task", help="the investigation task this one builds on (orchestrator 1.0.8)")
     i.add_argument("--mode", default="FULL", choices=["FULL", "PLAN-ONLY"])
@@ -5426,6 +5452,7 @@ def _run(argv, importing):
     s_.add_argument("--lane", choices=["S", "M", "L", "TBD"]); s_.add_argument("--stage", choices=STAGES)
     s_.add_argument("--status", choices=STATUSES); s_.add_argument("--next"); s_.add_argument("--mode", choices=["FULL", "PLAN-ONLY"])
     s_.add_argument("--title"); s_.add_argument("--task-branch"); s_.add_argument("--base-commit"); s_.add_argument("--pr")
+    s_.add_argument("--base-branch"); s_.add_argument("--pr-base"); s_.add_argument("--below", action="append", help="the SET: line of tempo_base.py below, as it is")
     s_.add_argument("--review-limit", type=int); s_.add_argument("--review-extensions", type=int)
     s_.add_argument("--ci-limit", type=int, help="limits.ci_rounds, for a task started before CI-WAIT existed")
     s_.add_argument("--autopilot", choices=["on", "off"])
@@ -5576,6 +5603,7 @@ def _run(argv, importing):
             sys.exit(WORKSPACE_DRAFT)
         if a.explain: st["explain"] = True
         if a.pr_base: st["pr_base"] = a.pr_base
+        if below_entries(a.below or ()): st["below"] = below_entries(a.below)
         if a.draft: st["draft"] = True
         if a.from_task: st["from"] = a.from_task
         if os.environ.get("TEMPO_FLEET"): st["fleet"] = os.environ["TEMPO_FLEET"]  # a tempo_fleet.py worker: how the fleet finds its task

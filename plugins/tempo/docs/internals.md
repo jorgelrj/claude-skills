@@ -46,6 +46,8 @@ A task is found by its folder. The `.task` file in the folder holds the task's i
 
 A task ends as DONE, FAILED, ABORTED or DROPPED. DROPPED is written only by `tempo_state.py drop` (through `tempo_stale.py drop`): the task is given up on, its folder stays until it is archived, and `tempo_state.py wait` refuses it. Its `dropped` field holds `at`, `why`, `by`, the `evidence` and `guards` the scan found, the `followups` it carried and the `children` dropped with it. A `drop` and a `revive` event are added; `revive` (only through `/tempo:resume <task> revive`) clears the field and sets the task RUNNING again.
 
+Key `below`: the unmerged work a task builds on, one `branch`, `head` and `url` per PR (`--below`, which `tempo_base.py pick` and `below` print). Its base is `base_branch` at `base_commit`.
+
 Keys added in 0.44.0: `pr_base` and `draft` (`--base`, `--draft`), `from` (`--from <inv-id>`), `fleet` (the fleet key, copied from `$TEMPO_FLEET` at `init`), and `review_audit` (`result` OK, FAIL or ACCEPTED, `missing`, `unreviewed`, `head`, `at`), written by `reviews --record`. Flows `QA` and `INV` start at QA and INVESTIGATE and may move only to DONE; they refuse `--parent`, `--mode PLAN-ONLY`, `--explain`, `--draft`, `--pr-base` and `--from`, and a QA FAIL prints no LOOP-LIMIT line. A PR entry's `quiet` (`at`, `head`, `notes`, `base_red`) is what the watch found when the PR was green and quiet.
 
 ### The review audit's agent check
@@ -125,10 +127,10 @@ All are Python, standard library only, except `tempo_config.py` (PyYAML, jsonsch
 | `orchestrator/scripts/tempo_integrate.py` | the integrate: merges the orders, runs the affected tests, typecheck and lint, compares a failure with the base, writes the report; hands over a conflict or a failure it cannot place; `--kind REBASE` moves the task onto a newer base |
 | `orchestrator/scripts/tempo_affected.py` | the one lookup of the tests a change affects, and which command is a whole folder or suite |
 | `orchestrator/scripts/tempo_audit.py` | the audit checks before the PR that a script can decide; passes or hands over to the verifier |
-| `orchestrator/scripts/tempo_base.py` | fetches the base and fast-forwards the local branch, or stops; `moved` lists the files a task and its new base both changed; `carry` keeps a QA pass over a base update |
+| `orchestrator/scripts/tempo_base.py` | fetches the base and fast-forwards the local branch, or stops; `moved` lists the files a task and its new base both changed; `carry` keeps a QA pass over a base update; `pick` finds the base of a task that needs unmerged work, `below` says whether that work moved, `link` puts the PRs into one GitHub stack |
 | `orchestrator/scripts/tempo_baseline.py` | which tests and checks already fail on the base commit; reads the failing names from a log |
 | `orchestrator/scripts/tempo_ci.py` | CI-WAIT: watches a PR until it is green and quiet, keeps which checks are red on the base (`.tempo/baselines/base-red.json`, shared by the repo's tasks), collects what a red check says, reads approvals, settles several PRs; `snapshot` takes one read-only look at each PR |
-| `orchestrator/scripts/tempo_stack.py` | GitHub stacks of pull requests: `status` shows a PR's stack, `link` puts PRs into one, `merge` merges a PR and the open ones below it, only when a person says merge; nothing in TEMPO calls it yet |
+| `orchestrator/scripts/tempo_stack.py` | GitHub stacks of pull requests: `status` shows a PR's stack, `link` puts PRs into one, `merge` merges a PR and the open ones below it, only when a person says merge; `tempo_base.py link` calls `link` |
 | `orchestrator/scripts/tempo_evidence.py` | posts the QA report a push rests on as a PR comment, screenshots attached through gh; `render --standalone` for a `/tempo:qa` report |
 | `orchestrator/scripts/tempo_report.py` | collects a run's context and files a TEMPO issue |
 | `orchestrator/scripts/tempo_notify.py` | the notifier: `wait` starts its `alert`; a scheduler runs `tick` (reminders, quiet hours, the daily digest, one per Slack destination and one Pushover digest for the machine); `relay` alerts a held worker question at once, `hold` is the timer that alerts it when the hold ends; `test`, `list`, `dismiss`, `preview`, and `install`, `uninstall`, `status` for the scheduler |
