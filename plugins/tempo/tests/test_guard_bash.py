@@ -52,6 +52,11 @@ class OneAnswer(Bash):
         slow = self.copy_with("guard_spawn.py", "def var_command(command):\n", "__import__('time').sleep(60)")
         self.assertIn("the base branch", self.reason(self.bash(PUSH_AND_DETACH, None, slow)))
 
+    def test_many_unclosed_substitutions_do_not_cost_the_spawn_deny(self):
+        self.task()
+        out = self.bash(DETACH + "\necho push " + "$(" * 20000)
+        self.assertIn("this session runs a TEMPO task", self.reason(out))
+
     def test_windows_keeps_the_session_rules(self):
         self.task()
         script = self.tmp / "win.py"  # what posix needs is imported before the platform is changed

@@ -150,11 +150,15 @@ def uncomment(line, q=None):
     return line, q
 
 
+UNCLOSED = 20
+
+
 def substitutions(text):
     """text with each $(...) outside single quotes replaced by the word $_, and the commands they hold, so
     the words after one stay in the command (`--force-with-lease=b:$(gh ...) origin b`). One whose closing
-    parenthesis cannot be found is left as it is."""
-    out, inner, i, q = [], [], 0, None
+    parenthesis cannot be found is left as it is; after UNCLOSED of those no more are looked for, as each one is a scan
+    to the end and the spawn check waits behind this one (guard_bash.py)."""
+    out, inner, i, q, unclosed = [], [], 0, None, 0
     while i < len(text):
         c = text[i]
         if q == "'":
@@ -167,7 +171,7 @@ def substitutions(text):
             q = c
         elif c == '"':
             q = None if q == '"' else '"'
-        elif c == "$" and text[i + 1:i + 2] == "(":
+        elif c == "$" and text[i + 1:i + 2] == "(" and unclosed < UNCLOSED:
             depth, j, qq = 0, i + 1, None
             while j < len(text):
                 d = text[j]
@@ -190,6 +194,7 @@ def substitutions(text):
                 out.append("$_")
                 i = j + 1
                 continue
+            unclosed += 1
         out.append(c)
         i += 1
     return "".join(out), inner
