@@ -122,6 +122,7 @@ def load(d):
 def place(d):
     """The task folder `d` in the checkout the store has it in, however `d` spells it: a `.tempo` that is a link does
     not lead out of that checkout."""
+    tempo_state.require_import()  # while the import waits it is said so, not of this folder alone
     p, row = tempo_state._locate(d)
     return tempo_state._folder_of(row) if row else p
 

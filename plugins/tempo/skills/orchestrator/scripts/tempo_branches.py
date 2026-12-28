@@ -1043,8 +1043,9 @@ def _main():
             unread = []
             states = tempo_state.tasks(root, unreadable=unread)
             for folder, e in list(unread):
-                if isinstance(e, tempo_state.NotImported) and tempo_import.never_taken(folder):  # no task of this repo
-                    print(f"WARN {e}", file=sys.stderr)
+                why = isinstance(e, tempo_state.NotImported) and tempo_import.never_taken(folder)
+                if why:  # no task of this repo
+                    print(f"WARN {folder}: {why}", file=sys.stderr)
                     unread.remove((folder, e))
             if unread:  # before anything is deleted
                 folder, e = unread[0]

@@ -4,6 +4,7 @@ POSIX keeps the calls the scripts always used. Windows has no fcntl, killpg, pro
 and os.kill(pid, 0) there terminates the process instead of probing it, so nothing outside this module
 calls os.kill, os.killpg or fcntl.
 """
+import contextlib
 import os
 import re
 import shlex
@@ -294,6 +295,26 @@ def replace(src, dst):
             if not WINDOWS or i == 39:
                 raise
             time.sleep(0.05)
+
+
+def replace_text(path, text):
+    """Write `text` to `path` through a temporary file beside it: a reader never sees a half-written one. The temporary
+    file is made new, so that nothing put at its name, such as a link to another file, is written through."""
+    while True:
+        part = path.with_name(f".{path.name}.{int.from_bytes(os.urandom(6), 'big')}.tmp")
+        try:
+            fd = os.open(part, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o666)
+            break
+        except FileExistsError:
+            continue
+    try:
+        with open(fd, "w", encoding="utf-8") as f:
+            f.write(text)
+        replace(part, path)
+    except BaseException:
+        with contextlib.suppress(OSError):
+            os.remove(part)
+        raise
 
 
 class Unreadable(Exception):

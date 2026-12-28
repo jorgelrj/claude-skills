@@ -74,6 +74,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "orchestrator" / "s
 if __name__ == "__main__":  # on a fixed Python, before anything else
     import tempo_python  # noqa: E402
     tempo_python.switch(required=not tempo_python.helps())
+import tempo_import  # noqa: E402
 import tempo_state  # noqa: E402
 
 MAX_RULE = 200
@@ -520,6 +521,8 @@ def old_archives(repo, days, skipped):
     ages = []
     for d in dirs:
         try:
+            if tempo_import.holds_old(d):  # they may be all there is of the task: no import took them
+                raise tempo_state.NotImported(f"{d}: it holds old files that no import took: `db status` says why")
             ages.append((d.name, int((time.time() - archived_at(d)) // DAY)))
         except tempo_state.NotImported as e:
             skipped[d.name] = e

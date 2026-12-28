@@ -1924,7 +1924,10 @@ def _folder_not_imported(folder):
     reason and no command."""
     import tempo_import
     why = tempo_import.refused(folder)
-    return NotImported(f"{folder}: {why}") if why else _not_imported(folder)
+    if why:
+        return NotImported(f"{folder}: {why}")
+    where = tempo_import.only_there(_place(folder)[0])
+    return NotImported(f"{folder}: {f'in {where} ' if where else ''}run {tempo_import._command()}")
 
 
 def _there(path, folder=True):
@@ -1967,18 +1970,32 @@ def _main_checkout(holder):
     return common.parent if common.name == ".git" and common.parent != holder else None
 
 
+_TOPS = {}  # {real path: the `.tempo` of a checkout, a link that leads there}: what an import found
+
+
+def _spelt(path):
+    """(checkout folder, relative folder) of a task folder named by its real path, as the checkout whose `.tempo` leads
+    there spells it, else None."""
+    p = Path(os.path.abspath(path))
+    if not _TOPS or ".tempo" in p.parts[:-1]:
+        return None
+    top = p.parent.parent if p.parent.name == "archive" else p.parent
+    link = _TOPS.get(os.path.realpath(top))
+    return link and (link.parent, (Path(".tempo") / p.relative_to(top)).as_posix())
+
+
 def _place(path):
     """(checkout folder, relative folder, task folder) of `path`: the checkout holds the nearest `.tempo` above it. In a
     linked worktree, a folder with no Marker of its own stands for the main checkout's task of the same place."""
-    given = Path(path).expanduser().absolute()
-    for p in (given, given.resolve()):  # as named first: a `.tempo` that is a link belongs to the checkout that has it
+    given = Path(os.path.expanduser(path)).absolute()
+    for p in (given, Path(os.path.realpath(given))):  # as named first: a `.tempo` that is a link belongs to the checkout that has it
         at = max((i for i, part in enumerate(p.parts[:-1]) if part == ".tempo"), default=None)
         rest = os.path.normpath(os.path.join(*p.parts[at:])) if at else ""
         if rest.split(os.sep)[0] == ".tempo" and os.sep in rest:
             holder, folder = Path(*p.parts[:at]).resolve(), Path(rest).as_posix()
             break
     else:
-        holder, folder = p.parent, p.name
+        holder, folder = _spelt(p) or (p.parent, p.name)
     p = holder / folder
     main = _main_checkout(holder)
     if main and not _there(p / MARKER, False) and _there(main / folder / MARKER, False):
@@ -2018,10 +2035,8 @@ def _confirm_if_free(row):
 
 
 def _write_marker(folder, uid):
-    part = folder / f".{MARKER}.{os.getpid()}.tmp"
     try:
-        part.write_text(uid + "\n", encoding="utf-8")
-        tempo_os.replace(part, folder / MARKER)
+        tempo_os.replace_text(folder / MARKER, uid + "\n")
     except OSError as e:
         raise StoreError(f"{folder / MARKER}: {e}") from e
 
@@ -2259,7 +2274,9 @@ def _locate(path):
     old = _folder_of(marked)
     there = _there(old)
     if there and _same_folder(old, p):
-        if not marked["replaced_at"]:
+        # a task of a checkout whose `.tempo` is a link, stored by its real path, goes to its place in that checkout
+        astray = folder.startswith(".tempo/") and not marked["folder"].startswith(".tempo/")
+        if not marked["replaced_at"] and not astray:
             _confirm_if_free(marked)
             return p, marked  # the same folder spelt differently
     elif there and _read_marker(old) == marker:
@@ -3589,9 +3606,7 @@ def _state_text(state):
 
 def _replace_file(path, text):
     """Write through a temporary file: a reader never sees a half-written one."""
-    tmp = path.with_name(f".{path.name}.{os.getpid()}.tmp")
-    tmp.write_text(text, encoding="utf-8")
-    tempo_os.replace(tmp, path)
+    tempo_os.replace_text(path, text)
 
 
 def _open_within(path, folder):

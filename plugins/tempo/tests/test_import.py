@@ -470,6 +470,99 @@ class Tasks(Case):
         self.assertEqual((lines, self.files(later)), ([], before))
         self.assertIn(str(later), warning or "")
 
+    def data_checkout(self):
+        """A checkout whose .tempo is a link to a data folder, with two tasks that 0.53.1 registered by real path."""
+        data = self.tmp / "tempo-data"
+        data.mkdir()
+        os.symlink(data, self.repo / ".tempo")
+        self.old(data / "T-001", children={"s": {"folder": str(data / "T-002"), "stage": "BUILD"}})
+        self.old(data / "T-002", parent=str(data / "T-001"))
+        self.session(self.ended_pid(), [data / "T-001"])
+        return data
+
+    def test_records_of_a_linked_tempo_folder_are_tasks_of_its_checkout(self):
+        self.data_checkout()
+        os.chdir(self.repo)
+        lines, _ = tempo_import.start(self.task, list(tempo_import.GROUPS))
+        self.assertIn("IMPORTED: 2 tasks, 1 session", lines)
+        self.assertFalse([x for x in lines if x.startswith("IMPORTED OUTSIDE")], lines)
+        self.assertEqual([str(f) for f, _ in tempo_state.tasks(self.repo)],
+                         [str(self.repo / ".tempo" / x) for x in ("T-001", "T-002")])
+        self.assertEqual(self.read()["children"]["s"]["folder"], str(self.repo / ".tempo" / "T-002"))
+        self.assertEqual(len(self.rows("session_tasks")), 1)
+
+    def test_a_task_stored_by_its_real_path_goes_to_its_checkout(self):
+        data = self.data_checkout()
+        self.assertIn("IMPORTED: 2 tasks, 1 session", self.run_import())  # run where nothing leads to the checkout
+        self.assertEqual(sorted(r["folder"] for r in self.rows("tasks")), ["T-001", "T-002"])
+        self.assertEqual(len(tempo_state.tasks(self.repo)), 2)
+        self.assertEqual(sorted(r["folder"] for r in self.rows("tasks")), [".tempo/T-001", ".tempo/T-002"])
+        self.read(data / "T-001")  # and stays there, however it is named
+        self.assertEqual(sorted(r["folder"] for r in self.rows("tasks")), [".tempo/T-001", ".tempo/T-002"])
+
+    def test_nothing_is_written_through_a_link_at_a_temporary_name(self):
+        self.old()
+        victim = self.write(self.tmp / "victim.txt", "precious")
+        for name in (f"..task.{os.getpid()}.tmp", "..task.5.tmp"):
+            os.symlink(victim, self.task / name)
+        with mock.patch.object(tempo_state.tempo_os.os, "urandom", side_effect=[(5).to_bytes(6, "big"), b"\1" * 6]):
+            tempo_state.tempo_os.replace_text(self.task / ".task", "x\n")
+        (self.task / ".task").unlink()
+        self.assertIn("IMPORTED: 1 task", self.run_import())
+        self.assertEqual(victim.read_text(), "precious")
+        self.assertFalse((self.task / ".task").is_symlink())
+
+    def test_what_names_a_folder_that_is_left_stays(self):
+        api, child = self.linked()
+        self.old(api / ".tempo" / "T-003", registered=False)
+        later = self.later(api / ".tempo" / "T-009")
+        kept = [self.register(later), self.session(self.ended_pid(), [later])]
+        lines, _ = tempo_import.start(child, ["tasks"])
+        self.assertIn("IMPORTED: 1 task", lines)
+        self.assertTrue(all(p.is_file() for p in kept), lines)
+        os.chdir(self.repo)
+        self.assertIn(str(later), tempo_import.old_files_warning() or "")
+        self.assertTrue(any(x.startswith("IMPORTED: 1 task") for x in self.run_import()))
+
+    def test_an_import_in_one_checkout_leaves_the_later_files_of_another(self):
+        self.old()
+        self.run_import()
+        later = self.old(self.repo / ".tempo" / "T-009")
+        before = self.files(later)
+        other = self.checkout("other")
+        folder = self.old(other / ".tempo" / "T-001")
+        os.chdir(other)
+        lines, warning = tempo_import.start(folder, ["tasks"])
+        self.assertIn("IMPORTED: 1 task", lines)
+        self.assertEqual(self.files(later), before)
+        self.assertIn(str(later), warning or "")
+
+    def test_a_renamed_checkout_keeps_when_a_link_led_to_it(self):
+        api, _ = self.linked()
+        os.chdir(self.tmp)
+        moved = api.rename(self.tmp / "api2")
+        later = self.later(moved / ".tempo" / "T-009")
+        before = self.files(later)
+        os.chdir(moved)
+        lines, warning = tempo_import.start(moved / ".tempo" / "T-002", ["tasks"])
+        self.assertEqual((lines, self.files(later)), ([], before))
+        self.assertIn(str(later), warning or "")
+
+    def test_a_folder_of_another_checkout_is_told_with_where_to_import_it(self):
+        api, _ = self.linked()
+        later = self.later(api / ".tempo" / "T-009")
+        for here, said in ((self.repo, f": in {api} run "), (api, ": run ")):
+            os.chdir(here)
+            with self.assertRaises(tempo_state.NotImported) as raised:
+                self.read(later)
+            self.assertIn(said, str(raised.exception))
+
+    def test_a_link_that_loops_and_an_unknown_user_stop_no_import(self):
+        os.symlink("loop", self.repo / "loop")
+        self.old(parent=str(self.repo / "loop" / "x"))
+        self.write(self.cache / "fleet" / "k.json", {"key": "k", "task_dir": "~no-such-user-here/x"})
+        self.assertTrue(any(x.startswith("IMPORTED: 1 task") for x in self.run_import()))
+
     def test_no_run_takes_what_a_link_did_not_name_from_its_checkout(self):
         api = self.checkout("api")
         child = self.old(api / ".tempo" / "T-002", registered=False)

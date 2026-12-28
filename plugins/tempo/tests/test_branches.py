@@ -250,6 +250,14 @@ class Finish(unittest.TestCase):
         other = self.repo / ".tempo" / "cache" / "state.json"
         other.parent.mkdir(parents=True)
         other.write_text('{"name": "x"}')
+        notes = self.repo / ".tempo" / "notes" / "state.md"
+        notes.parent.mkdir()
+        notes.write_text("my own notes\n")
+        away = self.tmp / "away" / "T-050"
+        away.mkdir(parents=True)
+        (away / "state.md").write_text("TASK STATE  T-050\n")
+        if os.name != "nt":
+            (self.repo / ".tempo" / "T-050").symlink_to(away)
         r = subprocess.run([sys.executable, str(SCRIPTS / "tempo_branches.py"), "sweep", "--repo", str(self.repo)],
                            capture_output=True, text=True, env=self.env)
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
