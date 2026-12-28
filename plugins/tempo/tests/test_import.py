@@ -298,6 +298,15 @@ class Tasks(Case):
         self.assertEqual(sorted(r["folder"] for r in self.rows("tasks")),
                          [".tempo/T-001", ".tempo/T-002", ".tempo/T-003", ".tempo/archive/T-000"])
 
+    def test_a_relative_parent_is_read_from_the_tasks_own_checkout(self):
+        other = self.checkout("other")
+        self.old(other / ".tempo" / "T-001", registered=False)  # the same id in the folder the import runs in
+        self.old()
+        self.old(self.repo / ".tempo" / "T-001-s1", parent=".tempo/T-001")
+        os.chdir(other)
+        self.assertIn("IMPORTED: 3 tasks", " ".join(self.run_import()))
+        self.assertEqual(self.read(self.repo / ".tempo" / "T-001-s1")["parent"], str(self.task))
+
     def test_a_link_is_followed_only_to_a_task_folder_of_tempo(self):
         api = self.checkout("api")
         child = self.old(api / ".tempo" / "T-002", registered=False)

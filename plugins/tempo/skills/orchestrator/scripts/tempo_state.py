@@ -2563,13 +2563,14 @@ def _can_be_asked(p):
     return True
 
 
-def _ref(db, value, base=None):
+def _ref(db, value, base=None, cwd=True):
     """A folder as it is stored: the task it names, else its checkout and relative folder. `base` is the task folder a
-    relative one may be read from; a relative one that names no task is kept as it is."""
+    relative one may be read from, after the working folder unless `cwd` is False; a relative one that names no task is
+    kept as it is."""
     if not isinstance(value, str) or not value:
         return value
     path = Path(value)
-    for candidate in [path] if path.is_absolute() or base is None else [path, base.parent.parent / path]:
+    for candidate in [path] if path.is_absolute() or base is None else [path, base.parent.parent / path][not cwd:]:
         holder, folder, p = _place(candidate)
         row = _row_at(db, holder, folder)
         if _can_be_asked(p):  # one that cannot is kept as one that is not there
@@ -2661,11 +2662,11 @@ def _load(db, row):
     return state
 
 
-def _write_items(db, uid, folder, kind, old, new, at=None):
+def _write_items(db, uid, folder, kind, old, new, at=None, cwd=True):
     """Write the entries of one list or dict that differ. An entry that stays keeps its row."""
     def stored(value):
         if kind == "children":
-            value = _with(value, "folder", lambda f: _ref(db, f, folder))
+            value = _with(value, "folder", lambda f: _ref(db, f, folder, cwd))
         return _json(value)
 
     rows = db.all("SELECT item_key, position FROM task_items WHERE task_uid = ? AND kind = ? ORDER BY position",
@@ -2721,9 +2722,9 @@ def _write_items(db, uid, folder, kind, old, new, at=None):
             _update(db, "task_items", where(row["item_key"]), changes)
 
 
-def _apply(db, uid, folder, old, new, at=None):
+def _apply(db, uid, folder, old, new, at=None, cwd=True):
     """Write the keys that differ between two states. Returns (the columns of the task's row to set, whether anything
-    differs)."""
+    differs). `cwd`: as in _ref."""
     columns, differs = {}, False
     for name in dict.fromkeys([*new, *old]):
         a, b = old.get(name, _MISSING), new.get(name, _MISSING)
@@ -2733,14 +2734,14 @@ def _apply(db, uid, folder, old, new, at=None):
         if name in _ITEMS:
             shapes = [{"$items": "list"} if isinstance(x, list) else {"$items": "dict"} if isinstance(x, dict) else x
                       for x in (a, b)]
-            _write_items(db, uid, folder, name, a, b, at)
+            _write_items(db, uid, folder, name, a, b, at, cwd)
             _set_attr(db, uid, name, shapes[1], at)
         elif name in _COLUMNS:
             fits = type(b) is _COLUMNS[name]
             columns[name] = b if fits else None
             _set_attr(db, uid, name, _MISSING if fits else b, at)
         elif name == "parent":
-            ref = b if b is _MISSING else _ref(db, b, folder)
+            ref = b if b is _MISSING else _ref(db, b, folder, cwd)
             task = isinstance(ref, dict) and "$task" in ref
             columns["parent_uid"] = ref["$task"] if task else None
             _set_attr(db, uid, name, _MISSING if task else ref, at)
