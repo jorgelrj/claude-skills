@@ -2234,6 +2234,7 @@ Inputs: review files · Issued by: {by}
             out = self.to_qa(*args, code=1)
             self.assertIn("MISSING: r1 security (no review file)", out)
             self.assertIn("MISSING: r1 spec (no review file)", out)
+            self.assertIn(f"--accept-audit 6 --hash {self.head}", out)
         self.assertEqual((self.json()["stage"], self.json()["log"]), ("REVIEW", []))  # nothing was written
         self.full_round(2, lenses=("correctness", "security", "spec"))
         self.to_qa()
@@ -2345,7 +2346,7 @@ Inputs: review files · Issued by: {by}
         self.full_round(1)
         (self.repo / "app.py").write_text("x = 3\n")
         fix = self.commit("fixup! change")
-        self.assertIn(f"--accept-audit 6 --hash {fix}", self.to_qa(code=1))
+        self.assertNotIn("--accept-audit", self.to_qa(code=1))  # a round clears it: nobody is asked
         self.state("decide", "--accept-audit", "6", "--hash", fix, "--gate", "(b) accepted")
         self.to_qa()
         self.git("reset", "-q", "--soft", self.base)
