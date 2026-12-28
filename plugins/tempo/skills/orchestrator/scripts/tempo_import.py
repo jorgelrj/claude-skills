@@ -202,11 +202,11 @@ def never_taken(folder):
 
 def not_tempos(folder):
     """Whether the old files of `folder` are another program's: it holds no task, so no list names it. A state.json with
-    one of TEMPO's two fields may be a damaged one: it is named, and what belongs to that task is not cleared away."""
+    a field of TEMPO's may be a damaged one: it is named, so what belongs to that task is not cleared away."""
     if f" {NOT_OURS}:" not in (_foreign(folder) or ""):
         return False
     value = _json_file(_File(Path(folder) / "state.json"), dict, "object")[0] or {}
-    return not value.keys() & {"task", "flow"}
+    return not value.keys() & {"task", "flow", "stage", "status"}
 
 
 def _led_outside(folder):

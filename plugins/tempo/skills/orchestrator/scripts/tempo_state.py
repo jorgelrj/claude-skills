@@ -1930,6 +1930,19 @@ def _folder_not_imported(folder):
     return NotImported(f"{folder}: {f'in {where} ' if where else ''}run {tempo_import._command()}")
 
 
+def never_taken(folder):
+    """Why no import takes a task from `folder`, else None."""
+    import tempo_import
+    return tempo_import.never_taken(folder)
+
+
+def require_no_old(folder):
+    """Raise NotImported for a folder that holds old files, which may be all there is of its task."""
+    import tempo_import
+    if tempo_import.holds_old(folder):
+        raise _folder_not_imported(folder)
+
+
 def _there(path, folder=True):
     """Whether something is at `path`, with `folder` a folder. Only "no such file" and "not a directory" mean that it is
     gone: what cannot be asked for, such as below a folder that may not be entered, is there."""

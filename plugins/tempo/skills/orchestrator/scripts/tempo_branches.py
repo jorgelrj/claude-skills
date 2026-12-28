@@ -1038,12 +1038,11 @@ def _main():
             finish(repo, a.task, patterns, a.remote, a.cfg, a.dry_run, a.worktrees_only, a.extra, a.worktree_root)
         else:
             patterns = (a.wo_pattern or WO_PATTERNS) + (a.repro_pattern or REPRO_PATTERNS)
-            import tempo_import  # inside: only this command asks it
             root = Path(out(repo, "rev-parse", "--show-toplevel"))
             unread = []
             states = tempo_state.tasks(root, unreadable=unread)
             for folder, e in list(unread):
-                why = isinstance(e, tempo_state.NotImported) and tempo_import.never_taken(folder)
+                why = isinstance(e, tempo_state.NotImported) and tempo_state.never_taken(folder)
                 if why:  # no task of this repo
                     print(f"WARN {folder}: {why}", file=sys.stderr)
                     unread.remove((folder, e))
