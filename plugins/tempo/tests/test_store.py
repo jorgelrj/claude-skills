@@ -1005,13 +1005,23 @@ class SlowWork(Commands):
         for st in self.changed_meanwhile("wo", "WO-01", "--status", "BUILDING"):
             self.assertEqual(list(st["work_orders"]), ["WO-01"])
 
+BUSY_FOR_1_S = """import sys, tempo_db
+real = tempo_db.open_backend
+tempo_db.open_backend = lambda settings, limit=1.0: real(settings, min(limit, 1.0))
+import tempo_state
+sys.exit(tempo_state.main(sys.argv[1:]))"""
+
+
 class Busy(Commands):
     def test_reads_pass_and_a_write_gives_up(self):
         with tempo_db.open_backend(tempo_db.location()).write():
             began = time.monotonic()
             self.assertIn("# Task State: T-001", self.run_command("show"))
             self.assertLess(time.monotonic() - began, 10)
-            said = self.run_command("set", "--next", "never", code=5, timeout=90)
+            r = subprocess.run([sys.executable, "-c", BUSY_FOR_1_S, *self.command("set", "--next", "never")[2:]],
+                               cwd=SCRIPTS, capture_output=True, text=True, timeout=60)  # the real wait is 30 s
+            self.assertEqual(r.returncode, 5, r.stdout + r.stderr)
+            said = r.stdout + r.stderr
         self.assertEqual(said.strip(), f"REFUSED: the TEMPO database {tempo_db.location()['location']} is busy")
         self.assertIsNone(tempo_state.read(self.task)["next"])
 
