@@ -49,5 +49,5 @@ Run `git push origin develop main`. If the push is blocked by a permission check
 
 Then:
 
-- Run `scripts/tag-plugin-versions.sh --push`. It tags each bumped plugin (`<plugin>-v<version>`) on the released commit and pushes the tags. Nothing else makes them. Check with `git ls-remote --tags origin '<plugin>-v<version>'`.
+- The `Tag plugin versions` workflow tags each bumped plugin (`<plugin>-v<version>`) on `main`. Check with `gh run list --workflow tag-plugin-versions.yml --limit 1` and `git fetch --tags && git tag -l '<plugin>-v<version>'`.
 - Tell Jorge the new versions, the tags, and the PRs and issues the release shipped.

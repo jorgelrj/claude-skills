@@ -108,4 +108,4 @@ This takes about 20 minutes. It needs a Python with a fixed SQLite too (above): 
 
 ### Before a merge
 
-The repo has no CI. Run the tests that match the change on your own machine before a merge into `develop`, and merge only when they pass.
+No CI runs on pull requests. Run the tests that match the change on your own machine before a merge into `develop`, and merge only when they pass.
