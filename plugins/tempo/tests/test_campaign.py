@@ -1370,6 +1370,34 @@ class SwapPressure(Base):
         self.tick()
         self.assertEqual(self.started(), [])
 
+    def test_critical_swap_parks_heavy_and_qa_nodes_once_and_brings_them_back_one_a_tick(self):
+        self.cap = 4
+        self.running()
+        self.assertEqual(sorted(self.started()), ["H", "H2", "L", "Q"])
+        self.fleet_set("Q", task_state={"status": "RUNNING", "stage": "QA"})
+        self.swap(110)
+        self.tick()
+        self.assertEqual(sorted(self.keys("pause")), ["H", "H2", "Q"])
+        self.assertEqual(self.rec()["hold"], "swap: 17600 MB used, 110% of memory (max 100)")
+        for k in ("H", "H2", "Q"):
+            self.fleet_set(k, status="PAUSED")
+        self.tick()
+        self.assertEqual(len(self.keys("pause")), 3)
+        self.set_machine(swap_mb=None, ram_mb=16000)  # one failed probe ends nothing
+        self.tick()
+        self.assertEqual(self.keys("resume"), [])
+        self.swap(80)  # under critical, not yet under max_swap_pct
+        self.tick()
+        self.assertEqual(self.keys("resume"), [])
+        self.assertTrue(self.rec()["pressure"])
+        self.swap(40)
+        self.tick()
+        self.assertEqual(len(self.keys("resume")), 1)
+        self.assertIsNone(self.rec()["pressure"])
+        self.tick()
+        self.tick()
+        self.assertEqual(sorted(self.keys("resume")), ["H", "H2", "Q"])
+
 
 class Sync(Base):
     def test_a_lost_start_goes_back_to_ready(self):
@@ -1706,6 +1734,24 @@ class Failures(Base):
                 tc.fleet("start", "A", "--", "do it")
         self.assertEqual(self.started(), ["A"])
         self.assertIn("A", self.fleet_state()["records"])
+
+    def test_node_commands_never_reach_a_worker_the_campaign_did_not_start(self):
+        self.campaign(self.plan([node("A"), node("B")]))
+        self.tick()
+        self.tick()
+        self.fleet_set("A", status="DONE")
+        self.tick()
+        for k in "AB":  # each key used again by a plain fleet worker after the campaign's worker ended
+            self.fleet_drop(k)
+            self.fleet_set(k, status="RUNNING", created=self.clock + 100)
+        out = self.run_main("resume", "camp-1", "A", "--", "more", code=1)
+        self.assertIn("A in the fleet is not A's worker", out)
+        self.run_main("answer", "camp-1", "B", "--", "x", code=1)
+        self.assertEqual((self.calls("resume"), self.calls("answer")), ([], []))
+        out = self.run_main("stop", "camp-1")  # B still shows RUNNING in the record: its key is not its worker
+        self.assertIn("STOP: B has no worker of this campaign in the fleet", out)
+        self.assertEqual(self.calls("stop"), [])
+        self.assertEqual((self.st("A"), self.st("B")), ("DONE", "ABORTED"))
 
 class RetryByYou(Base):
     """#253: a retry by you waits for admission; --now starts it at once."""
@@ -2725,6 +2771,33 @@ class QueuedResume(Base):
         with mock.patch.object(tc, "resolve_config", broken):
             self.assertIn("bad YAML", self.run_main("resume", "camp-1", code=1))
         self.assertEqual(self.rec(), before)
+
+    def test_a_queued_resume_of_a_skipped_node_is_dropped(self):
+        self.full()
+        self.queue()
+        self.run_main("skip", "camp-1", "A")
+        self.free()
+        self.assertEqual((self.st("A"), self.sent()), ("SKIPPED", []))
+
+    def test_a_stopped_campaign_drops_the_queued_resume(self):
+        self.full()
+        self.queue()
+        self.run_main("stop", "camp-1")
+        self.assertIsNone(self.a()["queued_resume"])
+        self.assertEqual(self.sent(), [])
+
+    def test_a_worker_resumed_by_hand_drops_the_queued_resume(self):
+        self.full()
+        self.queue()
+        self.fleet_set("A", status="RUNNING")
+        self.tick()
+        self.assertIsNone(self.a()["queued_resume"])
+        self.assertEqual(self.body_a()["reason"], "queued resume dropped: the worker moved")
+        self.free()
+        self.assertEqual(self.sent(), [])
+        self.fleet_set("A", status="DONE")
+        self.tick()
+        self.assertIsNone(self.a()["resume_note"])
 
 
 class Caps(Base):
@@ -4398,6 +4471,39 @@ class Stacked(Base):
         self.assertEqual(self.calls("answer")[0][-1], tc.SESSION_PICK + "(a) keep it")
         self.assertIn("- A: (a) keep it", tc.write_summary(self.rec()).read_text())
 
+    def test_release_stops_the_parked_workers(self):
+        self.two_parked(self.LOG_A, self.LOG_B)
+        self.assertIn("not stacked yet", self.run_main("release", "camp-1", "--pr", "https://github.com/o/r/pull/9", code=1))
+        self.assertEqual(self.calls("stop"), [])
+        self.run_main("stack", "camp-1")
+        with mock.patch.object(tc, "end_task", lambda d, pr: None):
+            out = self.run_main("release", "camp-1", "--pr", "https://github.com/o/r/pull/9")
+        self.assertIn("CLOSE: https://github.com/o/r/pull/1", out)
+        self.assertEqual([c[1] for c in self.calls("stop")], ["A", "B"])
+        self.assertEqual(self.st("A"), "DONE")
+        self.assertIn("CLOSE: https://github.com/o/r/pull/2", self.run_main("release", "camp-1", "--pr", "https://github.com/o/r/pull/9"))
+
+    def test_release_keeps_a_pr_that_gained_commits_after_the_stack(self):
+        self.two_parked(self.LOG_A, self.LOG_B)
+        self.run_main("stack", "camp-1")
+        for args in (["checkout", "-q", "feat/B"], ["commit", "-q", "--allow-empty", "-m", "late"],
+                     ["push", "-q", "origin", "feat/B"]):
+            subprocess.run(["git", "-C", str(self.repo), *args], check=True)
+        with mock.patch.object(tc, "end_task", lambda d, pr: None):
+            out = self.run_main("release", "camp-1", "--pr", "https://github.com/o/r/pull/9", code=1)
+        self.assertIn("B: its PR stays open: feat/B has commits", out)
+        self.assertNotIn("CLOSE: https://github.com/o/r/pull/2", out)
+        self.assertEqual([c[1] for c in self.calls("stop")], ["A"])
+
+    def test_a_node_built_on_one_that_is_not_delivered_is_left_out(self):
+        self.two_parked(self.LOG_A, self.LOG_B)
+        d = self.repo / ".tempo" / "B"
+        state_seed.seed_task(d.parent, "B", {**tempo_state.read(d), "base_branch": "feat/A"})
+        tc.update("camp-1", lambda r: r["nodes"]["A"].update(status="SKIPPED"))
+        out = self.run_main("stack", "camp-1")
+        self.assertIn("B: https://github.com/o/r/pull/2 is left out: it is built on A", out)
+        self.assertNotIn("STACKED:", out)
+
 
 class Guard(Base):
     def test_the_spawn_guard_lets_the_campaign_watcher_run_in_the_background(self):
@@ -4517,6 +4623,32 @@ class ResumeStopped(Base):
             out = self.run_main("release", "camp-1", "--pr", u + "9")
         self.assertEqual(out.splitlines(), [line, f"CLOSE: {u}1"])
         self.assertEqual(self.st("A"), "DONE")
+
+    def test_nodes_that_ended_without_the_stop_stay_ended(self):
+        self.cap = 5
+        self.running("ABCD", retries=0)
+        self.fleet_set("D", status="FAILED", reason="boom")
+        self.tick()
+        self.fleet_set("A", status="ABORTED")  # before the stop, which the campaign has not read yet
+        self.run_main("skip", "camp-1", "B", "--stop")
+        self.stop_and_resume()
+        self.assertEqual([self.st(x) for x in "ABCD"], ["ABORTED", "SKIPPED", "RUNNING", "FAILED"])
+        self.assertEqual([c[1] for c in self.calls("resume")], ["C"])
+        self.assertEqual(sorted(self.started()), ["A", "B", "C", "D"])
+
+    def test_a_resume_that_never_reached_the_fleet_is_resumed_after_a_stop(self):
+        for case, key, record, dies in (("retry", "A", "ABORTED", False), ("automatic retry", "A", "FAILED", False),
+                                        ("the stop dies first", "B", "ABORTED", True)):
+            with self.subTest(case):
+                self.anew()
+                self.claim_a(key, record)
+                if dies:
+                    self.stop_dies_in("A")
+                else:
+                    self.run_main("stop", "camp-1")
+                self.assertNotIn(["stop", key], self.calls("stop"))  # there is no worker to stop
+                self.resume_and_tick()
+                self.assertEqual((self.resumed().count(key), self.st(key)), (1, "RUNNING"))
 
 class NotUtf8(Base):
     def test_a_byte_that_is_not_utf8_in_its_command_does_not_hide_it(self):

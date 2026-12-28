@@ -202,6 +202,16 @@ class QaStart(unittest.TestCase):
         self.assertIn("stopped before it wrote its file", self.rule(self.qa, "- QA not PASS."))
 
 
+class NeededTestsOnly(unittest.TestCase):
+    def test_no_prompt_brings_back_the_edge_input_checklist_or_a_test_per_branch(self):
+        old = re.compile(r"edge inputs?\b|inputs a reviewer would try|\b(each|every|per) (changed|new|code) (branch|code path)\b"
+                         r"|\btests? (per|for (each|every)) branch\b|changed code path with no test|sibling criterion", re.I)
+        found = [f"{p.relative_to(PLUGIN)}: {m.group(0)}" for folder in ("agents", "commands", "skills")
+                 for p in sorted((PLUGIN / folder).rglob("*")) if p.suffix in (".md", ".json")
+                 for m in old.finditer(p.read_text(encoding="utf-8"))]
+        self.assertEqual(found, [], "triage-rubric 3.12 says which tests to write")
+
+
 class ReachableWrongOutcome(unittest.TestCase):
     """A doubt whose wrong side a user can reach is a finding, never a kept reading (#323)."""
 

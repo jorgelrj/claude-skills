@@ -5106,6 +5106,15 @@ class Checkout(Case):
                 self.assertNotIn("\n", line)
         self.assertEqual(self.listing(), before)
 
+    def test_a_checkout_is_refused_and_changes_nothing(self):
+        (self.copy / ".git").mkdir()
+        self.refused()
+        self.assertEqual(self.run_copy("tempo_state.records('usd')", TEMPO_CHECKOUT_STORE="1"), "OK")
+
+    def test_a_worktree_is_refused(self):
+        (self.copy / ".git").write_text("gitdir: /nowhere\n", encoding="utf-8")
+        self.assertIn(str(self.copy), self.run_copy(self.CALLS[0]))
+
     def test_the_same_copy_without_git_works(self):
         self.assertEqual(self.run_copy(self.CALLS[-1]), "OK")
         self.assertTrue((self.tmp / "home" / ".tempo" / "tempo.db").is_file())

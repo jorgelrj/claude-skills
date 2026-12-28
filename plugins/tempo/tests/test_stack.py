@@ -619,6 +619,14 @@ class Merge(StubBase):
         self.assertRegex(self.merge(code=3), r"^REFUSED: #101 is closed")
         self.assertEqual(self.writes(), [])
 
+    def test_merge_refuses_draft_below(self):
+        for n in (101, 102):
+            self.change(n, draft=True)
+            self.assertRegex(self.merge(code=3), rf"^REFUSED: #{n} is a draft")
+            self.change(n, draft=False)
+        self.change(103, draft=True)  # above N
+        self.merge()
+
     def test_merge_refuses_merged_n(self):
         self.change(102, state="closed", merged_at=MERGED_AT)
         self.assertRegex(self.merge(code=3), r"^REFUSED: #102 is already merged")
@@ -666,6 +674,14 @@ class Merge(StubBase):
         self.assertTrue(out.endswith(f"MERGED: {'f' * 40}\n"))
         self.assertNotIn("ASKED", out)
         self.assertEqual(len(self.puts()), 1)
+
+    def test_merge_lost_put_reply_is_unknown(self):
+        for status in (None, 500):
+            self.set(faults=[{"match": "PUT /merge-async", "status": status}])
+            before = len(self.puts())
+            out = self.merge(code=6)
+            self.assertRegex(out, r"\nUNKNOWN: .*may be merging.*do not ask again.*status --pr 102")
+            self.assertEqual(len(self.puts()) - before, 1)
 
 class Source(StubBase):
     def test_one_call_site(self):
