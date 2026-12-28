@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
-"""TEMPO usage: the account's plan usage (the 5-hour and 7-day windows), kept where the campaign can read it.
+"""TEMPO usage: the account's plan usage (the 5-hour and 7-day windows), kept where the campaign can read it, and what
+each agent of a task used.
 
 Claude Code sends `rate_limits` to a status-line command as JSON on stdin, shaped like
 {"five_hour": {"used_percentage": 42, "resets_at": 1765000000}, "seven_day": {...}} (subscription accounts only,
@@ -14,6 +15,12 @@ The readings go to the TEMPO database, one `usage` record per account config dir
 only, its age the file's time). Per window the newest window wins, and within one window the highest use (use only
 grows until the reset), so an old event read late never lowers a newer reading.
 
+Agent runs: one row of the store per agent of a task, with its role, stage, lane, model, tokens, start, end and result.
+They come from the transcripts Claude Code keeps on this machine (<config dir>/projects/<project>/<session>/subagents/
+agent-<id>.jsonl), which repeat a message once per content block, so usage is counted once per message id. `tempo_state.py`
+looks at each stage move and at the end of a task; an agent that still runs has no end until a later look. The tokens of
+the session itself are not in them. Only numbers and names are kept, and nothing leaves the machine.
+
 Usage: tempo_usage.py <command>
   record [--chain <cmd>]  read the status-line JSON on stdin, keep its rate_limits, print a short status line
                        (`TEMPO <worker>  5h 42% @15:00 · 7d 59%`). With --chain, run <cmd> (the user's own status
@@ -25,11 +32,15 @@ Usage: tempo_usage.py <command>
                        that cannot be used, prints the line anyway.
   show [--json]        the readings for this config dir: one `USAGE: <window> <pct>% resets <time> age <s> s
                        (<source>)` line per window, or `USAGE: none`. --json prints them as an object.
-Exit 0 always for record; show exits 0.
+  runs [<task>] [--json]  look again at the task's agents (a task folder or an id), then one `RUN:` line per agent and the
+                       task's `RUNS:` total: agents, tokens, minutes from start to PR. Without a task: the total of every
+                       recorded task. --json prints a list with one object per task.
+Exit 0 always for record; show exits 0; runs exits 1 when no agent run is recorded.
 """
 import datetime as dt
 import json
 import os
+import re
 import subprocess
 import sys
 import time
@@ -259,6 +270,191 @@ def cmd_show(as_json):
     return 0
 
 
+# ---------- agent runs ----------
+
+TOKENS = {"input_tokens": "input_tokens", "output_tokens": "output_tokens", "cache_read_tokens": "cache_read_input_tokens",
+          "cache_write_tokens": "cache_creation_input_tokens"}  # our column: the name in a transcript
+FOLDER = re.compile(r"(?:[^\s\"'`(<=]*/)?\.tempo/(?!worktrees/)[\w.-]+(?=/)")
+
+
+def _epoch(text):
+    return dt.datetime.fromisoformat(text.replace("Z", "+00:00")).timestamp()
+
+
+def _object(line):
+    try:
+        r = json.loads(line)
+        return r if isinstance(r, dict) else {}
+    except ValueError:  # a line that is being written
+        return {}
+
+
+def read_transcript(path):
+    """{"model", the tokens, "started_at", "ended_at", "over"} of an agent's transcript. `over`: its last turn ended."""
+    used, first, last = {}, None, b"{}"
+    with open(path, "rb") as f:
+        for line in f:
+            first = first or _object(line).get("timestamp")
+            last = line
+            if b'"assistant"' in line:  # the other lines hold tool results, often large: not parsed
+                r = _object(line)
+                m = r.get("message")
+                if r.get("type") == "assistant" and isinstance(m, dict) and isinstance(m.get("usage"), dict):
+                    used[m.get("id")] = (m.get("model"), m["usage"], m.get("stop_reason"))  # once per message id
+    end = _object(last)
+    by_model = {}
+    for model, usage, _ in used.values():
+        by_model[model] = by_model.get(model, 0) + (usage.get("output_tokens") or 0)
+    tokens = {ours: sum(usage.get(theirs) or 0 for _, usage, _ in used.values()) for ours, theirs in TOKENS.items()}
+    message = end.get("message") if isinstance(end.get("message"), dict) else {}
+    return {"model": max(by_model, key=by_model.get, default=None), **tokens, "started_at": first,
+            "ended_at": end.get("timestamp"),
+            "over": end.get("toolEndsTurn") is True or message.get("stop_reason") == "end_turn"}
+
+
+def _meta(path):
+    try:
+        return _object(Path(f"{str(path)[:-len('.jsonl')]}.meta.json").read_bytes())
+    except OSError:
+        return {}
+
+
+def _names(path, d):
+    """Whether the first task folder the agent's prompt names is `d`."""
+    with open(path, "rb") as f:
+        r = _object(f.readline())
+    m = r.get("message")
+    prompt = m.get("content") if isinstance(m, dict) else None
+    found = FOLDER.search(prompt if isinstance(prompt, str) else json.dumps(prompt))
+    return bool(found) and os.path.realpath(os.path.join(r.get("cwd") or "", found.group(0))) == os.path.realpath(d)
+
+
+def _transcripts(ids):
+    """{agent id: transcript} of this session's agents, and of `ids` wherever they ran."""
+    root, session = Path(_store_access().SUBAGENTS), os.environ.get("CLAUDE_CODE_SESSION_ID") or ""
+
+    def found(which):
+        return {p.name[len("agent-"):-len(".jsonl")]: p for p in root.glob(f"*/{which}/subagents/agent-*.jsonl")}
+
+    mine = found(session) if re.fullmatch(r"[A-Za-z0-9_-]+", session) else {}
+    return mine, ({**found("*"), **mine} if set(ids) - set(mine) else mine)
+
+
+def look(d, seconds=None):
+    """Bring the stored agent runs of the task in `d` up to date. An agent belongs to it by `agent start`, or, in this
+    session, by the task folder its prompt names. A transcript that has not grown since the agent ended is not read
+    again. After `seconds` no further one is read."""
+    store = _store_access()
+    until = None if seconds is None else time.monotonic() + seconds
+    known = {}  # agent id: what the task's events say of it
+    for e in store.events(d):
+        if e.get("ev") == "agent" and e.get("id"):
+            aid = str(e["id"]).split()[0]
+            if e.get("action") == "start":
+                known[aid] = {"at": e.get("at"), **known.get(aid, {}), "closed": None,
+                              "stage": str(e.get("state") or "").split("/")[0] or None}
+            elif aid in known:
+                known[aid]["closed"] = e.get("at")
+        for aid in e.get("closed") or []:
+            if aid in known:
+                known[aid].update(closed=e.get("at"), **({"result": e.get("result")} if e.get("ev") == "log" else {}))
+    have = {r["agent_id"]: r for task in store.agent_runs(d) for r in task["runs"]}
+    mine, files = _transcripts([*known, *have])
+    others = [aid for aid, p in mine.items() if aid not in known and aid not in have
+              and str(_meta(p).get("agentType")).startswith("tempo:") and _names(p, d)]
+    lane = (store.read(d) or {}).get("lane")
+    out = {}
+    for aid in [*known, *(aid for aid in have if aid not in known), *others]:
+        if until is not None and time.monotonic() > until:
+            break
+        said, old, path = known.get(aid, {}), have.get(aid, {}), files.get(aid)
+        new = {k: v for k, v in old.items() if k not in ("task_uid", "agent_id", "machine_id", "updated_at", "revision")}
+        size = os.path.getsize(path) if path else None
+        if path and not (old.get("ended_at") and old["read_bytes"] == size):
+            got, meta = read_transcript(path), _meta(path)
+            over = got.pop("over") or meta.get("finished") is True or bool(said.get("closed"))
+            times = {k: _stamped(got.pop(k)) for k in ("started_at", "ended_at")}
+            role = str(meta.get("agentType") or "").rpartition(":")[2] or None
+            new.update(got, role=role, read_bytes=size, started_at=times["started_at"],
+                       ended_at=(times["ended_at"] or _stamped(said.get("closed"))) if over else None)
+        elif not path and not old.get("ended_at"):  # no transcript here (any more): what TEMPO itself saw
+            new.update(started_at=old.get("started_at") or _stamped(said.get("at")), ended_at=_stamped(said.get("closed")))
+        new["result"] = (said.get("result") or "DONE") if new.get("ended_at") else None
+        new["stage"] = said.get("stage") or old.get("stage")
+        new["lane"] = lane if lane in ("S", "M", "L") else old.get("lane")
+        if any(old.get(k) != v for k, v in new.items()) or not old:
+            out[aid] = new
+    store.keep_agent_runs(d, out)
+
+
+def _stamped(text):
+    return _store_access().utc_text(_epoch(text)) if text else None
+
+
+def totals(d=None):
+    """One object per task with recorded agent runs, of the folder `d` or of all: what medians per lane need."""
+    out = []
+    for task in _store_access().agent_runs(d):
+        runs = [{k: r[k] for k in ("agent_id", "role", "stage", "lane", "model", *TOKENS, "started_at", "ended_at",
+                                   "result")} for r in task["runs"]]
+        events = [e for e in task["events"] if e.get("at")]
+        start = next((e["at"] for e in events), None)
+        pr = next((e["at"] for e in events if e.get("ev") == "set" and e.get("pr")
+                   or e.get("ev") == "pr" and e.get("action") == "add"), None)
+        out.append({"task": task["label"], "folder": str(task["folder"]),
+                    "lane": next((r["lane"] for r in runs if r["lane"]), None), "agents": len(runs),
+                    "running": sum(not r["ended_at"] for r in runs),
+                    **{k: sum(r[k] or 0 for r in runs) for k in TOKENS}, "started_at": _stamped(start),
+                    "pr_at": _stamped(pr),
+                    "start_to_pr_minutes": round((_epoch(pr) - _epoch(start)) / 60, 1) if pr else None, "runs": runs})
+    return out
+
+
+def _tokens(x):
+    return (f"input {x['input_tokens'] or 0:,}, output {x['output_tokens'] or 0:,}, cache read "
+            f"{x['cache_read_tokens'] or 0:,}, cache write {x['cache_write_tokens'] or 0:,}")
+
+
+def total_line(t):
+    return (f"RUNS: {t['task']}  LANE: {t['lane'] or '-'}  AGENTS: {t['agents']}"
+            + (f" ({t['running']} with no end)" if t["running"] else "") + f"  TOKENS: {_tokens(t)}  START TO PR: "
+            + (f"{t['start_to_pr_minutes']:.0f} min" if t["start_to_pr_minutes"] is not None else "-"))
+
+
+def run_line(r):
+    took = "no end"
+    if r["ended_at"] and r["started_at"]:
+        took = f"{(_epoch(r['ended_at']) - _epoch(r['started_at'])) / 60:.0f} min"
+    return (f"RUN: {r['role'] or '-'} | {r['stage'] or '-'} | {r['model'] or '-'} | {_tokens(r)} | {took} | "
+            f"{r['result'] or '-'}")
+
+
+def cmd_runs(name, as_json):
+    store = _store_access()
+    if name is not None:
+        for folder in {str(t["folder"]) for t in store.agent_runs() if t["label"] == name} | {
+                name, os.path.join(".tempo", name)}:
+            try:
+                if store.is_task(folder):
+                    look(folder)
+            except store.NotImported:  # another checkout's old folder of that id, unless it is the one asked for
+                if folder == name:
+                    raise
+    found = totals()
+    if name is not None:
+        at = os.path.realpath(name)
+        found = [t for t in found if t["task"] == name or os.path.realpath(t["folder"]) == at]
+    if as_json:
+        print(json.dumps(found, indent=1))
+    for t in [] if as_json else found:
+        if name is not None:
+            print("\n".join(map(run_line, t["runs"])))
+        print(total_line(t))
+    if not found and not as_json:
+        print("RUNS: none")
+    return 0 if found else 1
+
+
 def main(argv=None):
     argv = list(sys.argv[1:] if argv is None else argv)
     if argv[:1] == ["record"]:
@@ -266,6 +462,9 @@ def main(argv=None):
         return cmd_record(chain)
     if argv[:1] == ["show"]:
         return _store_access().not_imported_exit(lambda: cmd_show("--json" in argv[1:]))
+    if argv[:1] == ["runs"]:
+        name = next((x for x in argv[1:] if not x.startswith("--")), None)
+        return _store_access().not_imported_exit(lambda: cmd_runs(name, "--json" in argv[1:]))
     print(__doc__.strip().split("\n\n")[-1], file=sys.stderr)
     return 2
 
