@@ -1,193 +1,317 @@
-"""Tests for tempo_integrate.py: the simple integrate runs what the agent would, and hands over everything else."""
+"""Tests for tempo_integrate.py: affected tests only, from the last green commit, and what still needs the agent.
+
+The script runs in this process on a small Python repo; its commands run for real, without tempo_run.py, except in one
+end-to-end test that uses the real config and tempo_run.py.
+"""
 import json
 import os
+import re
+import shlex
 import shutil
 import subprocess
 import sys
 import tempfile
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
+from unittest import mock
 
 SCRIPTS = Path(__file__).resolve().parents[1] / "skills" / "orchestrator" / "scripts"
-sys.path.insert(0, str(SCRIPTS))
-import tempo_integrate as ti  # noqa: E402
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+sys.path.insert(0, str(SCRIPTS))
+import _inproc  # noqa: E402
 import state_seed  # noqa: E402
+import tempo_affected as ta  # noqa: E402
+import tempo_integrate as ti  # noqa: E402
 
-CFG = '''import json, os, sys
-c = json.load(open(os.path.join(os.path.dirname(__file__), "cfg.json")))
-what = sys.argv[1]
-if what == "cmd":
-    v = c["commands"].get(sys.argv[2])
-    print(v) if v else sys.exit("NIL: not set")
-elif what == "resolve":
-    print(json.dumps({"config": {"worktree": {"link": ["node_modules"]}}}))
-else:
-    open(os.path.join(os.path.dirname(__file__), "calls.txt"), "a").write(" ".join(sys.argv[1:]) + "\\n")
-    print(c.get(what, ""))
-'''
+UNIT = f"{shlex.quote(Path(sys.executable).as_posix())} -B -m unittest"
+TEST = "import unittest\nimport {m}\n\n\nclass T(unittest.TestCase):\n    def test_{m}(self):\n        self.assertEqual({m}.VALUE, {v})\n"
+IDS = {"GIT_AUTHOR_NAME": "t", "GIT_AUTHOR_EMAIL": "t@example.test", "GIT_COMMITTER_NAME": "t", "GIT_COMMITTER_EMAIL": "t@example.test"}
 
 
-class Integrate(unittest.TestCase):
-    @classmethod
-    def setUpClass(cls):
-        cls._cls_tmp = Path(tempfile.mkdtemp(prefix="tempo-integrate-cls-")).resolve()
-        cls.addClassCleanup(shutil.rmtree, cls._cls_tmp, True)
-        cls._work = cls._cls_tmp / "work"
-        cls._snap = cls._cls_tmp / "snap"
-        cls._work.mkdir()
-        repo = cls._work / "repo"
-        repo.mkdir()
-        d = repo / ".tempo" / "T-1"
-        with state_seed._in(cls._work / "cache"):
-            state_seed.seed_task(d.parent, d.name, {})
-        (cls._work / "cfg.py").write_text(CFG)
-        (cls._work / "cfg.json").write_text(json.dumps({
-            "commands": {"test_one": "grep -rq ok {pattern}", "build": "test -f src/a.txt", "lint": "true",
-                         "test": "grep -rq ok tests"},
-            "bars": "BARS: NARROW  WHY: routine change"}))
-        cls._git_cmd(repo, "init", "-q", "-b", "main")
-        cls._git_cmd(repo, "config", "user.email", "t@example.test")
-        cls._git_cmd(repo, "config", "user.name", "t")
-        (repo / ".git/info/exclude").write_text(".tempo/\n")
-        cls._base = cls._commit_cmd(repo, {"package.json": "{}", "src/a.txt": "1", "tests/a.test.txt": "ok", "tests/b.test.txt": "ok"})
-        cls._git_cmd(repo, "checkout", "-q", "-b", "wo-1")
-        cls._tip = cls._commit_cmd(repo, {"src/a.txt": "2"})
-        cls._git_cmd(repo, "checkout", "-q", "main")
-        d.mkdir(parents=True, exist_ok=True)
-        (d / "wo-01.md").write_text("# Work Order\n\n## 5 Verification\n- `grep -rq ok tests/a.test.txt` passes.\n- LIVE AC-1: CLI x\n\n## 6 Stop conditions\n- x\n")
-        shutil.copytree(cls._work, cls._snap, symlinks=True)
+def sh(*args, cwd=None):
+    return subprocess.run(list(args), cwd=cwd, capture_output=True, text=True, check=True).stdout.strip()
 
-    @staticmethod
-    def _git_cmd(repo, *args):
-        return subprocess.run(["git", "-C", str(repo), *args], capture_output=True, text=True, check=True).stdout.strip()
 
-    @classmethod
-    def _commit_cmd(cls, repo, files):
-        for name, text in files.items():
-            p = repo / name
-            p.parent.mkdir(parents=True, exist_ok=True)
-            p.write_text(text)
-            cls._git_cmd(repo, "add", name)
-        cls._git_cmd(repo, "commit", "-q", "-m", "x")
-        return cls._git_cmd(repo, "rev-parse", "HEAD")
-
+class Bench(unittest.TestCase):
     def setUp(self):
-        shutil.rmtree(self._work, ignore_errors=True)
-        shutil.copytree(self._snap, self._work, symlinks=True)
-        self.tmp = self._work
-        self.repo, self.wt = self.tmp / "repo", self.tmp / "T-1-int"
-        self.d = self.repo / ".tempo" / "T-1"
+        self.tmp = Path(tempfile.mkdtemp(prefix="tempo-integrate-")).resolve()
+        self.addCleanup(shutil.rmtree, self.tmp, True)
+        for p in (mock.patch.dict(os.environ, IDS), mock.patch.object(ti.Integrate, "cfg", self.cfg), mock.patch.object(ti.Integrate, "execute", self.execute)):
+            p.start()
+            self.addCleanup(p.stop)
         state_seed.use(self, self.tmp / "cache")
-        self.base = self._base
-        self.tip = self._tip
+        self.ran, self.sick, self.targets = [], {}, ""
+        self.config = {"commands": {"test_one": f"{UNIT} {{pattern}}", "test": f"{UNIT} discover", "typecheck": "true", "lint": "true"}}
+        self.new_repo()
 
-    def config(self, commands=None, **printed):
-        base = {"test_one": "grep -rq ok {pattern}", "build": "test -f src/a.txt", "lint": "true", "test": "grep -rq ok tests"}
-        (self.tmp / "cfg.json").write_text(json.dumps({"commands": {**base, **(commands or {})}, **printed}))
+    def new_repo(self, n=[0]):
+        n[0] += 1
+        self.repo = self.tmp / f"r{n[0]}"
+        self.repo.mkdir()
+        sh("git", "init", "-q", "-b", "main", str(self.repo))
+        (self.repo / ".git/info/exclude").write_text(".tempo/\n")
+        files = {"pyproject.toml": "", ".gitattributes": "* -text\n"}
+        for i in range(1, 6):
+            files.update({f"m{i}.py": "VALUE = 1\n", f"test_m{i}.py": TEST.format(m=f"m{i}", v=1)})
+        self.base = self.commit("main", files)
+        self.task("T-1")
+
+    def task(self, name):
+        self.d, self.wt = self.repo / ".tempo" / name, self.tmp / f"{self.repo.name}-{name}-int"
+        state_seed.seed_task(self.d.parent, name, {})
 
     def git(self, *args):
-        return subprocess.run(["git", "-C", str(self.repo), *args], capture_output=True, text=True, check=True).stdout.strip()
+        return sh("git", "-C", str(self.repo), *args)
 
-    def commit(self, files):
+    def commit(self, branch, files, start=None):
+        """A commit on the branch (made at start, else the task's base)."""
+        if subprocess.run(["git", "-C", str(self.repo), "rev-parse", "-q", "--verify", branch], capture_output=True).returncode and branch != "main":
+            self.git("branch", branch, start or self.base)
+        self.git("symbolic-ref", "HEAD", f"refs/heads/{branch}")
+        if branch != "main" or (self.repo / "m1.py").exists():
+            self.git("reset", "-q", "--hard")
         for name, text in files.items():
             p = self.repo / name
+            if text is None:
+                p.unlink()
+                continue
             p.parent.mkdir(parents=True, exist_ok=True)
             p.write_text(text)
-            self.git("add", name)
+        self.git("add", "-A")
         self.git("commit", "-q", "-m", "x")
-        return self.git("rev-parse", "HEAD")
+        head = self.git("rev-parse", "HEAD")
+        self.git("checkout", "-q", "--detach")
+        return head
 
     def order(self, n, *lines):
-        (self.d / f"wo-0{n}.md").write_text("# Work Order\n\n## 5 Verification\n" + "\n".join(lines) + "\n\n## 6 Stop conditions\n- x\n")
+        (self.d / f"wo-0{n}.md").write_text("# Work Order\n\n## 1 Objective\nPart " + "abcdef"[n] + ".\n\n## 5 Verification\n" + "\n".join(lines) + "\n\n## 6 Stop conditions\n- x\n")
 
-    def run_it(self, kind, *extra, orders=("WO-01=wo-1",), code=0):
-        env = {k: v for k, v in os.environ.items() if not k.startswith("TEMPO_")}
-        env.update(TEMPO_CACHE=str(self.tmp / "cache"), TEMPO_LOCK_DIR=str(self.tmp / "locks"), TEMPO_HEAVY_MAX_LOAD="0")
-        r = subprocess.run([sys.executable, str(SCRIPTS / "tempo_integrate.py"), str(self.d), "--kind", kind, "--cfg", f"{sys.executable} {self.tmp / 'cfg.py'}",
-                            "--repo", str(self.repo), "--worktree", str(self.wt), "--task-branch", "feat/x", "--base", self.base, "--base-branch", "main",
-                            *[x for o in orders for x in ("--order", o)], *extra], capture_output=True, text=True, env=env, cwd=self.repo)
-        self.assertEqual(r.returncode, code, r.stdout + r.stderr)
+    def cfg(self, *args):
+        return {"resolve": json.dumps({"config": self.config}), "targets": self.targets}.get(args[0], "")
+
+    def execute(self, cmd, where=None, heavy=False):
+        where = where or self.wt
+        self.ran.append(("base " if where != self.wt else "") + cmd.replace(UNIT, "unittest"))
+        r = subprocess.run(cmd, shell=True, cwd=where, capture_output=True, text=True)
+        sick = self.sick.get(cmd.replace(UNIT, "unittest"))  # the answers it gives before the real one
+        code, text = sick.pop(0) if sick else (r.returncode, r.stdout + r.stderr)
+        return SimpleNamespace(code=code, text=text, id=f"r{len(self.ran)}", tree=f"TREE {sh('git', '-C', str(where), 'rev-parse', 'HEAD')} clean AT {where}")
+
+    def go(self, kind="LAST", *extra, orders=(1,), base=None, branch="feat/x"):
+        self.ran = []
+        argv = [str(self.d), "--kind", kind, "--cfg", "cfg", "--repo", str(self.repo), "--worktree", str(self.wt), "--task-branch", branch,
+                "--base", base or self.base, "--base-branch", "main", *[x for n in orders for x in ("--order", f"WO-0{n}=wo-{n}")], *extra]
+        r = _inproc.run_main(ti.main, argv)
+        self.assertIn(r.returncode, (0, 1, 3), r.stderr)
         return r.stdout
 
-    def report(self, name="integration.md"):
-        return (self.d / name).read_text()
+    def report(self):
+        return (self.d / "integration.md").read_text()
 
-    def test_last_takes_the_order_in_and_runs_the_whole_ladder(self):
-        out = self.run_it("LAST")
-        self.assertIn(f"RESULT: PASS  HEAD: {self.tip}  BARS: NARROW", out)
-        self.assertEqual(self.git("rev-parse", "feat/x"), self.tip)
-        text = self.report()
-        got = [x.split("`")[1] for x in text.splitlines() if ": exit 0, run " in x]
-        self.assertEqual(got, ["grep -rq ok tests/a.test.txt", "true", "grep -rq ok tests", "test -f src/a.txt"])
-        self.assertIn(f"TREE {self.tip} clean AT {self.wt}", text)
-        self.assertIn("- WO-01: wo-1 merged at " + self.tip, text)
-        self.assertIn("--final", (self.tmp / "calls.txt").read_text())
+    def names_run(self):
+        return [t for c in self.ran for t in re.findall(r"\btest_m\d\b", c)]
 
-    def test_full_runs_the_whole_suite_build_and_lint_only(self):
-        self.config(bars="BARS: FULL  WHY: critical change")
-        self.run_it("LAST", "--critical")
-        got = [x.split("`")[1] for x in self.report().splitlines() if ": exit 0, run " in x]
-        self.assertEqual(got, ["grep -rq ok tests", "test -f src/a.txt", "true"])
 
-    def test_no_code_writes_its_own_report_in_a_fix(self):
-        self.config(bars="BARS: NONE  WHY: no code paths (docs only)")
-        (self.d / "integration.md").write_text("the code one")
-        self.run_it("FIX")
-        self.assertIn("- NIL: no command runs on a diff with no code", self.report("integration-docs-1.md"))
-        self.assertEqual(self.report(), "the code one")
+class Affected(Bench):
+    def test_five_dependent_tasks_run_no_whole_folder_and_a_lower_test_only_when_affected(self):
+        """A stack of five: each task's --base is the head of the one below. Only task 4 touches a lower task's code."""
+        below, seen = self.base, []
+        for i in range(1, 6):
+            self.task(f"T-{i}")
+            change = {f"m{i}.py": "VALUE = 2\n", f"test_m{i}.py": TEST.format(m=f"m{i}", v=2)}
+            if i == 4:
+                change["m2.py"] = "VALUE = 2  # and more\n"
+            self.git("branch", "-f", "wo-1", below)
+            self.commit("wo-1", change)
+            self.order(1, f"- `{UNIT} test_m{i}` passes.", f"- `{UNIT} discover` passes.")
+            out = self.go(base=below, branch=f"feat/{i}")
+            self.assertIn("RESULT: PASS", out)
+            self.assertIn("NOTE: REFUSED: ", out)
+            seen.append(sorted(self.names_run()))
+            self.assertFalse([c for c in self.ran if ta.whole_run(c.replace("unittest", UNIT, 1), self.config)], self.ran)
+            below = self.git("rev-parse", f"feat/{i}")
+            self.git("worktree", "remove", "--force", str(self.wt))
+        self.assertEqual(seen, [["test_m1"], ["test_m2"], ["test_m3"], ["test_m2", "test_m4"], ["test_m5"]])
 
-    def test_no_build_command_leaves_the_typecheck_in(self):
-        self.config(bars="BARS: NARROW  WHY: x", commands={"typecheck": "false", "build": None})
-        self.assertIn("exit 1: false", self.run_it("LAST", code=3))
+    def test_only_what_is_new_since_the_last_green_commit(self):
+        self.commit("wo-1", {"m1.py": "VALUE = 1  # a\n"})
+        self.go("WAVE")
+        self.assertEqual(self.ran, ["unittest test_m1", "true"])
+        self.commit("wo-2", {"m2.py": "VALUE = 1  # b\n"})
+        self.go("LAST", orders=(1, 2))
+        self.assertEqual(self.names_run(), ["test_m2"])
+        self.go("LAST", orders=(1, 2))
+        self.assertEqual(self.ran, [])  # the same commit was green
+        self.assertIn("unittest test_m2`: exit 0", self.report())
 
-    def test_a_code_diff_with_nothing_run_is_no_pass(self):
-        self.order(1, "- CI: tests/a.test.txt (x)")
-        self.config(bars="BARS: LOCAL  WHY: x", commands={"lint": None})
-        self.assertIn("no command ran on a code diff", self.run_it("WAVE", code=3))
+    def test_a_fix_reruns_what_failed_and_what_it_affects(self):
+        self.commit("wo-1", {"m1.py": "VALUE = 9\n", "m2.py": "VALUE = 1  # b\n"})
+        out = self.go()
+        self.assertIn("RESULT: FAIL", out)
+        self.assertIn("RETURNED: WO-01 (test_m1.py)", out)
+        self.assertIn("test_m1 (test_m1.T", self.report())
+        self.commit("wo-1", {"m3.py": "VALUE = 1  # c\n", "m1.py": "VALUE = 1  # a\n"})
+        self.assertIn("RESULT: PASS", self.go("FIX"))
+        self.assertEqual(sorted(self.names_run()), ["test_m1", "test_m3"])
 
-    def test_lint_and_typecheck_run_when_no_order_runs_them(self):
-        self.config(bars="BARS: LOCAL  WHY: x", commands={"typecheck": "false"})
-        self.assertIn("exit 1: false", self.run_it("WAVE", code=3))
-        self.config(bars="BARS: LOCAL  WHY: x", commands={"typecheck": "check {package}"})
-        self.assertIn("no order runs typecheck", self.run_it("WAVE", code=3))
+    def test_a_whole_folder_is_refused_wherever_it_is_asked_for(self):
+        self.config["tests"] = {"always": ["sub/"], "when": [{"paths": ["m1.py"], "run": "test_m5.py"}]}
+        self.commit("wo-1", {"m1.py": "VALUE = 1  # a\n", "tool.py": "", "sub/data.txt": ""})
+        self.order(1, f"- `{UNIT} discover` passes.")
+        out = self.go("LAST", "--extra", f"{UNIT} discover -s .")
+        self.assertEqual(self.names_run(), ["test_m1", "test_m5"])
+        self.assertEqual(out.count("NOTE: REFUSED: "), 3, out)
+        self.assertIn("NOTE: NO-TEST: tool.py", out)
+        self.assertNotIn("discover", " ".join(self.ran))
 
-    def test_a_refused_chain_changes_nothing(self):
-        self.git("checkout", "-q", "-b", "wo-2", "main")
-        self.commit({"src/d.txt": "1"})
-        self.run_it("LAST", orders=("WO-01=wo-1", "WO-02=wo-2"), code=3)
-        self.assertEqual(self.git("branch", "--list", "feat/x"), "")
-        self.assertFalse(self.wt.exists())
+    def test_a_slow_file_runs_whole_once_at_last(self):
+        self.config["tests"] = {"slow": ["test_m1.py"]}
+        self.commit("wo-1", {"m1.py": "VALUE = 1  # a\n"})
+        self.order(1, f"- SLOW `{UNIT} test_m1 -k m1` passes.")
+        self.go("WAVE")
+        self.assertEqual(self.ran, ["unittest test_m1 -k m1", "true"])
+        self.go("LAST")
+        self.assertIn("unittest test_m1", self.ran)
+
+
+class HandOver(Bench):
+    """What ended with the agent before. Each case returns the script's answer; only the last two need judgement."""
+
+    def one(self, files=None, *extra, kind="LAST", orders=(1,)):
+        self.commit("wo-1", files or {"m1.py": "VALUE = 1  # a\n"})
+        return self.go(kind, *extra, orders=orders)
+
+    def orders_apart(self):
+        self.commit("wo-2", {"m2.py": "VALUE = 1  # b\n"})
+        return self.one(orders=(1, 2))
+
+    def an_order_without_a_command(self):
+        self.order(1, "- run the tests")
+        return self.one()
+
+    def no_order_shows_test_one(self):
+        self.order(1, "- LIVE AC-1: CLI x")
+        return self.one()
+
+    def a_fix_with_no_order(self):
+        self.one()
+        self.git("worktree", "remove", "--force", str(self.wt))
+        self.commit("feat/x", {"m2.py": "VALUE = 1  # b\n"})
+        return self.go("FIX", orders=())
+
+    def a_red_test(self):
+        return self.one({"m1.py": "VALUE = 9\n"})
+
+    def a_red_lint(self):
+        self.config["commands"]["lint"] = "! grep -n BAD m1.py /dev/null || { echo 'm1.py:1: error: BAD'; false; }"
+        return self.one({"m1.py": "VALUE = 1  # BAD\n"})
+
+    def red_on_the_base_too(self):
+        self.base = self.commit("main", {"m1.py": "VALUE = 9\n"})
+        return self.one({"m1.py": "VALUE = 9  # a\n"})
+
+    def a_flaky_test(self):
+        self.sick["unittest test_m1"] = [(1, "FAIL: test_m1 (test_m1.T)")]
+        return self.one()
+
+    def a_keep_out_path(self):
+        self.config["worktree"] = {"link": ["node_modules"]}
+        return self.one({"m1.py": "VALUE = 1  # a\n", "node_modules/x.js": "1"})
+
+    def an_advisory_target(self):
+        self.targets = f"e2e\t{UNIT} test_m3"
+        self.config["targets"] = [{"name": "e2e", "command": "e2e", "advisory": True}]
+        return self.one()
+
+    def a_scoped_typecheck(self):
+        self.config["commands"]["typecheck_scoped"] = "test -d {package}"
+        return self.one()
+
+    def a_test_only_ci_runs(self):
+        self.config["commands"]["test_one"] = "no-such-runner {pattern}"
+        return self.one()
+
+    def a_conflict(self):
+        self.commit("wo-2", {"m1.py": "VALUE = 3\n"})
+        return self.one({"m1.py": "VALUE = 2\n"}, orders=(1, 2))
+
+    def a_red_test_of_two_orders(self):
+        self.commit("wo-2", {"m1.py": "VALUE = 1\nB = 1\nC = 1\nVALUE = 9\n"})
+        self.git("branch", "-f", "wo-1", "wo-2")
+        return self.one({"m1.py": "VALUE = 1\nB = 1\nC = 2\nVALUE = 9\n"}, orders=(2, 1))
+
+    CASES = ("orders_apart", "an_order_without_a_command", "no_order_shows_test_one", "a_fix_with_no_order", "a_red_test", "a_red_lint",
+             "red_on_the_base_too", "a_flaky_test", "a_keep_out_path", "an_advisory_target", "a_scoped_typecheck", "a_test_only_ci_runs",
+             "a_conflict", "a_red_test_of_two_orders")
+
+    def test_four_of_five_cases_end_without_the_agent(self):
+        got, plain = {}, self.config
+        for name in self.CASES:
+            self.new_repo()
+            self.config, self.sick, self.targets = json.loads(json.dumps(plain)), {}, ""
+            got[name] = getattr(self, name)()
+        agent = [n for n, out in got.items() if "INTEGRATE: AGENT" in out]
+        self.assertEqual(agent, ["a_conflict", "a_red_test_of_two_orders"], json.dumps(got, indent=1))
+        self.assertGreaterEqual(1 - len(agent) / len(got), 0.8)
+        for name, says in {"a_red_test": "RETURNED: WO-01 (test_m1.py)", "a_red_lint": "RETURNED: WO-01 (", "a_flaky_test": "NOTE: FLAKY: test_m1.py",
+                           "red_on_the_base_too": "NOTE: FAILS ON BASE: test_m1.py", "a_test_only_ci_runs": "NOTE: NOT RUN: ",
+                           "an_order_without_a_command": "NOTE: NOT RUN: ", "a_conflict": "conflict merging WO-02 in m1.py",
+                           "a_red_test_of_two_orders": "more than one order may own it: test_m1.py"}.items():
+            self.assertIn(says, got[name], name)
+        for name in ("a_flaky_test", "red_on_the_base_too", "orders_apart", "a_fix_with_no_order", "a_keep_out_path"):
+            self.assertIn("RESULT: PASS", got[name], name)
 
     def test_a_dirty_worktree_is_left_alone(self):
-        self.run_it("LAST")
-        (self.wt / "src/a.txt").write_text("someone's edit")
-        self.assertIn("uncommitted changes", self.run_it("LAST", code=3))
-        self.assertEqual((self.wt / "src/a.txt").read_text(), "someone's edit")
+        self.one()
+        (self.wt / "m1.py").write_text("someone's edit")
+        self.assertIn("uncommitted changes", self.go())
+        self.assertEqual((self.wt / "m1.py").read_text(), "someone's edit")
+
+    def test_no_code_runs_nothing_and_keeps_the_code_report(self):
+        self.one()
+        before = self.report()
+        self.commit("wo-1", {"notes.md": "x"})
+        self.assertIn("integration-docs-1.md", self.go("FIX"))
+        self.assertEqual((self.ran, self.report()), ([], before))
+
+
+class Real(unittest.TestCase):
+    def test_end_to_end_with_the_real_config_and_runner(self):
+        b = Bench()
+        b.tmp = Path(tempfile.mkdtemp(prefix="tempo-integrate-")).resolve()
+        self.addCleanup(shutil.rmtree, b.tmp, True)
+        state_seed.use(self, b.tmp / "cache")
+        with mock.patch.dict(os.environ, IDS):
+            b.new_repo()
+            (b.repo / ".tempo/config.yaml").write_text(f"version: 1\ncommands:\n  test_one: '{UNIT} {{pattern}}'\n  typecheck: 'true'\n")
+            b.commit("wo-1", {"m1.py": "VALUE = 9\n"})
+        env = {k: v for k, v in os.environ.items() if not k.startswith("TEMPO_")}
+        env.update(IDS, TEMPO_CACHE=str(b.tmp / "cache"), TEMPO_LOCK_DIR=str(b.tmp / "locks"), TEMPO_HEAVY_MAX_LOAD="0")
+        cfg = SCRIPTS.parents[1] / "config" / "scripts" / "tempo_config.py"
+        r = subprocess.run([sys.executable, str(SCRIPTS / "tempo_integrate.py"), str(b.d), "--kind", "LAST", "--cfg", f"{shlex.quote(sys.executable)} {shlex.quote(str(cfg))}",
+                            "--repo", str(b.repo), "--worktree", str(b.wt), "--task-branch", "feat/x", "--base", b.base, "--base-branch", "main",
+                            "--order", "WO-01=wo-1"], capture_output=True, text=True, env=env, cwd=b.repo)
+        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+        self.assertIn("RETURNED: WO-01 (test_m1.py)", r.stdout)
+        self.assertFalse(b.wt.with_name(f"{b.repo.name}-T-1-base").exists())
+
 
 class Parts(unittest.TestCase):
-    def test_mirrors(self):
-        files = ["app/package.json", "app/src/foo.ts", "app/src/foo_bar.ts", "app/test/foo.test.ts", "app/test/foo_bar_test.ts",
-                 "app/test/foo_list_test.ts", "app/test/test_foo.py", "lib/test/foo.test.ts"]
-        self.assertEqual(ti.mirrors("app/src/foo.ts", files), ["app/test/foo.test.ts", "app/test/foo_list_test.ts", "app/test/test_foo.py"])
-
-    def test_order_lines(self):
-        cmds, ci = ti.order_commands("## 5 Verification\n- `a b` passes.\n- SLOW `c` passes.\n- CI: x_test (y)\n- LIVE AC-1: z\n## 6 S\n- `no`\n")
-        self.assertEqual((cmds, ci), (["a b", "c"], ["x_test (y)"]))
-        self.assertEqual(ti.order_commands("## 5 V\n- LIVE AC-1: z\n  more `x`\n- `a`\n")[0], ["a"])
-        for bad in ("## 5 V\n- run the tests\n", "## 5 V\n- `a` and `b` pass.\n", "## 5 V\n1. `a`\n", "## 5 V\n```\na\n```\n", "## 6 S\n"):
-            with self.assertRaises(ti.Agent, msg=bad):
-                ti.order_commands(bad)
-
     def test_covers(self):
         self.assertTrue(ti.covers(["lint"], ['export A="1"; lint'], {"a"}))
         self.assertTrue(ti.covers([None, "cd {package} && lint"], ["cd a && lint", "cd . && lint"], {"a", ""}))
         self.assertFalse(ti.covers([None, "cd {package} && lint"], ["cd a && lint"], {"a", "b"}))
 
-    def test_the_name_lists_are_the_configs(self):
-        src = (SCRIPTS.parents[1] / "config" / "scripts" / "tempo_config.py").read_text()
-        for name, mine in (("TEST_GLOBS", ti.TEST_NAMES), ("PACKAGE_MARKERS", ti.MARKERS)):
-            self.assertIn(f"{name} = {json.dumps(mine)}", src)
+    def test_aim(self):
+        packages = {"app", "svc"}
+        for template, tests, want in (
+                ("cd {package} && flutter test {tests}", ["app/test/a_test.dart", "app/test/b_test.dart"], "cd app && flutter test test/a_test.dart test/b_test.dart"),
+                ("cd app && npx jest {pattern}", ["app/x.test.ts"], "cd app && npx jest x.test.ts"),
+                ("cd app && npx jest {pattern}", ["svc/x.test.ts"], None),
+                ("mvn -pl {module} test -Dtest={pattern}", ["svc/src/test/java/p/ATest.java"], "mvn -pl svc test -Dtest=ATest"),
+                ("cd {package} && go test ./... -run {pattern}", ["svc/p/a_test.go"], "cd svc && go test ./... -run '^(TestA)$'")):
+            self.assertEqual(ti.aim(template, tests, packages, lambda p: "func TestA(t *testing.T) {"), want)
 
 
 if __name__ == "__main__":

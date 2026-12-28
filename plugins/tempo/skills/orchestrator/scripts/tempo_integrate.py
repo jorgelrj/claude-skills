@@ -1,54 +1,62 @@
 #!/usr/bin/env python3
-"""TEMPO integrate: the simple integrate as a script. One order, or a chain where each branch holds the one before it.
+"""TEMPO integrate: merge the orders, run the tests the change affects, typecheck and lint, and write the report.
 
   tempo_integrate.py <task dir> --kind WAVE|LAST|FIX --cfg CMD --repo R --worktree W --task-branch B
-        --base SHA --base-branch NAME [--start REF] [--previous SHA] [--fix-path P ...] --order WO-NN=<branch> [...]
-        [--critical] [--full-done] [--adr FOLDER ...] [--extra CMD ...]
+        --base SHA --base-branch NAME [--start REF] [--fix-path P ...] [--order WO-NN=<branch> ...] [--critical]
+        [--repro FILE] [--extra CMD ...] [--docs CMD --home H --adr FOLDER ...] [--message TEMPLATE]
+        [--commit-arg X ...] [--merge-only]
 
+  --base        the task's base commit; in a stack, the head of the PR below
   --start       where to create the task branch when it does not exist (default --base; bug flow: the repro branch)
-  --previous    the previous integrated head (default --base)
-  --fix-path    FIX after a REBASE or UPDATE: the files of the round's own fix commits
+  --fix-path    a FIX after a REBASE or UPDATE: the files of the round's own fix commits
   --order       the orders to take in, in dependency order; none: the task branch already holds them
-  --critical    the state shows Critical
-  --full-done   an integration report of this task already reads Bars: FULL
-  --adr         an ADR folder of the docs line (repo-relative); a diff that touches one goes to the agent
+  --critical    the state shows Critical: critical targets run too, scoped
+  --repro       the bug's reproduction test file
   --extra       a command the standing decisions add at LAST
+  --docs        the docs script, with the docs line's --home and --adr: the ADR numbers and indexes are settled
+  --message     the commit message template (`<cfg> names`), {type} and {summary} open
 
-It fast-forwards the task branch in the integration worktree (made and set up when missing), asks `<cfg> bars` and
-`<cfg> targets`, runs every command through tempo_run.py in that worktree, and writes integration.md
-(integration-docs-<n>.md for a FIX with no code), checked with check_doc.py:
-  NONE            nothing
-  WAVE, FIX       each order's §5 commands; then what they leave out: ALWAYS files, mirror tests of changed files,
-                  the typecheck, lint
-  LAST            the same, then each touched package's whole test folder, and --extra
-  NARROW          plus build (not at WAVE) and the target lines
-  FULL            the full test command, build, lint and the target lines, instead of all of the above
-With --merge-only it stops once the orders are taken in, bars and targets known and no command run (orchestrator
-3.9.1), and prints
-  INTEGRATE: MERGED  HEAD: <hash>  BARS: <bars>  TARGETS: <names|NIL>    exit 0
-Else it prints
+It merges each order in the integration worktree (made and set up when missing), drops a keep-out path one brought in,
+settles the ADRs, and runs every command through tempo_run.py there. What it tests starts at the last green commit: the
+head of the last report, when that is an ancestor, else --base. The commands, each once:
+  tests       those tempo_affected.py selects: named in a §5 (WAVE and LAST), the reproduction, changed, matching by
+              name, importing a changed file, tests.always, tests.when; after a FAIL also what failed then
+              A tests.slow file runs by the §5 lines that filter it, and whole once at LAST
+  checks      typecheck and lint, per package when they take one; the build when there is no typecheck, or a lockfile,
+              toolchain or build file changed (`tempo_config.py bars`)
+  targets     the scoped lines of `<cfg> targets`, and --extra at LAST
+No whole folder, package or suite runs: a §5 line, --extra or setting that asks for one is REFUSED and named.
+A failing test is run again alone, then on the base commit in <task>-base (tempo_baseline.py keeps the result): it is
+FLAKY, FAILS ON BASE (neither stops the task), or a failure returned to the order that owns it.
+integration.md (integration-docs-<n>.md for a FIX with no code) is checked with check_doc.py. Prints
+  INTEGRATE: MERGED  HEAD: <hash>  BARS: <bars>  TARGETS: <names|NIL>    exit 0, with --merge-only (orchestrator 3.9.1)
   INTEGRATE: DONE  REPORT: <path>
-  RESULT: PASS  HEAD: <hash>  BARS: <bars>            exit 0
-or, for anything it does not decide itself,
-  INTEGRATE: AGENT | <reason>                          exit 3: call the integrator agent, it starts over
-The reasons: a branch that is no fast-forward, a dirty or half-merged worktree, a red command, an advisory target,
-an ADR or a keep-out path in the diff, a test it cannot aim test-one at, a §5 line that is not one command, a typecheck
-or lint no order ran and it cannot fill, a scoped build, a code diff no command ran on. It never resolves, skips or judges anything,
-and never writes a FAIL report. The task branch may already be fast-forwarded then; the agent goes on from there.
-Exit 2: usage. Standard library only.
+  RESULT: PASS|FAIL  HEAD: <hash>  BARS: <bars>       exit 0, or 1 on FAIL
+  RETURNED: WO-NN (<test or command>)                 one per failure, on FAIL
+  NOTE: <line>                                        what the PR names: SKIPPED, NO-TEST, REFUSED, NOT RUN, FLAKY ...
+or, for what it cannot decide,
+  INTEGRATE: AGENT | <reason>                         exit 3: call the integrator agent
+The reasons: a merge conflict, a dirty or half-merged worktree, two staged ADRs with one number, a failure with no
+readable name on both sides, one that several orders may own, a command that cannot start, or no command to run. It
+never resolves a conflict and never skips a test unsaid. Orders already merged then stay merged. Exit 2: usage.
+Standard library only.
 """
 import argparse
 import json
+import posixpath
 import re
 import shlex
 import subprocess
 import sys
 from pathlib import Path
+from types import SimpleNamespace
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 if __name__ == "__main__":  # on a fixed Python, before anything else
     import tempo_python  # noqa: E402
     tempo_python.switch(required=not tempo_python.helps())
+import tempo_affected as ta  # noqa: E402
+import tempo_baseline  # noqa: E402
 import tempo_os  # noqa: E402
 import tempo_state  # noqa: E402
 
@@ -59,11 +67,7 @@ if sys.platform == "win32":  # the console code page cannot carry every characte
 
 HERE = Path(__file__).resolve().parent
 CHECK = HERE.parents[1] / "document-standard" / "scripts" / "check_doc.py"
-# as tempo_config.py's TEST_GLOBS and PACKAGE_MARKERS, which need its yaml import (test_integrate.py compares them)
-TEST_NAMES = ["*_test.*", "*.test.*", "*.spec.*", "test_*.py", "*Test.java", "*Test.kt"]
-MARKERS = ["pubspec.yaml", "package.json", "go.mod", "Cargo.toml", "pyproject.toml", "pom.xml", "build.gradle", "build.gradle.kts"]
-MANIFESTS = set(MARKERS) | {"pubspec.lock", "package-lock.json", "pnpm-lock.yaml", "yarn.lock", "bun.lock", "bun.lockb",
-                            "Cargo.lock", "go.sum", "uv.lock", "poetry.lock", "requirements.txt", "Gemfile.lock"}
+CARRIED = ("REFUSED", "NOT RUN", "FLAKY", "FAILS ON BASE", "CI")  # notes that hold for the task, not for one integrate
 
 
 class Agent(Exception):
@@ -78,149 +82,239 @@ def git(wt, *args, ok=False):
     return None if r.returncode else r.stdout.strip()
 
 
-def is_test(path):
-    return any(Path(path).match(g) for g in TEST_NAMES)
-
-
-def package_of(path, files):
-    """The deepest folder with a package file that holds path ('' for the root)."""
-    roots = {f.rpartition("/")[0] for f in files if f.rpartition("/")[2] in MARKERS}
-    return max((r for r in roots if r and path.startswith(r + "/")), key=len, default="")
-
-
-def mirrors(path, files):
-    """The tests named after a source file, in its package: foo_test, test_foo, foo.test, FooTest, foo_<area>_test."""
-    stem = path.rpartition("/")[2].split(".")[0]
-    pkg, out = package_of(path, files), []
-    sources = {f.rpartition("/")[2].split(".")[0] for f in files if not is_test(f)}
-    for f in files:
-        if not is_test(f) or package_of(f, files) != pkg:
-            continue
-        name = f.rpartition("/")[2].split(".")[0]
-        area = name[:-5] if name.endswith("_test") else name[5:] if name.startswith("test_") else None
-        if name in (stem, f"{stem}Test") or area == stem or (area and area.startswith(stem + "_") and area not in sources):
-            out.append(f)
-    return out
-
-
-def order_commands(text):
-    """(the commands of a Work Order's §5, its CI lines). LIVE lines are the builder's and QA's."""
-    part = re.search(r"^## 5 .*?$(.*?)(?=^## |\Z)", text, re.M | re.S)
-    if not part:
-        raise Agent("an order with no §5")
-    cmds, ci, prose = [], [], False  # prose: under a LIVE or CI line, whose indented lines run nothing here
-    for line in part.group(1).splitlines():
-        if not line.strip() or (prose and re.match(r"\s+[^-*\s]", line)):
-            continue
-        prose = bool(re.match(r"\s*[-*]\s+(LIVE|CI)\b", line))
-        spans = re.findall(r"(?<!`)(`+)(?!`)(.+?)(?<!`)\1(?!`)", line)
-        if m := re.match(r"\s*[-*]\s+CI\b:?\s*(.*)", line):
-            ci.append(m.group(1))
-        elif prose or re.match(r"\s*[-*]\s+NIL\b", line):
-            continue
-        elif len(spans) == 1 and re.match(r"\s*[-*]\s+(?:SLOW\s+)?`", line):
-            cmds.append(spans[0][1].strip())
-        else:  # none or two commands, a numbered line, a fence
-            raise Agent(f"a §5 line that is not one command: {line.strip()[:80]}")
-    return cmds, ci
-
-
-def bare(cmd):
-    """A command without the env prefix `tempo_config.py cmd` prints."""
-    return re.sub(r"^\s*export\s[^;]*;\s*", "", cmd)
-
-
 def covers(templates, cmds, packages):
     """True when the orders ran one of these config commands: as it is, or filled for every touched package."""
     for t in filter(None, templates):
-        rx = "".join(r"(\S+)" if i % 2 else re.escape(x) for i, x in enumerate(re.split(r"(\{\w+\})", bare(t))))
-        hits = [m for c in cmds if (m := re.fullmatch(rx, bare(c)))]
+        rx = "".join(r"(\S+)" if i % 2 else re.escape(x) for i, x in enumerate(re.split(r"(\{\w+\})", ta.bare(t))))
+        hits = [m for c in cmds if (m := re.fullmatch(rx, ta.bare(c)))]
         if hits and ("{" not in t or {p or "." for p in packages} <= {g.strip("'\"") for m in hits for g in m.groups()}):
             return True
     return False
 
 
-def learn_form(test_one, cmds, wt, packages):
-    """How test-one takes a test file, read off an order's own command: f(package, path) -> command, or None."""
-    spots = re.findall(r"\{(\w+)\}", test_one or "")
-    if sum(s in ("pattern", "tests") for s in spots) != 1 or set(spots) - {"pattern", "tests", "package"}:
-        return None
-    rx = "".join((r"(?P<package>\S+)" if spots[:i // 2].count("package") == 0 else r"(?P=package)") if x == "package" and i % 2
-                 else r"(?P<files>.+)" if i % 2 else re.escape(x) for i, x in enumerate(re.split(r"\{(\w+)\}", test_one)))
-    for cmd in cmds:
-        m = re.fullmatch(rx, cmd)
-        if not m:
-            continue
-        try:
-            words = [w for w in shlex.split(m.group("files")) if not w.startswith("-")]
-        except ValueError:
-            continue
-        for pkg in [m.group("package").strip("'\"")] if "package" in spots else ["", *packages]:
-            if words and all((Path(wt) / pkg / w).is_file() for w in words):
-                in_package = "package" in spots
+def fill(template, **values):
+    return re.sub(r"\{(\w+)\}", lambda m: values.get(m.group(1), m.group(0)), template)
 
-                def fill(package, path, in_package=in_package):
-                    rel = path[len(package) + 1:] if in_package and package else path
-                    return re.sub(r"\{(\w+)\}", lambda s: shlex.quote(package or ".") if s.group(1) == "package" else shlex.quote(rel), test_one)
-                return fill if in_package or pkg == "" else None
-    return None
+
+def under(template, paths):
+    """The paths as a template's leading `cd` folder sees them; None for one outside it."""
+    m = re.match(r"\s*cd\s+([^\s&;{]+)\s*(?:&&|;)", ta.bare(template))
+    root = posixpath.normpath(m.group(1).strip("'\"")) + "/" if m else ""
+    root = "" if root == "./" else root
+    return [p[len(root):] if p.startswith(root) else None for p in paths]
+
+
+def aim(template, tests, packages, read=lambda p: ""):
+    """commands.test_one for test files of one package, or None when it cannot take them."""
+    spots = re.findall(r"\{(\w+)\}", template or "")
+    if len({"pattern", "tests"} & set(spots)) != 1:
+        return None
+    pkg = ta.package_of(tests[0], packages)
+    values = [t[len(pkg) + 1:] if pkg else t for t in tests] if {"package", "module"} & set(spots) else under(template, tests)
+    if None in values:
+        return None
+    folder = pkg or "."
+    if re.search(r"-Dtest=|--tests\b", template):
+        values = [posixpath.basename(ta.noext(v)) for v in values]
+    elif re.search(r"\s-run\b", template) and tests[0].endswith(".go"):
+        found = [n for t in tests for n in re.findall(r"^func (Test\w+)\(", read(t), re.M)]
+        if not found or len({posixpath.dirname(t) for t in tests}) > 1:
+            return None
+        values = [f"^({'|'.join(found)})$"]
+        if re.search(r"go test[^&;|]*\{package\}", template):
+            folder = "./" + posixpath.dirname(tests[0])
+    elif re.search(r"\s-m\s+unittest\b", template):
+        values = [ta.noext(v).replace("/", ".") for v in values]
+    text = " ".join(shlex.quote(v) for v in values)
+    return fill(template, package=shlex.quote(folder), module=shlex.quote(folder), pattern=text, tests=text)
+
+
+def last_report(text):
+    """What the last code integrate proved: its head, result, kind, run lines, what failed, and its carried notes."""
+    runs = re.findall(r"^- (FAILED )?(`+)(.+?)\2: exit -?\d+, run (\S+), TREE ([0-9a-f]{7,40}) .*$", text, re.M)
+    heads = {r[4] for r in runs}
+    result = re.search(r"^## 5 Result\s+(PASS|FAIL)\b", text, re.M)
+    if len(heads) != 1 or not result:
+        return None
+    failed = [r[2] for r in runs if r[0]]
+    if result.group(1) == "FAIL" and not failed:  # nothing says what was left red
+        return None
+    kind = re.search(r"^- Bars: \w+ \((\w+)\)", text, re.M)
+    return SimpleNamespace(head=heads.pop(), kind=kind.group(1) if kind else None, failed=failed, passed=not failed,
+                           lines=[x for x in text.splitlines() if re.match(r"- `+.+: exit 0, run \S+, TREE ", x)],
+                           notes=[x[2:] for x in text.splitlines() if x.startswith(tuple(f"- {t}: " for t in CARRIED))])
 
 
 class Integrate:
     def __init__(self, a):
         self.a, self.d, self.wt = a, Path(a.dir).resolve(), Path(a.worktree).resolve()
-        self.runs = []
+        self.config, self.lines, self.notes, self.returned, self.edits = {}, [], [], [], []
+        self.done = {}  # command -> exit code
+        self._base = None
+
+    # ---------- commands ----------
 
     def cfg(self, *args):
         r = subprocess.run([*tempo_os.split(self.a.cfg), *args, "--repo", self.a.repo], capture_output=True, text=True, encoding="utf-8")
-        if r.returncode and not r.stderr.startswith("NIL"):
+        if r.returncode:
             raise Agent(f"config {args[0]}: {(r.stderr.strip() or r.stdout.strip() or 'failed').splitlines()[-1]}")
-        return None if r.returncode else r.stdout.strip()
+        return r.stdout.strip()
 
-    def run(self, cmd, heavy=False):
-        """One command through tempo_run.py, evidence kept. A kill from outside is run again once."""
-        if any(cmd == r[0] for r in self.runs):
-            return
-        for attempt in (1, 2):
-            r = subprocess.run([sys.executable, str(HERE / "tempo_run.py"), "--task", str(self.d), "--in", str(self.wt), *(["--heavy"] if heavy else []),
+    def command(self, name):
+        commands = self.config.get("commands") or {}
+        return (commands.get("test_local") if name == "test_one" else None) or commands.get(name)
+
+    def execute(self, cmd, where=None, heavy=False):
+        """One command through tempo_run.py, which adds the config's env. A kill from outside is run again once."""
+        where = where or self.wt
+        for _ in (1, 2):
+            r = subprocess.run([sys.executable, str(HERE / "tempo_run.py"), "--task", str(self.d), "--in", str(where), *(["--heavy"] if heavy else []),
                                 "--max", "0", "--", cmd], capture_output=True, text=True, encoding="utf-8", stdin=subprocess.DEVNULL)
             if not r.stdout.startswith("KILLED:"):
                 break
+        else:
+            raise Agent(f"killed twice from outside: {cmd}")
         tree = re.search(r"^TREE: (\S+) (clean|dirty)\s+AT: (.+)$", r.stdout, re.M)
         log = re.search(r"^RUN: .*LOG: (.+)$", r.stdout, re.M)
-        run_id = Path(log.group(1)).parent.name if log else "?"
-        if r.returncode:
-            raise Agent(f"exit {r.returncode}: {cmd}  LOG: {log.group(1) if log else 'NIL'}")
-        if not tree or Path(tree.group(3)).resolve() != self.wt:
+        if not tree or not log or Path(tree.group(3)).resolve() != Path(where).resolve():
             raise Agent(f"no TREE line for the worktree: {cmd}")
-        self.runs.append((cmd, run_id, f"TREE {tree.group(1)} {tree.group(2)} AT {tree.group(3)}"))
+        text = Path(log.group(1)).read_text(encoding="utf-8", errors="replace") if r.returncode else ""
+        return SimpleNamespace(code=r.returncode, id=Path(log.group(1)).parent.name, text=text,
+                               tree=f"TREE {tree.group(1)} {tree.group(2)} AT {tree.group(3)}")
 
-    def setup(self):
-        steps = self.cfg("setup", "--worktree", str(self.wt)) or ""
-        for step in steps.splitlines():
+    def run(self, cmd, tests=(), kind="test"):
+        """Run it once and record it; a red one is judged. tests: the test files it runs."""
+        if cmd in self.done:
+            return
+        r = self.execute(cmd, heavy=kind in ("target", "build"))
+        self.done[cmd] = r.code
+        tick = "``" if "`" in cmd else "`"
+        if r.code in (126, 127) and kind == "test":
+            self.notes.append(f"NOT RUN: {tick}{cmd}{tick}: it cannot start here (exit {r.code}, run {r.id})")
+            return
+        if r.code in (124, 126, 127):
+            raise Agent(f"{'timed out' if r.code == 124 else 'cannot start'}: {cmd}")
+        verdict = self.judge(cmd, list(tests), kind, r) if r.code else None
+        self.lines.append(f"- {'FAILED ' if verdict else ''}{tick}{cmd}{tick}: exit {r.code}, run {r.id}, {r.tree}")
+
+    # ---------- a red command ----------
+
+    def judge(self, cmd, tests, kind, first):
+        """True when the change broke it. Flaky and already red on the base: a note, and the task goes on."""
+        units = [(cmd, tests)]
+        if len(tests) > 1 and all(self.aimed([t]) for t in tests):
+            units = [(self.aimed([t]), [t]) for t in tests]
+        broken, seen = False, False
+        for unit, mine in units:
+            alone = first if kind in ("check", "build") else self.execute(unit)  # a check gives the same answer twice
+            if alone.code == 0:
+                continue
+            seen, what = True, ", ".join(mine) or unit
+            if alone.code in (124, 126, 127):
+                raise Agent(f"exit {alone.code} when run again alone: {unit}")
+            read = tempo_baseline.failed_names if kind not in ("check", "build") else lambda t: tempo_baseline.problems(t, self.wt)
+            now, before = read(alone.text), self.on_base(unit, mine, read)
+            if before and not now and "*" in before:
+                raise Agent(f"red here and on the base, and the log names no failure to compare: {unit}  RUN: {alone.id}")
+            if not before:
+                new = now or {"no failing test named"}
+            elif not now:  # the base names its failures, this head does not get that far
+                new = {"it does not load"}
+            else:
+                new = set() if "*" in before else now - before
+            if not new:
+                self.notes.append(f"FAILS ON BASE: {what}: red on {self.a.base[:12]} too, not from this change")
+                continue
+            owner = self.owner(mine, alone.text)
+            if not owner:
+                raise Agent(f"red, and more than one order may own it: {what}  RUN: {alone.id}")
+            broken = True
+            self.returned.append((owner, what, "; ".join(sorted(new)[:5])[:300], alone.id))
+        if not seen:
+            self.notes.append(f"FLAKY: {', '.join(tests) or cmd}: failed once (run {first.id}), passed when run again alone")
+        return broken
+
+    def on_base(self, cmd, tests, read):
+        """The names that fail on the base commit; empty when it passes there or the test is new; {'*'} when none is named."""
+        a = self.a
+        if any(git(a.repo, "cat-file", "-e", f"{a.base}:{t}", ok=True) is None for t in tests):
+            return set()
+        base = git(a.repo, "rev-parse", f"{a.base}^{{commit}}")
+        cache, key = tempo_baseline.cache_path(a.repo, base, "tests"), " ".join(cmd.split())
+        ran, fails = tempo_baseline.read_cache(cache)
+        if key not in ran:
+            r = self.execute(cmd, self.base_tree(base))
+            if r.code in (124, 126, 127):
+                raise Agent(f"exit {r.code} on the base commit, so nothing to compare with: {cmd}")
+            names = (read(r.text.replace(str(self._base), "")) or {"*"}) if r.code else set()
+            tempo_baseline.record(cache, [key], {(key, n) for n in names})
+            return names
+        return {n for f, n in fails if f == key}
+
+    def base_tree(self, base):
+        if not self._base:
+            name = self.wt.name[:-4] if self.wt.name.endswith("-int") else self.wt.name
+            path = self.wt.parent / f"{name}-base"
+            if path.exists():  # a crash left it
+                git(path, "checkout", "-q", "--detach", base)
+            else:
+                git(self.a.repo, "worktree", "add", "-q", "--detach", str(path), base)
+            self._base = path
+            self.setup(path)
+        return self._base
+
+    def drop_base_tree(self):
+        if self._base:
+            for step in self.cfg("teardown", "--worktree", str(self._base)).splitlines():
+                if step.strip() and not step.startswith("#"):
+                    subprocess.run(tempo_os.shell(step), cwd=self._base, capture_output=True, stdin=subprocess.DEVNULL)
+            git(self.a.repo, "worktree", "remove", "--force", str(self._base), ok=True)
+
+    def owner(self, tests, text):
+        """The one order a failure belongs to: the only one, else the only one that changed the test or what selected
+        it, else (a check) the only one whose file the output names."""
+        if len(self.merged) == 1:
+            return self.merged[0][0]
+        why = {p for t in self.found["tests"] if t["test"] in tests for p in t["because"]} | set(tests)
+        hits = [n for n, _, _ in self.merged if self.order_files[n] & why]
+        if not tests:
+            says = lambda p: re.search(rf"(?<![\w.-]){re.escape(p)}(?![\w-])", text)
+            hits = [n for n, _, _ in self.merged if any(says(p) or says(p[len(k) + 1:]) for p in self.order_files[n]
+                                                        for k in [ta.package_of(p, self.packages) or p] if says(p) or p != k)]
+        return hits[0] if len(hits) == 1 else None
+
+    # ---------- the tree ----------
+
+    def setup(self, tree):
+        for step in self.cfg("setup", "--worktree", str(tree)).splitlines():
             if step.strip() and not step.startswith("#"):
-                r = subprocess.run(tempo_os.shell(step), cwd=self.wt, capture_output=True, text=True, stdin=subprocess.DEVNULL)
+                r = subprocess.run(tempo_os.shell(step), cwd=tree, capture_output=True, text=True, stdin=subprocess.DEVNULL)
                 if r.returncode:
                     raise Agent(f"worktree setup failed: {step[:80]}: {(r.stderr.strip() or 'no output').splitlines()[-1]}")
 
+    def order_text(self, name):
+        try:
+            return (self.d / f"{name.lower()}.md").read_text(encoding="utf-8")
+        except OSError:
+            return ""
+
+    def commit(self, kind, summary, *paths):
+        git(self.wt, "commit", "-q", "-m", fill(self.a.message, type=kind, summary=summary), *self.a.commit_arg, *(["--", *paths] if paths else []))
+
     def take_in(self):
-        """Fast-forward the task branch over the orders. Every check comes before the first change."""
+        """Merge the orders. Every check comes before the first change; a conflict leaves that order out."""
         a = self.a
         branch = f"refs/heads/{a.task_branch}"
         at = git(a.repo, "rev-parse", "-q", "--verify", branch, ok=True)
-        head = start = at or git(a.repo, "rev-parse", f"{a.start or a.base}^{{commit}}")
-        merged = []
+        start = at or git(a.repo, "rev-parse", f"{a.start or a.base}^{{commit}}")
+        self.merged = []
         for spec in a.order:
             name, _, order = spec.partition("=")
             tip = git(a.repo, "rev-parse", "-q", "--verify", f"refs/heads/{order}", ok=True)
             if not tip:
                 raise Agent(f"no branch {order}")
-            if git(a.repo, "merge-base", "--is-ancestor", tip, head, ok=True) is None:
-                if git(a.repo, "merge-base", "--is-ancestor", head, tip, ok=True) is None:
-                    raise Agent(f"{name}: {order} is no fast-forward of {a.task_branch}")
-                head = tip
-            merged.append((name, order, tip))
-        if git(a.repo, "merge-base", "--is-ancestor", a.base, head, ok=True) is None:
+            self.merged.append((name, order, tip))
+        if git(a.repo, "merge-base", "--is-ancestor", a.base, start, ok=True) is None:
             raise Agent(f"{a.task_branch} does not hold the base {a.base}")
         fresh = not self.wt.exists()
         if not fresh:
@@ -235,170 +329,254 @@ class Integrate:
             git(a.repo, "worktree", "add", "-q", str(self.wt), a.task_branch)
         elif git(self.wt, "symbolic-ref", "-q", "HEAD", ok=True) != branch:
             git(self.wt, "checkout", "-q", a.task_branch)
-        before = git(self.wt, "rev-parse", "HEAD")
-        if head != before:
-            git(self.wt, "merge", "-q", "--ff-only", head)
-        # from the last integrate, not from `before`: the orchestrator fast-forwards this worktree itself in a chain
-        moved = git(self.wt, "diff", "--name-only", f"{a.previous or a.base}..{head}").splitlines()
-        if fresh or any(p.rpartition("/")[2] in MANIFESTS for p in moved):
-            self.setup()
-        return head, merged
-
-    def check_paths(self, paths):
-        keep = json.loads(self.cfg("resolve", "--format", "json") or "{}")
-        keep = (keep.get("config") or {}).get("worktree") or {}
-        for p in paths:
-            for k in [*(keep.get("link") or []), *(keep.get("copy") or [])]:
-                if p == k.rstrip("/") or p.startswith(k.rstrip("/") + "/"):
-                    raise Agent(f"keep-out path in the diff: {p}")
-            for folder in self.a.adr:
-                if p.startswith(folder.strip("/") + "/"):
-                    raise Agent(f"an ADR folder changed: {p}")
-
-    def targets(self, paths, bars, why):
-        a = self.a
-        if bars in ("NONE", "LOCAL"):
-            return []
-        flags = {"LAST": ["--final"], "FIX": ["--fix"]}.get(a.kind, [])
-        flags += ["--critical"] if bars == "FULL" or ("DEFERRED:" in why and a.kind == "LAST") else []
-        flags += ["--scoped-only"] if "gates.full_bars is verify" in why else []
-        out = []
-        for line in (self.cfg("targets", "--ref", a.task_branch, "--paths", *paths, *flags) or "").splitlines():
-            name, _, rest = line.partition("\t")
-            cmd, _, mark = rest.partition("\t")
-            if not cmd:
+        for name, order, tip in self.merged:
+            if git(self.wt, "merge-base", "--is-ancestor", tip, "HEAD", ok=True) is not None:
                 continue
-            if mark == "advisory" and not cmd.startswith("#"):
-                raise Agent(f"advisory target {name}: its failures need the base compare")
-            out.append((name, cmd))
+            if git(self.wt, "merge-base", "--is-ancestor", "HEAD", tip, ok=True) is not None:
+                git(self.wt, "merge", "-q", "--ff-only", tip)
+                continue
+            goal = re.search(r"^## 1 Objective\s+(\S.*)$", self.order_text(name), re.M)
+            title = re.sub(r"\b(?:WO|T|ESC)-\d+\b", "", goal.group(1)).strip(" .")[:60] if goal else "an order's work"
+            r = subprocess.run(["git", "-C", str(self.wt), "merge", "-q", "--no-ff", "-m", f"Merge {title}", tip], capture_output=True, text=True,
+                               encoding="utf-8", errors="replace")
+            if r.returncode:
+                paths = git(self.wt, "diff", "--name-only", "--diff-filter=U", ok=True) or ""
+                git(self.wt, "merge", "--abort", ok=True)
+                raise Agent(f"conflict merging {name} in {', '.join(paths.split())}" if paths
+                            else f"cannot merge {name}: {((r.stderr or r.stdout).strip() or 'failed').splitlines()[-1]}")
+        self.drop_kept_out()
+        self.settle_adrs()
+        self.head = git(self.wt, "rev-parse", "HEAD")
+        return fresh
+
+    def drop_kept_out(self):
+        """A worktree.link or worktree.copy path an order committed leaves the branch again."""
+        keep = self.config.get("worktree") or {}
+        keep = [k.rstrip("/") for k in [*(keep.get("link") or []), *(keep.get("copy") or [])]]
+        paths = git(self.wt, "diff", "--name-only", "--diff-filter=d", f"{self.a.base}..HEAD").splitlines()
+        for k in dict.fromkeys(k for p in paths for k in keep if p == k or p.startswith(k + "/")):
+            if git(self.wt, "ls-tree", "--name-only", self.a.base, "--", k):
+                raise Agent(f"keep-out path in the diff, and the base tracks it: {k}")
+            git(self.wt, "rm", "-r", "-q", "--cached", "--", k)
+            self.commit("chore", f"drop {k} from the branch")
+            self.edits.append(f"DROPPED `{k}`: a worktree.link or worktree.copy path an order committed")
+
+    def settle_adrs(self):
+        a = self.a
+        if not a.docs:
+            return
+        folders = [x for f in a.adr for x in ("--adr", f)]
+        docs = lambda *args: subprocess.run([*tempo_os.split(a.docs), *args, "--repo", str(self.wt), *(["--home", a.home] if a.home else []), *folders],
+                                            capture_output=True, text=True, encoding="utf-8")
+        if a.home and Path(a.home).is_absolute() and not Path(a.home).resolve().as_posix().startswith(self.wt.as_posix() + "/"):  # LOCAL
+            for line in docs("status", "--task-dir", str(self.d)).stdout.splitlines():
+                if line.startswith("ADR-DUP") and line.count("new/") > 1:
+                    raise Agent(f"two staged ADRs share a number: {line}")
+            return
+        r = docs("adr", "settle", "--base", a.base, *[x for _, b, _ in self.merged for x in ("--order", b)],
+                 "--commit-message", fill(a.message, type="docs", summary="renumber ADR / refresh ADR index"),
+                 *[f"--commit-arg={x}" for x in a.commit_arg])
+        if r.returncode:
+            raise Agent(f"ADR numbers: {(r.stderr.strip() or 'failed').splitlines()[-1]}")
+        for line in r.stdout.splitlines():
+            m = re.match(r"RENUMBERED (.+) -> (.+?): (.*)", line)
+            if m:
+                self.edits.append(f"RENUMBERED `{m.group(1)}` -> `{m.group(2)}`: {m.group(3)}")
+            elif line.startswith("ADR-REF "):
+                self.edits.append(f"{line}: left as it is, it may mean either ADR")
+            elif line.startswith("INDEX "):
+                self.edits.append(f"{line[6:]}: regenerated")
+
+    # ---------- what runs ----------
+
+    def aimed(self, tests):
+        return aim(self.command("test_one"), tests, self.packages, lambda p: git(self.wt, "show", f"HEAD:{p}", ok=True) or "")
+
+    def order_plan(self, names):
+        """The runnable §5 lines of these orders: [(command, the tests it names, SLOW)]. The rest is named in the report."""
+        out = []
+        for name in names:
+            text = self.order_text(name)
+            for _, kind, what in ta.order_lines(text):
+                if kind == "CI":
+                    self.notes.append(f"CI: {what}")
+                elif kind == "BAD":
+                    self.notes.append(f"NOT RUN: a §5 line of {name} is not one command: {what[:120]}")
+                elif kind in ("RUN", "SLOW"):
+                    why = ta.whole_run(what, self.config, self.files)
+                    if why:
+                        self.notes.append(f"REFUSED: `{what}` ({name}): {why}")
+                    else:
+                        out.append((what, ta.tests_in(what, self.files), kind == "SLOW"))
         return out
 
-    def targeted(self, merged, paths, always, slow, files):
-        """The orders' own commands, then test-one on what they leave out."""
-        a, cmds, ci = self.a, [], []
-        for name, _, _ in merged:
-            more, lines = order_commands((self.d / f"{name.lower()}.md").read_text(encoding="utf-8"))
-            cmds += more
-            ci += lines
-        says = lambda word, c: re.search(rf"(?<![\w./-]){re.escape(word)}(?![\w-])", c)
-
-        def named(p):  # by its whole path, or from its package in a command that names the package
-            pkg = package_of(p, files)
-            if not pkg:  # a root file: the same path in a command that runs elsewhere, or names a package, is another file
-                away = r"(?:^|[\s;&(])(?:cd|pushd)\s|\s(?:-C|--filter|--prefix|--cwd|--dir)\b"
-                return any(says(p, c) and not re.search(away, c) and not any(says(q, c) for q in packages) for c in cmds + ci)
-            return any(says(p, c) or (pkg and says(pkg, c) and says(p[len(pkg) + 1:], c)) for c in cmds + ci)
-        packages = sorted({package_of(p, files) for p in files} - {""})
-        gone = lambda p: p not in files
-        want = [p for p in always]
-        for p in paths:
-            want += [] if gone(p) else [p] if is_test(p) else mirrors(p, files)
-        left = [p for p in dict.fromkeys(want) if not named(p) and (p in always or p not in slow)]
-        form = learn_form(self.cfg("cmd", "test_one"), cmds, self.wt, packages)
-        if left and not form:
-            raise Agent(f"no order's command shows how test-one takes a file, and none runs {left[0]}")
-        for p in left:
-            cmds.append(form(package_of(p, files), p))
-        for c in cmds:
-            self.run(c)
-        return ci, form, cmds
-
-    def checks(self, cmds, packages, wanted):
-        """Lint, and the typecheck or build, when the orders' commands did not run them."""
-        for names in wanted:
-            lines = [self.cfg("cmd", n) for n in names]
-            if not any(lines) or covers(lines, cmds, packages):
+    def run_tests(self, last, extra):
+        a, slow = self.a, set((self.config.get("tests") or {}).get("slow") or [])
+        final = a.kind == "LAST" and not (last and last.kind == "LAST")
+        lines = self.order_plan([n for n, _, _ in self.merged]) if a.kind != "FIX" else []
+        self.found = ta.affected(self.wt, self.since, self.head, paths=a.fix_path or None, config=self.config,
+                                 orders=[t for _, tests, _ in lines for t in tests], repro=a.repro)
+        whole = self.found if self.since == a.base and not a.fix_path else ta.affected(self.wt, a.base, self.head, config=self.config, repro=a.repro)
+        self.notes += ta.notes({**whole, "missing": self.found["missing"]})
+        want = [t["test"] for t in self.found["tests"]]
+        for cmd in last.failed if last else []:  # what was red, then only what the fix affects
+            self.run(cmd, ta.tests_in(cmd, self.files), "test" if ta.tests_in(cmd, self.files) else "check")
+        for cmd, tests, _ in lines:
+            self.run(cmd, tests, "test" if tests else "check")
+        done = {t for cmd in self.done for t in ta.tests_in(cmd, self.files) if not ta.filtered(cmd)}
+        filters = [(c, t) for c, t, _ in (lines or self.order_plan(sorted(p.stem.upper() for p in self.d.glob("wo-*.md"))))]
+        if final:
+            want += [t["test"] for t in whole["tests"] if t["test"] in slow and t["test"] not in want]
+        else:
+            for t in [t for t in want if t in slow]:
+                mine = [c for c, tests in filters if t in tests]
+                for cmd in mine:
+                    self.run(cmd, [t])
+                if mine or a.kind == "WAVE":  # whole at LAST
+                    want.remove(t)
+        related = self.command("test_related")
+        if related:  # the runner finds these itself
+            only = {t["test"] for t in self.found["tests"] if t["groups"] == ["import"]}
+            many = {s["path"] for s in self.found["skipped"]}
+            files = [p for p in self.found["paths"] if p in self.files and ta.family(p) and not ta.is_test(p) and p not in many]
+            files = [shlex.quote(p) for p in under(related, files) if p]
+            want = [t for t in want if t not in only]
+            if files:
+                self.run(fill(related, files=" ".join(files)), kind="related")
+        batches = {}
+        for t in want:
+            if t in done:
                 continue
-            if not lines[0] or "{" in lines[0]:
-                raise Agent(f"no order runs {names[0]} for every touched package")
-            self.run(lines[0])
+            one = "{tests}" in (self.command("test_one") or "")  # it takes several files
+            batches.setdefault((ta.package_of(t, self.packages), "" if one else t), []).append(t)
+        for tests in batches.values():
+            groups = [tests] if self.aimed(tests) else [[t] for t in tests]
+            for group in groups:
+                cmd = self.aimed(group) or next((c for c, named in filters if group[0] in named), None)
+                if cmd:
+                    self.run(cmd, group)
+                else:
+                    self.notes.append(f"NOT RUN: {group[0]}: commands.test_one does not take it")
+        for cmd in extra:
+            why = ta.whole_run(cmd, self.config, self.files)
+            if why:
+                self.notes.append(f"REFUSED: `{cmd}` (a saved decision): {why}")
+            else:
+                self.run(cmd, ta.tests_in(cmd, self.files), "extra")
+        if want and not [c for c in self.done if ta.tests_in(c, self.files) or c in extra] and not related:
+            raise Agent(f"no command could run an affected test: {want[0]}")
 
-    def folders(self, paths, files, form):
-        """Each touched package's one test folder, whole."""
-        for pkg in sorted({package_of(p, files) for p in paths}):
-            tests = [p for p in files if is_test(p) and package_of(p, files) == pkg]
-            if not tests:
+    def dependents(self, touched):
+        """The packages whose package file depends on a touched one."""
+        names = {n: f for n, f in ta.package_names(self.wt, self.head, self.files).items() if f in touched}
+        out = set()
+        for path, text in ta.read_at(self.wt, self.head, [f for f in self.files if posixpath.basename(f) in ta.PACKAGE_MARKERS]).items():
+            here = posixpath.dirname(path)
+            near = {posixpath.normpath(posixpath.join(here, x)) for x in re.findall(r"(\.\.?/[\w./-]+)", text)}
+            if here not in touched and (near & touched or any(re.search(rf"""^\s*["']?{re.escape(n)}["']?\s*[:@ ]""", text, re.M) for n in names)):
+                out.add(here)
+        return out
+
+    def checks(self, paths):
+        """Typecheck, the build when `bars` calls for it, and lint, unless a §5 command ran them already."""
+        code = [p for p in paths if not ta.no_code(self.config, [p])]
+        touched = {ta.package_of(p, self.packages) for p in code}
+        if not code:
+            return
+        cmds = list(self.done)
+        wanted = [("typecheck", "check")] + ([("build", "build")] if ta.build_reason(self.config, paths) else []) + [("lint", "check")]
+        for name, kind in wanted:
+            wide, scoped = self.command(name), self.command(f"{name}_scoped")
+            if not wide and not scoped or covers([scoped, wide], cmds, touched):
                 continue
-            tops = {p[len(pkg) + 1 if pkg else 0:].split("/")[0] for p in tests}
-            if len(tops) != 1 or not form or not next(iter(tops)) in ("test", "tests"):
-                raise Agent(f"no single test folder to run whole in package {pkg or '.'}")
-            self.run(form(pkg, f"{pkg}/{next(iter(tops))}" if pkg else next(iter(tops))))
+            template = wide if not scoped or (wide and "" in touched) else scoped
+            if not {"{package}", "{module}"} & set(re.findall(r"\{\w+\}", template)):
+                self.run(template, kind=kind)
+                continue
+            for pkg in sorted(touched | (self.dependents(touched - {""}) if name != "lint" else set())):
+                self.run(fill(template, package=shlex.quote(pkg or "."), module=shlex.quote(pkg or ".")), kind=kind)
+
+    def targets(self, paths, last):
+        """The scoped lines of the platform targets. At LAST a run: final or critical one gets the task's whole diff."""
+        a, late = self.a, set()
+        for t in self.config.get("targets") or []:
+            if t.get("run", "critical" if t.get("advisory") else "routine") in ("final", "critical"):
+                late.add(t.get("name"))
+        if not self.config.get("targets"):
+            return []
+        flags = (["--final"] if a.kind == "LAST" else ["--fix"] if a.kind == "FIX" else []) + (["--critical"] if a.critical else [])
+        ask = lambda p: [x.split("\t") for x in self.cfg("targets", "--ref", self.head, "--paths", *p, *flags).splitlines() if "\t" in x] if p else []
+        first = a.kind == "LAST" and not (last and last.kind == "LAST")
+        got = [x for x in ask(paths) if not (first and x[0] in late)]
+        if first and late:
+            got += [x for x in ask(git(self.wt, "diff", "--name-only", f"{a.base}..{self.head}").splitlines()) if x[0] in late]
+        return [(x[0], x[1]) for x in got]
 
     def go(self):
         a = self.a
-        head, merged = self.take_in()
-        previous = a.previous or a.base
-        whole = git(self.wt, "diff", "--name-only", f"{a.base}..{head}").splitlines()
-        self.check_paths(whole)
-        paths = (a.fix_path or git(self.wt, "diff", "--name-only", f"{previous}..{head}").splitlines()) if a.kind != "LAST" else whole
-        if not paths:
+        self.config = json.loads(self.cfg("resolve", "--format", "json"))["config"]
+        fresh = self.take_in()
+        report = self.d / "integration.md"
+        last = last_report(report.read_text(encoding="utf-8", errors="replace")) if report.exists() else None
+        if last and (git(self.wt, "merge-base", "--is-ancestor", last.head, self.head, ok=True) is None or
+                     git(self.wt, "merge-base", "--is-ancestor", a.base, last.head, ok=True) is None):
+            last = None  # a rebase left it behind: the whole task diff is new on this base
+        self.since = last.head if last else git(self.wt, "rev-parse", f"{a.base}^{{commit}}")
+        moved = git(self.wt, "diff", "--name-only", "--no-renames", f"{self.since}..{self.head}").splitlines()
+        if fresh or any(p.rpartition("/")[2] in ta.MANIFESTS for p in moved):
+            self.setup(self.wt)
+        paths = a.fix_path or moved
+        whole = git(self.wt, "diff", "--name-only", "--no-renames", f"{a.base}..{self.head}").splitlines()
+        if not whole:
             raise Agent("the diff is empty")
-        final = ["--final"] if a.kind == "LAST" or (a.kind == "FIX" and not a.full_done) else []
-        why = self.cfg("bars", "--paths", *(paths if a.kind == "FIX" else whole), *(["--critical"] if a.critical else []), *final) or ""
-        m = re.match(r"BARS: (NONE|LOCAL|NARROW|FULL)", why)
-        if not m:
-            raise Agent("the config printed no bars")
-        bars = m.group(1)
-        always, slow = (re.findall(rf"^{w}: (.+)$", why, re.M) for w in ("ALWAYS", "SLOW"))
-        targets = self.targets(paths, bars, why)
-        if a.merge_only:  # the review starts on this head; the same call without the flag runs the bars
-            names = ", ".join(n for n, c in targets if not c.startswith("#")) or "NIL"
-            print(f"INTEGRATE: MERGED  HEAD: {head}  BARS: {bars}  TARGETS: {names}")
+        self.files = set(ta.files_at(self.wt, self.head))
+        self.packages = ta.packages_in(self.files)
+        if last and last.head == self.head:  # what passed on this very commit is not run again
+            self.lines = list(last.lines)
+            self.done = {re.match(r"- (`+)(.+?)\1: exit", x).group(2): 0 for x in last.lines}
+        bars = "NONE" if ta.no_code(self.config, paths or whole) and not (last and last.failed) else "AFFECTED"
+        targets = self.targets(paths, last) if bars != "NONE" else []
+        if a.merge_only:  # the review starts on this head; the same call without the flag runs the rest
+            print(f"INTEGRATE: MERGED  HEAD: {self.head}  BARS: {bars}  TARGETS: {', '.join(n for n, c in targets if not c.startswith('#')) or 'NIL'}")
             return 0
-        files = set(git(self.wt, "ls-files").splitlines())
-        tests_only = a.kind == "FIX" and all(is_test(p) for p in paths)
-        ci = []
-        cmd = {n: self.cfg("cmd", n) for n in ("test", "build", "lint")} if bars in ("NARROW", "FULL") else {}
-        if bars == "FULL":
-            if not cmd["test"]:
-                raise Agent("FULL bars and no commands.test")
-            self.run(cmd["test"], heavy=True)
-        elif bars != "NONE":
-            if not merged and a.kind != "FIX":
-                raise Agent("no order given")
-            if not merged:
-                raise Agent("a FIX with no order: its targeted set needs the agent")
-            if bars == "NARROW" and a.kind != "WAVE" and not tests_only and self.cfg("cmd", "build_scoped"):
-                raise Agent("a scoped build needs the packages that depend on this change")
-            ci, form, cmds = self.targeted(merged, paths, always, slow, files)
-            typecheck = self.cfg("cmd", "typecheck")
-            builds = bars == "NARROW" and a.kind != "WAVE" and not tests_only and self.cfg("cmd", "build")  # then for the typecheck
-            wanted = [] if builds else [("typecheck",)] if typecheck else [("build", "build_scoped")] if bars == "NARROW" else []
-            code = [p for p in paths if not p.endswith((".md", ".png", ".jpg", ".svg"))]  # no typecheck or lint reads these
-            self.checks(cmds, {package_of(p, files) for p in code}, wanted + ([] if tests_only else [("lint", "lint_scoped")]))
-            if a.kind == "LAST":
-                self.folders(paths, files, form)
-                for extra in a.extra:
-                    self.run(extra)
-        if (bars == "FULL" or (bars == "NARROW" and a.kind != "WAVE")) and not tests_only:
-            for name in ("build", "lint") if bars == "FULL" else ("build",):
-                if cmd[name]:
-                    self.run(cmd[name], heavy=name == "build")
-        notes = []
-        for name, line in targets if not tests_only else []:
-            if line.startswith("#"):
-                notes.append(f"- {name}: {line}")
-            else:
-                self.run(line, heavy=True)
-        if git(self.wt, "rev-parse", "HEAD") != head or git(self.wt, "status", "--porcelain", "--untracked-files=no"):
+        self.order_files, before = {}, []
+        for name, _, tip in self.merged:
+            self.order_files[name] = set(git(self.wt, "log", "--no-merges", "--format=", "--name-only", "--no-renames", f"{a.base}..{tip}", *before).splitlines())
+            before.append(f"^{tip}")
+        try:
+            if bars != "NONE":
+                self.run_tests(last, a.extra if a.kind == "LAST" else [])
+                self.checks(paths)
+                for name, line in targets:
+                    if line.startswith("#"):
+                        self.notes.append(f"{name}: {line}")
+                    else:
+                        self.run(line, ta.tests_in(line, self.files), "target")
+        finally:
+            self.drop_base_tree()
+        if git(self.wt, "rev-parse", "HEAD") != self.head or git(self.wt, "status", "--porcelain", "--untracked-files=no"):
             raise Agent("a command changed the tree")
-        if bars != "NONE" and not self.runs:
+        if bars != "NONE" and not self.lines:
             raise Agent("no command ran on a code diff")
-        packages = ", ".join(sorted({package_of(p, files) or "." for p in paths}))
-        return self.report(head, merged, bars, why.splitlines()[0], packages, notes + [f"- CI: {x}" for x in ci])
+        if last:
+            ran = " ".join(self.done)
+            self.notes += [n for n in last.notes if not (n.startswith("NOT RUN: ") and n[9:].split(": ")[0].strip("`") in ran)]
+        return self.report(bars, sorted({ta.package_of(p, self.packages) or "." for p in paths or whole}))
 
-    def report(self, head, merged, bars, why, packages, notes):
+    def report(self, bars, packages):
         a = self.a
-        label = {"NONE": why.partition("WHY: ")[2], "LOCAL": packages, "NARROW": packages, "FULL": packages}[bars]
-        kind = " (fix: targeted)" if a.kind == "FIX" and bars in ("LOCAL", "NARROW") else " + whole packages" if a.kind == "LAST" and bars == "LOCAL" else ""
-        orders = ", ".join(f"report-{n.partition('-')[2]}.md" for n, _, _ in merged) or "NIL"
+        self.notes = list(dict.fromkeys(self.notes))
+        orders = ", ".join(f"report-{n.partition('-')[2]}.md" for n, _, _ in self.merged) or "NIL"
+        result = "FAIL" if self.returned else "PASS"
+        what = "NONE: no code paths (docs only)" if bars == "NONE" else f"AFFECTED ({a.kind}): {', '.join(packages)}"
         L = [f"# Integration Report: {self.d.name}", f"Inputs: {orders} · Issued by: tempo_integrate.py", "",
-             "## 1 Branch", f"- Integration branch: {a.task_branch}", f"- Base: {a.base_branch} at {a.base}", "",
-             "## 2 Merged orders", *([f"- {n}: {b} merged at {tip}" for n, b, tip in merged] or ["- NIL"]), "",
-             "## 3 Conflicts", "- NIL", "",
-             "## 4 Verification", f"- Bars: {bars}{kind}: {label}"]
-        L += [f"- `{c}`: exit 0, run {i}, {t}" for c, i, t in self.runs] or ["- NIL: no command runs on a diff with no code"]
-        L += [*notes, "", "## 5 Result", "PASS", "", "## 6 Returned to build", "- NIL"]
+             "## 1 Branch", f"- Integration branch: {a.task_branch}", f"- Base: {a.base_branch} at {a.base}", f"- Tested since: {self.since}", "",
+             "## 2 Merged orders", *([f"- {n}: {b} merged at {tip}" for n, b, tip in self.merged] or ["- NIL"]), "",
+             "## 3 Conflicts", *([f"- {x}" for x in self.edits] or ["- NIL"]), "",
+             "## 4 Verification", f"- Bars: {what}"]
+        L += self.lines or ["- NIL: no command runs on a diff with no code"]
+        L += [f"- {n}" for n in self.notes]
+        L += ["", "## 5 Result", result, "", "## 6 Returned to build", *([f"- {o}: {t}: {why} (run {i})" for o, t, why, i in self.returned] or ["- NIL"])]
         out = self.d / "integration.md"
         if bars == "NONE" and a.kind == "FIX":
             taken = [int(m.group(1)) for p in self.d.glob("integration-docs-*.md") if (m := re.search(r"-(\d+)\.md$", p.name))]
@@ -409,8 +587,9 @@ class Integrate:
         if r.returncode:  # never leave a report the checker refuses, nor lose the one before it
             out.unlink() if old is None else out.write_text(old, encoding="utf-8")
             raise Agent(f"the report failed its check: {(r.stdout.strip() or r.stderr.strip()).splitlines()[0]}")
-        print(f"INTEGRATE: DONE  REPORT: {out}\nRESULT: PASS  HEAD: {head}  BARS: {bars}")
-        return 0
+        print(f"INTEGRATE: DONE  REPORT: {out}\nRESULT: {result}  HEAD: {self.head}  BARS: {bars}")
+        print("".join([f"RETURNED: {o} ({t})\n" for o, t, _, _ in self.returned] + [f"NOTE: {n}\n" for n in self.notes]), end="")
+        return 1 if self.returned else 0
 
 
 def main(argv=None):
@@ -424,11 +603,12 @@ def _main(argv):
         p.add_argument(name, required=True)
     p.add_argument("--kind", required=True, choices=["WAVE", "LAST", "FIX"])
     p.add_argument("--start")
-    p.add_argument("--previous")
-    for name in ("--fix-path", "--order", "--adr", "--extra"):
+    for name in ("--fix-path", "--order", "--adr", "--extra", "--repro", "--commit-arg"):
         p.add_argument(name, action="append", default=[])
+    p.add_argument("--docs")
+    p.add_argument("--home")
+    p.add_argument("--message", default="{type}: {summary}")
     p.add_argument("--critical", action="store_true")
-    p.add_argument("--full-done", action="store_true")
     p.add_argument("--merge-only", action="store_true")
     a = p.parse_args(argv)
     if any(not re.fullmatch(r"WO-\d+=\S+", x) for x in a.order):
@@ -438,7 +618,7 @@ def _main(argv):
     tempo_state.read(a.dir)  # is_task is true for a folder that is not imported: reading it ends the command
     try:
         return Integrate(a).go()
-    except Agent as e:
+    except (Agent, ta.Fail) as e:
         print(f"INTEGRATE: AGENT | {e}")
         return 3
 

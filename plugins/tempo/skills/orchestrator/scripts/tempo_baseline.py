@@ -1,14 +1,15 @@
 #!/usr/bin/env python3
-"""TEMPO baseline: which platform-target tests already fail on the base commit.
+"""TEMPO baseline: which tests already fail on the base commit.
 
-A target that is red on the base branch (config `advisory: true`) only blocks on
-failures the base does not have. The integrator runs the target's scoped tests on
-the base commit once, records the failures here, and every later task on the same
-base commit reuses them. Comparison is by name, done by this script, not by hand.
+A failure the base branch has too does not stop a task. tempo_integrate.py runs a failing test (or a red platform
+target, typecheck, lint or build) once on the base commit, records what fails there, and every later task on the same
+base commit reuses it. The comparison is by name, done by this script, not by hand. failed_names reads the names of
+the failing tests from a run's log, problems the error lines of a check.
 
 Cache: <repo>/.tempo/baselines/<base commit, 12 chars>/<target>.tsv
   ran<TAB><test file>                 a test file run on the base
   fail<TAB><test file><TAB><test name>  a failure on the base ("*" as the name: the file failed to load)
+tempo_integrate.py keeps its own in tests.tsv, with the command in place of the test file for a check.
 
 Failure lists (--failures, --head) are text files with one failure per line:
   <test file><TAB><test name>       (or just <test file> when the whole file failed or did not load)
@@ -21,6 +22,7 @@ Usage: tempo_baseline.py <command> [args]
 Exit 0 ok, 1 new failures (compare) or error.
 """
 import argparse
+import re
 import sys
 from pathlib import Path
 
@@ -53,6 +55,62 @@ def read_failures(path):
     return out
 
 
+def cache_path(repo, base, target):
+    d = Path(repo).resolve() / ".tempo" / "baselines" / base[:12]
+    d.mkdir(parents=True, exist_ok=True)
+    return d / f"{target}.tsv"
+
+
+def record(cache, tests, failures):
+    """Add a base run of these files and its failures {(file, name)}. Returns (files added, failures added)."""
+    ran, fails = read_cache(cache)
+    fresh, new = [t for t in dict.fromkeys(tests) if t not in ran], sorted(set(failures) - fails)
+    lines = [f"ran\t{t}" for t in fresh] + [f"fail\t{f}\t{n}" for f, n in new]
+    if lines:
+        with open(cache, "a", encoding="utf-8") as fh:
+            fh.write("\n".join(lines) + "\n")
+    return len(fresh), len(new)
+
+
+ANSI = re.compile(r"\x1b\[[0-9;?]*[A-Za-z]")
+NAMES = [re.compile(rx) for rx in (
+    r"(?:FAILED|ERROR) (\S+\.py(?:::.+?)?)(?: - .*)?",               # pytest
+    r"(?:FAIL|ERROR): (\S+ \([\w.]+\))",                            # unittest
+    r"\d+:\d+ \+\d+(?: ~\d+)?(?: -\d+)?: (.+) \[E\]",               # flutter, dart
+    r"\s*● (.+ › .+)", r"\s*(?:FAIL|×|✗|✖)\s+(.+?)(?:\s+\d+ ?m?s)?",  # jest, vitest
+    r"\s*--- FAIL: (\S+)(?: \(.*\))?",                              # go
+    r"\s+\d+\) (.+)", r"not ok \d+ (?:- )?(.+)",                    # mocha, TAP
+    r"\[ERROR\]\s+([A-Z][\w$.]*[.#:]\w+)(?::\d+)?\b.*", r"(\S.* > .+) FAILED",  # Maven, Gradle
+    r"test (\S+) \.\.\. FAILED")]                                  # cargo
+
+
+def tidy(name):
+    """The same name in two trees: no folder before a file name, no time, no tab."""
+    name = re.sub(r"(?:[A-Za-z]:)?[\w.@~+-]*[/\\](?:[^\s/\\]+[/\\])*", "", name)
+    return re.sub(r"\s+", " ", re.sub(r"\(?\b\d+(?:\.\d+)? ?m?s\b\)?", "", name)).strip()
+
+
+def failed_names(text):
+    """The names of the failing tests a run's log gives, for the common runners; empty when it names none."""
+    out = set()
+    for line in text.splitlines():
+        line = ANSI.sub("", line).split("\r")[-1].rstrip()
+        m = next((m for rx in NAMES if (m := rx.fullmatch(line))), None)
+        if m and tidy(m.group(1)):
+            out.add(tidy(m.group(1)))
+    return out
+
+
+def problems(text, root=""):
+    """The error lines of a check (typecheck, lint, build), with no line numbers, so two trees can be compared."""
+    out = set()
+    for line in text.splitlines():
+        line = ANSI.sub("", line).split("\r")[-1].replace(str(root), "") if root else ANSI.sub("", line).split("\r")[-1]
+        if re.search(r"error|warning|fail|✗|✘|✖", line, re.I):
+            out.add(re.sub(r"\s+", " ", re.sub(r"\d+", "#", line)).strip())
+    return out
+
+
 def main(argv=None):
     p = argparse.ArgumentParser(prog="tempo_baseline.py", description="TEMPO platform-target baselines")
     sp = p.add_subparsers(dest="cmd", required=True)
@@ -63,9 +121,7 @@ def main(argv=None):
     a = p.parse_args(argv)
 
     if a.cmd == "path":
-        d = Path(a.repo).resolve() / ".tempo" / "baselines" / a.base[:12]
-        d.mkdir(parents=True, exist_ok=True)
-        print(d / f"{a.target}.tsv"); return 0
+        print(cache_path(a.repo, a.base, a.target)); return 0
 
     ran, fails = read_cache(a.cache)
     if a.cmd == "missing":
@@ -75,13 +131,8 @@ def main(argv=None):
         return 0
 
     if a.cmd == "record":
-        new = read_failures(a.failures)
-        lines = [f"ran\t{t}" for t in a.tests if t not in ran]
-        lines += [f"fail\t{f}\t{n}" for f, n in sorted(new) if (f, n) not in fails]
-        if lines:
-            with open(a.cache, "a", encoding="utf-8") as fh:
-                fh.write("\n".join(lines) + "\n")
-        print(f"BASELINE: {a.cache}  RAN: +{len([x for x in a.tests if x not in ran])}  FAILURES: +{len(lines) - len([x for x in a.tests if x not in ran])}")
+        files, failures = record(a.cache, a.tests, read_failures(a.failures))
+        print(f"BASELINE: {a.cache}  RAN: +{files}  FAILURES: +{failures}")
         return 0
 
     if a.cmd == "compare":

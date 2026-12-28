@@ -595,6 +595,33 @@ class Adr(Repo):
         text = (self.repo / "docs/adr/index.md").read_text(encoding="utf-8")
         self.assertTrue(text.startswith("# Our ADRs\n\n<!-- tempo-docs:adr-index -->"))
 
+    def test_settle_gives_way_to_the_base_and_keeps_the_first_of_two_new_ones(self):
+        self.write("docs/adr/0001-a.md", "# ADR-0001: A\nStatus: Accepted\n")
+        self.lines("adr", "index")
+        self.git("add", "-A"), self.git("commit", "-qm", "start")
+        self.git("checkout", "-qb", "base2")
+        self.write("docs/adr/0002-taken.md", "# ADR-0002: Taken\nStatus: Accepted\n")
+        self.git("add", "-A"), self.git("commit", "-qm", "the base's 2")
+        self.git("checkout", "-qb", "wo-1")
+        self.write("docs/adr/0002-mine.md", "# ADR-0002: Mine\nStatus: Accepted\n")
+        self.write("docs/adr/0003-first.md", "# ADR-0003: First\nStatus: Accepted\n")
+        self.write("src/a.py", "# ADR-0002, see 0002-mine.md; ADR-0003\n")
+        self.git("add", "-A"), self.git("commit", "-qm", "one")
+        self.git("checkout", "-qb", "wo-2")
+        self.write("docs/adr/0003-second.md", "# ADR-0003: Second\nStatus: Accepted\n")
+        self.write("src/b.py", "# ADR-0003\n")
+        self.git("add", "-A"), self.git("commit", "-qm", "two")
+        out = self.lines("adr", "settle", "--base", "base2", "--order", "wo-1", "--order", "wo-2")
+        self.assertEqual(out[:4], ["RENUMBERED docs/adr/0002-mine.md -> docs/adr/0004-mine.md: the base took 0002",
+                                   "RENUMBERED docs/adr/0003-second.md -> docs/adr/0005-second.md: both new in this task, kept the one added first",
+                                   "INDEX docs/adr/index.md", "ADR-REF src/a.py:1 ADR-0003"])
+        self.assertEqual(self.read("src/a.py"), "# ADR-0004, see 0004-mine.md; ADR-0003\n")
+        self.assertEqual(self.read("src/b.py"), "# ADR-0005\n")
+        self.assertTrue(self.read("docs/adr/0005-second.md").startswith("# ADR-0005: Second"))
+        self.assertIn("(0005-second.md)", self.read("docs/adr/index.md"))
+        self.assertEqual(self.git("status", "--porcelain"), "")
+        self.assertEqual(self.lines("adr", "settle", "--base", "base2")[-1], "ADR-SETTLE: 0 COMMIT NIL")  # twice is once
+
     def test_index_check_writes_nothing(self):
         self.write("docs/adr/0001-a.md", "# ADR-0001: A\nStatus: Accepted\n")
         idx = (self.repo / "docs/adr/index.md").resolve()

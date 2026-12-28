@@ -40,37 +40,29 @@ Commands:
                                          The task branch follows the repo's convention (config, else the
                                          prefixes of its remote branches, else {type}/{ticket}); tempo/ names
                                          are local work branches only and never name the task branch
-  cmd     NAME [--var k=v ...]           print one command as a shell line, env exported first. Under
-                                         gates.full_bars: ci, test_one prints commands.test_local when it is set
+  cmd     NAME [--var k=v ...]           print one command as a shell line, env exported first. test_one prints
+                                         commands.test_local when it is set
   qa      [--paths P ...]                print, as JSON, the qa.surfaces QA starts for the changed paths (and
                                          the earlier surfaces they need) in start order, env exported, plus
                                          accounts and seed, and qa.limitations when set. No surfaces:
                                          commands.run_app as one `app` surface; neither and qa.live true:
                                          NIL and exit 1
-  targets [--paths P ...] [--ref REF] [--full] [--critical] [--final] [--fix] [--scoped-only] [--verify]
-                                         print the platform test runs for the changed paths: scoped to the
-                                         tests those paths touch or mirror when a target has scoped_command.
-                                         Targets with run: critical (advisory targets by default) print only
-                                         with --critical or --full; run: final also with --final (the integrate
-                                         after the last wave). --fix (a fix round): as --final, but a run:
-                                         final target with no scoped_command prints `# DEFERRED whole suite`
-                                         (it ran whole at the final integrate) unless --critical or --full.
-                                         --scoped-only: a target that would print its whole command prints
-                                         `# DEFERRED whole suite` instead.
-                                         Under gates.full_bars: ci a target prints `# DEFERRED to CI` (its
-                                         command with --verify); a run: ci target never prints
-  bars    [--paths P ...] [--critical] [--final]
-                                         print the bars an integrate runs: BARS: FULL|NARROW and why. NONE, and
-                                         nothing more, when every path is docs, images or LICENSE (plus
-                                         gates.no_code_paths and the docs home's .acks.json) and none is in
-                                         gates.full_paths. With
-                                         gates.full_bars: verify it is NARROW, plus a DEFERRED: line when the
-                                         change would have run the whole suite. With gates.full_bars: ci it is
-                                         LOCAL plus a DEFERRED: ci line. Then one ALWAYS: line per
-                                         tests.always file and one SLOW: line per tests.slow file the paths
-                                         touch or mirror. --final: an integrate FULL may run at (the final
-                                         one, or a fix round while FULL never ran); it decides FULL only: a
-                                         NARROW or LOCAL fix round runs no whole folder
+  targets [--paths P ...] [--ref REF] [--critical] [--final] [--fix] [--full] [--verify]
+                                         print the platform test runs for the changed paths, scoped to the tests
+                                         that match them by name or (with --ref, a commit) directly import them. A
+                                         target with no scoped_command prints `# DEFERRED whole suite`: only
+                                         /tempo:verify runs one (--verify). Targets with run: critical (advisory
+                                         targets by default) print only with --critical or --full; run: final also
+                                         with --final (the integrate after the last wave) or --fix (a fix round); a
+                                         run: ci target never prints
+  bars    [--paths P ...]                what an integrate of these paths runs. BARS: NONE, and nothing more, when
+                                         every path is docs, images or LICENSE (plus gates.no_code_paths and the docs
+                                         home's .acks.json) and none is in gates.full_paths. Else BARS: AFFECTED: the
+                                         affected tests (tempo_affected.py), typecheck and lint; a BUILD: <why> line
+                                         when the build runs too (no commands.typecheck, or a lockfile, toolchain or
+                                         build file changed: gates.full_paths); then one ALWAYS: line per tests.always
+                                         file, one WHEN: line per test file of a tests.when entry whose paths match, and
+                                         one SLOW: line per tests.slow file the paths touch or mirror
   dupes   --ticket KEY --branch B ...    list open PRs and remote branches that already carry the ticket
                                          (DUPE: pr|branch <ref> <url>), other than the task's own branches
                                          and branches whose PRs all merged or closed; exit 3 when any. WARN and exit 0 when gh or the remote cannot answer
@@ -238,6 +230,12 @@ if not hasattr(jsonschema, "Draft202012Validator"):  # pragma: no cover
     sys.exit(2)
 
 HERE = Path(__file__).resolve().parent
+sys.path.insert(0, str(HERE.parents[1] / "orchestrator" / "scripts"))
+from tempo_affected import (  # noqa: E402  the one lookup of the tests a change affects, and its path rules
+    IMPORT_LIMIT, PACKAGE_MARKERS, TEST_GLOBS, build_reason, by_name, fnmatch_path, importers, is_test, matches as _matches, no_code as no_code_change,
+    package_of, packages_in)
+import tempo_affected  # noqa: E402
+
 CONFIG_DIR = HERE.parent
 SCHEMA_PATH = CONFIG_DIR / "schema" / "tempo-config.schema.json"
 DEFAULTS_PATH = CONFIG_DIR / "defaults.yaml"
@@ -2269,19 +2267,6 @@ def _walk_docs(base):
                 yield Path(dirpath) / f
 
 
-def _matches(rel, pattern, anchored=False):
-    """An exclude. anchored (a block whose root is not the repo): the glob matches the whole root-relative path;
-    else it also matches the path's tail (Path.match)."""
-    if pattern.startswith("re:"):
-        return re.search(pattern[3:], rel) is not None
-    return (not anchored and Path(rel).match(pattern)) or fnmatch_path(rel, pattern)
-
-
-def fnmatch_path(rel, pattern):
-    import fnmatch
-    return fnmatch.fnmatch(rel, pattern) or fnmatch.fnmatch(rel, pattern.rstrip("/") + "/*")
-
-
 def expand_docs(docs, repo=None, ref=None):
     """Return doc files as absolute paths, index files first, without duplicates. A block's excludes match its own
     paths' files on the root-relative path or its tail. With repo, every doc file under docs.home and the ADR folders
@@ -2765,35 +2750,9 @@ def link_gaps(repo, cfg):
 
 # ---------- platform targets ----------
 
-TEST_GLOBS = ["*_test.*", "*.test.*", "*.spec.*", "test_*.py", "*Test.java", "*Test.kt"]  # files a runner runs
-PACKAGE_MARKERS = ["pubspec.yaml", "package.json", "go.mod", "Cargo.toml", "pyproject.toml", "pom.xml", "build.gradle", "build.gradle.kts"]
-
-
-def full_bars(cfg):
-    return (cfg.get("gates") or {}).get("full_bars")
-
-
-# Paths no build, lint or test reads: a diff made only of these runs BARS: NONE. gates.no_code_paths adds to it.
-# Under docs/ only text and images: a docs site's config, components and .mdx pages are code.
-NO_CODE_PATHS = ["*.md", "docs/*.rst", "docs/*.txt", "docs/*.adoc", "*.png", "*.jpg", "*.jpeg", "*.gif", "*.svg", "*.webp", "*.ico", "LICENSE", "LICENSE.*"]
-
-
-def no_code_change(cfg, paths):
-    """True when paths is not empty and every path is outside code: in the no-code set and in no gates.full_paths glob."""
-    gates = cfg.get("gates") or {}
-    home = (cfg.get("docs") or {}).get("home") if isinstance(cfg.get("docs"), dict) else None
-    pats = NO_CODE_PATHS + list(gates.get("no_code_paths") or []) + ([f"{home}/.acks.json"] if home else [])
-    full = gates.get("full_paths") or []
-    return bool(paths) and all(any(_matches(f, p) for p in pats) and not any(_matches(f, p) for p in full)
-                               for f in paths)
-
-
 def ci_gaps(cfg):
-    """Settings that make the local tier or CI-WAIT a trap."""
+    """Settings that make CI-WAIT a trap."""
     out, rounds = [], (cfg.get("limits") or {}).get("ci_rounds") or 0
-    if full_bars(cfg) == "ci" and not rounds:
-        out.append("gates.full_bars is ci but limits.ci_rounds is 0: nothing waits for the CI that now runs the "
-                   "whole suites; set limits.ci_rounds (3 is a start)")
     if rounds and (cfg.get("pr") or {}).get("draft"):
         out.append("limits.ci_rounds waits for the PR to merge, and a draft PR never merges; set pr.draft: false")
     if rounds and (cfg.get("pr") or {}).get("tool") == "none":
@@ -2809,12 +2768,15 @@ def ci_gaps(cfg):
     return out
 
 
-def later_keys(cfg):
-    """The settings of the next version that are set: this one checks their shape and does nothing with them."""
-    named = [f"{block}.{key}" for block, key in (("commands", "test_related"), ("tests", "when"), ("gates", "fast_lane"))
-             if (cfg.get(block) or {}).get(key)]
-    return [f"NOTE: {', '.join(named)}: for the next version of TEMPO; this one does not use "
-            f"{'it' if len(named) == 1 else 'them'}"] if named else []
+def setting_notes(cfg):
+    """NOTE: lines of `check`: settings TEMPO no longer reads, and those only a later version reads."""
+    out = []
+    if (cfg.get("gates") or {}).get("full_bars") is not None:
+        out.append("NOTE: gates.full_bars is not used any more: a task runs only the tests its change affects, and /tempo:verify "
+                   "runs the whole suite. Remove it when it suits you; a target only CI should run takes run: ci")
+    if (cfg.get("gates") or {}).get("fast_lane"):
+        out.append("NOTE: gates.fast_lane: for the next version of TEMPO; this one does not use it")
+    return out
 
 
 def tracked_files(repo, ref=None):
@@ -2825,62 +2787,38 @@ def tracked_files(repo, ref=None):
     return out.stdout.splitlines()
 
 
-def is_test(rel, globs):
-    name = rel.rsplit("/", 1)[-1]
-    return any(_matches(rel, g) or (("/" not in g) and fnmatch_path(name, g)) for g in globs)
-
-
-def package_of(rel, packages):
-    """The deepest package directory holding rel ('' for the repo root)."""
-    best = None
-    for pkg in packages:
-        if pkg == "" or rel.startswith(pkg + "/"):
-            if best is None or len(pkg) > len(best):
-                best = pkg
-    return best
-
-
-def scoped_runs(tg, changed, files):
-    """Group the tests a target should run by package. Changed test files run as they are;
-    a changed source file runs the tests whose name mirrors it (foo.dart -> foo_test.dart), and the
-    split files of that test (foo_<area>_test.dart) unless foo_<area> is a source file of its own."""
+def scoped_runs(tg, changed, files, repo=None, ref=None):
+    """Group the tests a target should run by package: the changed test files, and the tests that match a changed file
+    by name or, with ref (a commit), directly import it. Returns (runs, files with no test, {file: importing tests} over
+    the limit)."""
     globs = tg.get("test_globs") or TEST_GLOBS
-    markers = tg.get("package_markers") or PACKAGE_MARKERS
-    packages = {f.rsplit("/", 1)[0] if "/" in f else "" for f in files if f.rsplit("/", 1)[-1] in markers}
-    present = set(files)
-    tests_by_stem, source_stems = {}, set()
+    packages, present = packages_in(files, tg.get("package_markers")), set(files)
+    tests, sources = {}, {}
     for f in files:
-        stem = f.rsplit("/", 1)[-1].split(".", 1)[0]
-        if is_test(f, globs):
-            tests_by_stem.setdefault(stem, []).append(f)
-        else:
-            source_stems.add((package_of(f, packages), stem))
-    picked, unmapped = {}, []
+        kind = tests if is_test(f, globs) else sources
+        kind.setdefault(package_of(f, packages), {}).setdefault(f.rsplit("/", 1)[-1].split(".", 1)[0], []).append(f)
+    code = [f for f in changed if not is_test(f, globs)]
+    found = importers(repo, ref, code, files, packages, globs) if repo and ref else {}
+    picked, unmapped, many = {}, [], {}
     for rel in changed:
-        pkg = package_of(rel, packages)
         if is_test(rel, globs):
-            if rel in present:
-                picked.setdefault(pkg, set()).add(rel)
-            continue
-        if re.search(r"(^|/)(test|tests|__tests__|spec|integration_test)/", rel):
-            unmapped.append(rel)  # a helper or fixture many tests load: no single test mirrors it
-            continue
-        stem = rel.rsplit("/", 1)[-1].split(".", 1)[0]
-        mirrors = [t for c in (f"{stem}_test", f"test_{stem}", stem) for t in tests_by_stem.get(c, [])
-                   if package_of(t, packages) == pkg and t != rel]
-        mirrors += [t for c, ts in tests_by_stem.items()
-                    if c.startswith(f"{stem}_") and c.endswith("_test") and len(c) > len(stem) + 5
-                    and (pkg, c[:-5]) not in source_stems
-                    for t in ts if package_of(t, packages) == pkg]
-        if mirrors:
-            picked.setdefault(pkg, set()).update(mirrors)
+            hits = [rel] if rel in present else []
         else:
-            unmapped.append(rel)
+            hits = by_name(rel, tests, sources, packages)
+            use = sorted(found.get(rel) or ())
+            if len(use) > IMPORT_LIMIT:
+                many[rel] = len(use)
+            else:
+                hits = [*hits, *use]
+            if not hits and rel not in many:
+                unmapped.append(rel)
+        for t in hits:
+            picked.setdefault(package_of(t, packages), set()).add(t)
     runs = []
-    for pkg in sorted(picked, key=lambda x: x or ""):
+    for pkg in sorted(picked):
         cut = len(pkg) + 1 if pkg else 0
         runs.append((pkg, sorted(t[cut:] for t in picked[pkg])))
-    return runs, unmapped
+    return runs, unmapped, many
 
 
 # ---------- legacy migration ----------
@@ -2959,7 +2897,8 @@ def schema_keys():
         n = node(n)
         if "properties" in n:
             for k, v in n["properties"].items():
-                yield from walk(v, path + [k])
+                if not v.get("deprecated"):  # accepted in an old file, and no setting any more
+                    yield from walk(v, path + [k])
         else:
             yield ".".join(path)
 
@@ -3192,14 +3131,15 @@ def main(argv=None):
     q = add("qa"); q.add_argument("--paths", nargs="*", help="changed files: only the surfaces they touch, and what those need")
     t = add("targets"); t.add_argument("--paths", nargs="*")
     t.add_argument("--ref", help="find test files in this commit (default: the files git tracks in the checkout)")
-    t.add_argument("--full", action="store_true", help="print each target's full command, never the scoped one")
+    t.add_argument("--full", action="store_true", help="every target but run: ci; a whole command prints only with --verify")
     t.add_argument("--critical", action="store_true", help="include the targets that run for critical changes only")
     t.add_argument("--final", action="store_true", help="include run: final targets (the integrate after the last wave)")
-    t.add_argument("--fix", action="store_true", help="a fix round: run: final targets print scoped runs only; whole ones ran at the final integrate")
-    t.add_argument("--scoped-only", action="store_true", help="never print a whole command: a `# DEFERRED whole suite` line instead")
-    t.add_argument("--verify", action="store_true", help="/tempo:verify only: print whole commands even under gates.full_bars: verify")
-    bs = add("bars"); bs.add_argument("--paths", nargs="*", default=[]); bs.add_argument("--critical", action="store_true")
-    bs.add_argument("--final", action="store_true", help="the final integrate, the one FULL bars run at (at most once per task)")
+    t.add_argument("--fix", action="store_true", help="a fix round: run: final targets print too")
+    t.add_argument("--scoped-only", action="store_true", help=argparse.SUPPRESS)  # always so now; an older caller passes it
+    t.add_argument("--verify", action="store_true", help="/tempo:verify only: print whole commands")
+    bs = add("bars"); bs.add_argument("--paths", nargs="*", default=[])
+    for flag in ("--critical", "--final"):  # they once chose the whole suite; an older caller may pass them
+        bs.add_argument(flag, action="store_true", help=argparse.SUPPRESS)
     s = add("setup"); s.add_argument("--worktree", required=True)
     add("exclude")
     td = add("teardown"); td.add_argument("--worktree", required=True)
@@ -3284,7 +3224,7 @@ def main(argv=None):
                 print("WARN: " + moved)
             for w in info["_notify_warns"]:  # already carry their WARN: prefix
                 print(w)
-            print("".join(n + "\n" for n in later_keys(cfg)) + "PASS: " + ", ".join(info["files"])); return 0
+            print("".join(n + "\n" for n in setting_notes(cfg)) + "PASS: " + ", ".join(info["files"])); return 0
 
         if a.cmd == "tickets":
             why = tickets_usage(a)
@@ -3429,8 +3369,8 @@ def main(argv=None):
         if a.cmd == "cmd":
             commands = cfg.get("commands") or {}
             command = commands.get(a.name)
-            if a.name == "test_one" and full_bars(cfg) == "ci" and commands.get("test_local"):
-                command = commands["test_local"]  # the local tier: what CI runs is not run here
+            if a.name == "test_one" and commands.get("test_local"):
+                command = commands["test_local"]  # what only CI can run is not run here
             if command is None:
                 print(f"NIL: command '{a.name}' is not set", file=sys.stderr); return 1
             vals = dict(v.split("=", 1) for v in a.var)
@@ -3471,63 +3411,49 @@ def main(argv=None):
                     continue
                 tail = "\tadvisory" if tg.get("advisory") else ""
                 full = f"{tg['name']}\t{env_prefix(cfg.get('env'))}{tg['command']}{tail}"
-                fix_once = a.fix and run == "final" and not (a.critical or a.full)  # its whole run was the final integrate's
-                if a.scoped_only or fix_once or (full_bars(cfg) == "verify" and not a.verify):
+                if not a.verify:  # no step of a task runs a whole suite
                     full = f"{tg['name']}\t# DEFERRED whole suite{tail}"
-                if full_bars(cfg) == "ci" and not a.verify:
-                    full = f"{tg['name']}\t# DEFERRED to CI{tail}"  # not even scoped: the PR's CI runs it
                 if a.paths is None:
                     print(full); continue
                 hit = [f for f in a.paths if any(_matches(f, pat) for pat in tg["paths"])]
                 if not hit:
                     continue
-                if full_bars(cfg) == "ci" and not a.verify:
-                    print(full); continue
                 if a.full or not tg.get("scoped_command"):
                     print(full); continue
                 if files is None:
                     files = tracked_files(info["repo"] or a.repo, a.ref)
-                runs, unmapped = scoped_runs(tg, hit, files)
+                try:
+                    runs, unmapped, many = scoped_runs(tg, hit, files, info["repo"] or a.repo, a.ref)
+                except tempo_affected.Fail as e:
+                    raise ConfigError(str(e))
                 for pkg, tests in runs:
                     cmd = fill(tg["scoped_command"], {"package": pkg or ".", "tests": " ".join(shlex.quote(t) for t in tests)})
                     print(f"{tg['name']}\t{env_prefix(cfg.get('env'))}{cmd}{tail}")
+                for f, n in many.items():
+                    print(f"{tg['name']}\t# SKIPPED {n} test files that import {f}{tail}")
                 if unmapped:
                     print(f"{tg['name']}\t# NO-TESTS for {len(unmapped)} changed file(s): {' '.join(unmapped[:10])}"
                           f"{' ...' if len(unmapped) > 10 else ''}{tail}")
             return 0
 
         if a.cmd == "bars":
-            gates = cfg.get("gates") or {}
-            hit = [f for f in a.paths if any(_matches(f, pat) for pat in gates.get("full_paths") or [])]
-            if no_code_change(cfg, a.paths):  # nothing a build, lint or test reads: whatever the gate or critical flag
+            if no_code_change(cfg, a.paths):  # nothing a build, lint or test reads
                 print("BARS: NONE  WHY: no code paths (docs only)")
                 return 0
-            if gates.get("full_bars") == "ci":  # the local tier: whole suites, build and targets run in the PR's CI
-                print("BARS: LOCAL  WHY: gates.full_bars is ci")
-                print("DEFERRED: ci" + (" (critical change)" if a.critical else ""))
-            elif gates.get("full_bars") == "verify":  # the whole suite never runs inside the task
-                print("BARS: NARROW  WHY: gates.full_bars is verify")
-                if a.critical:
-                    print("DEFERRED: critical change")
-                elif hit:
-                    print(f"DEFERRED: gates.full_paths matches {' '.join(hit[:5])}")
-            else:
-                why = ("gates.full_bars is integrate" if gates.get("full_bars") == "integrate" else
-                       "critical change" if a.critical else
-                       f"gates.full_paths matches {' '.join(hit[:5])}" if hit else None)
-                if why and a.final:
-                    print(f"BARS: FULL  WHY: {why}")
-                elif why:  # FULL runs once per task, at the final integrate
-                    print(f"BARS: NARROW  WHY: {why}; FULL runs at the final integrate (--final)")
-                else:
-                    print("BARS: NARROW  WHY: routine change")
+            print("BARS: AFFECTED  WHY: code changed")
+            why = build_reason(cfg, a.paths)
+            if why:
+                print(f"BUILD: {why}")
             tests = cfg.get("tests") or {}
             for f in tests.get("always") or []:
                 print(f"ALWAYS: {f}")
+            for f in dict.fromkeys(f for e in tests.get("when") or [] if any(_matches(p, g) for p in a.paths for g in e["paths"])
+                                   for f in ([e["run"]] if isinstance(e["run"], str) else e["run"])):
+                print(f"WHEN: {f}")
             slow = tests.get("slow") or []
             if slow and a.paths:
-                # A slow file runs whole when changed or when its mirror source (foo.dart -> foo_test.dart) changed.
-                runs, _ = scoped_runs({}, a.paths, tracked_files(info["repo"] or a.repo) + slow)
+                # a slow file counts when it changed or when its source (foo.dart -> foo_test.dart) did
+                runs, _, _ = scoped_runs({}, a.paths, tracked_files(info["repo"] or a.repo) + slow)
                 hit = set(a.paths) | {f"{pkg}/{t}" if pkg else t for pkg, ts in runs for t in ts}
                 for f in slow:
                     if f in hit:
