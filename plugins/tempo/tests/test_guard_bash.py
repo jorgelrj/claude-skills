@@ -78,7 +78,7 @@ class OneAnswer(Bash):
 
     def test_hooks_json_runs_one_python_for_a_command(self):
         hooks = json.loads((PLUGIN / "hooks" / "hooks.json").read_text(encoding="utf-8"))["hooks"]["PreToolUse"]
-        [bash] = [h for m in hooks if m["matcher"] == "Bash" for h in m["hooks"]]
+        [bash] = [h for m in hooks if m["matcher"] == "Bash|PowerShell" for h in m["hooks"]]
         self.assertIn("guard_bash.py", bash["command"])
         self.assertEqual({h["timeout"] for m in hooks for h in m["hooks"]}, {15})
 
@@ -94,6 +94,25 @@ class OneAnswer(Bash):
         r = subprocess.run([sys.executable, str(PLUGIN / "hooks" / "guard_bash.py")], input="push {", env=self.env,
                            capture_output=True, text=True, timeout=60)
         self.assertEqual((r.returncode, r.stdout, r.stderr), (0, "", ""))
+
+
+class PowerShell(Bash):
+    """The PowerShell tool: the same hook, its command read by read_powershell.py (#379)."""
+
+    def powershell(self, command, **extra):
+        return self.run_hook("guard_bash.py", {"tool_name": "PowerShell", "tool_input": {"command": command, **extra},
+                                               "cwd": str(self.repo), "hook_event_name": "PreToolUse"})
+
+    def test_a_push_to_the_base_and_a_detached_start_are_refused_in_a_tempo_session(self):
+        self.task()
+        self.assertIn("the base branch", self.reason(self.powershell("& git push origin dev`elop")))
+        self.assertIn("started with Start-Process", self.reason(self.powershell("Start-Process node server.js")))
+        self.assertIn("run_in_background", self.reason(self.powershell("npm run dev", run_in_background=True)))
+        self.assertEqual(self.powershell("git push origin feat/x; Get-ChildItem | Sort-Object Name"), "")
+
+    def test_outside_a_tempo_session_only_the_tempo_rule_holds(self):
+        self.assertIn("tempo/x", self.reason(self.powershell("git push origin tempo/x")))
+        self.assertEqual(self.powershell("git push origin develop; Start-Process node server.js"), "")
 
 
 @unittest.skipIf(os.name == "nt", "needs a shell script as the other Python")

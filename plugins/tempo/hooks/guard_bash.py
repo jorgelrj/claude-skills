@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""TEMPO guard: the one PreToolUse hook for Bash. It runs the checks of guard_spawn.py and guard_push.py in one Python
+"""TEMPO guard: the one PreToolUse hook for Bash and PowerShell. It runs the checks of guard_spawn.py and guard_push.py in one Python
 process and prints one JSON object, or nothing: Claude Code ignores all of an output that holds two.
 
 The push check runs first and its deny is final: it is printed at once and the spawn check is not started, so that no

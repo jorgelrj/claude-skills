@@ -130,7 +130,9 @@ Every assumption TEMPO takes, COSTLY or not, is written in three parts in `task.
 
 ## Draft runs
 
-`--draft` opens the PR as a draft and watches it as one. TEMPO never runs `gh pr ready` on it. A workspace task ignores it: its child PRs already open as drafts, and TEMPO marks them ready once the joint QA and the audit pass. `--base <branch>` builds the run on another branch and opens its PR against it, with a "Depends on" line when that branch is another open PR's head. Both are kept in the task's state (`draft`, `pr_base`), and `<state> show <dir>` shows them in §1 ([commands.md](commands.md#script-commands-you-may-run-by-hand)).
+`--needs <branch>[,<branch>]` says that the task needs the code of other branches, merged or not; the fleet and a campaign pass it for you. A script (`tempo_base.py pick`) then finds the base: the base branch when everything has merged, the PR's branch when one is open, the highest one when several form a stack, and the first of several separate PRs with the others merged in. The task records that commit, and its tests, review and QA read only the work after it. While it runs, before its PR and on a resume, `tempo_base.py below` asks whether a PR below moved or merged. If so, the task moves only its own commits onto the new base and retests what both sides changed, so a squash merge below neither loses nor repeats a commit. Once its PR is open, `tempo_base.py link` puts it and the PRs below into one GitHub stack; where that is not possible it stays an ordinary chained PR, and its text says what to merge first.
+
+`--draft` opens the PR as a draft and watches it as one. TEMPO never runs `gh pr ready` on it. A workspace task ignores it: its child PRs already open as drafts, and TEMPO marks them ready once the joint QA and the audit pass. `--base <branch>` builds the run on another branch and opens its PR against it, and is read as `--needs <branch>` when that branch is another open PR's head. Both are kept in the task's state (`draft`, `pr_base`), and `<state> show <dir>` shows them in §1 ([commands.md](commands.md#script-commands-you-may-run-by-hand)).
 
 ## PR adjustments
 

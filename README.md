@@ -51,7 +51,8 @@ Give the new plugin a starting `version`; after that only a promotion changes it
 ## Branches and releases
 
 - **`develop`** is where work lands. Every branch starts from `develop`
-  and every PR targets it (feature, fix, stacked, TEMPO task, fleet or campaign PRs).
+  and every PR targets it (feature, fix, TEMPO task, fleet or campaign PRs). A PR stacked on
+  another one targets that PR's branch, and reaches `develop` with it.
 - **`main`** is the released state. Installed copies follow it (the marketplace
   reads `main`, and TEMPO's update check reads `main`'s `plugin.json`), and only a
   promotion moves it.

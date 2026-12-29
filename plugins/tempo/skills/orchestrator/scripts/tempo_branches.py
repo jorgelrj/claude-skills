@@ -810,7 +810,7 @@ def builds_on(repo, branch, own=()):
         states = tempo_state.tasks()
         for folder, s in states:
             if folder.resolve() not in own and s.get("status") not in ("DONE", "DROPPED") and s.get("stage") != "DONE" \
-                    and branch in (s.get("base_branch"), s.get("pr_base")):
+                    and branch in (s.get("base_branch"), s.get("pr_base"), *(x.get("branch") for x in s.get("below") or [])):
                 return f"task {folder.name} builds on it"
         makers = {folder.resolve() for folder, s in states if s.get("task_branch") == branch}
         if makers:
@@ -843,12 +843,12 @@ def waits_for(makers):
         nodes = c.get("nodes") or {}
         for e in c["plan"].get("edges") or []:
             to = nodes.get(e.get("to")) or {}
-            if e.get("kind") == "stack" and made(nodes.get(e.get("from"))) and not to.get("task_dir") \
+            if e.get("kind") in ("code", "stack") and made(nodes.get(e.get("from"))) and not to.get("task_dir") \
                     and to.get("status") not in ("DONE", "SKIPPED"):
                 return f"campaign node {e['to']}"
     workers = tempo_state.records("fleet")
     for key, w in workers.items():
-        if w.get("stack_on") and not w.get("task_dir") and made(workers.get(w["stack_on"])) \
+        if not w.get("task_dir") and any(made(workers.get(k)) for k in w.get("stacks_on") or [w.get("stack_on")]) \
                 and w.get("status") not in ("DONE", "FAILED", "ABORTED", "DROPPED"):
             return f"fleet worker {key}"
     return None

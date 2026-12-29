@@ -846,11 +846,27 @@ class Backend(Base):
         self.assertEqual((got["five_hour"]["used_pct"], got["seven_day"]["used_pct"]), (42.0, 59.0))
 
     def test_first_message_always_runs_on_autopilot_and_names_its_dependency(self):
-        self.record(key="A-1", task="A-1", task_dir=str(self.repo / ".tempo" / "A-1"))
-        rec = self.record(key="B-2", lane="M", after=["A-1"], stack_on="A-1", request="add b")
+        def below(key, repo, **state):
+            d = repo / ".tempo" / key
+            state_seed.seed_task(d.parent, key, {"status": "DONE", "stage": "DONE", "task_branch": f"feat/{key}",
+                                                 "pr": f"https://github.com/o/r/pull/{key[-1]}", **state})
+            self.record(key=key, task=key, task_dir=str(d), repo=str(repo), cwd=str(repo))
+        below("A-1", self.repo)
+        below("A-2", self.repo)
+        other = self.tmp / "other"
+        subprocess.run(["git", "init", "-q", str(other)], check=True)
+        below("Z-3", other)
+        below("W-4", self.repo, flow="WORKSPACE")
+        rec = self.record(key="B-2", lane="M", after=["A-1"], stack_on="A-1", request="add b")  # as 0.54.0 wrote it
         msg = tempo_fleet.first_message(rec)
-        self.assertTrue(msg.startswith("/tempo:feature --auto --no-explain --lane M add b Fleet note: It builds on fleet "
-                                       "task A-1"), msg)
+        self.assertTrue(msg.startswith("/tempo:feature --auto --no-explain --lane M --needs feat/A-1 add b Fleet note: It builds "
+                                       "on fleet task A-1"), msg)
+        rec = self.record(key="B-3", stack_on="A-1", stacks_on=["A-1", "A-2", "Z-3", "W-4"], after=["A-1", "A-2", "Z-3", "W-4"])
+        msg = tempo_fleet.first_message(rec)
+        self.assertIn(" --needs feat/A-1,feat/A-2 add a thing", msg)
+        self.assertIn("needs the change of fleet task Z-3 (https://github.com/o/r/pull/3), which this checkout may not hold yet: "
+                      'write "Depends on <that PR>" in the PR text.', msg)
+        self.assertIn("needs the change of fleet task W-4", msg)
         self.assertEqual(tempo_fleet.first_message(self.record(key="P", flow="plan", lane="L")),
                          "/tempo:plan --auto --no-explain add a thing")
         self.assertEqual(tempo_fleet.first_message(self.record(key="R", task="T-009")), "/tempo:resume T-009")

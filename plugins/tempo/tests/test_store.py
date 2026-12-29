@@ -808,9 +808,8 @@ class ArchivedChildren(Case):
         self.assertEqual([Path(f).name for f in tempo_procs.children_of(self.task)], ["T-002"])
         self.assertEqual([name for name, _, _ in tempo_state.live_children(st)], ["a"])
         node = {"task_dir": str(self.task), "prs": [{"url": url(n), "state": "OPEN"} for n in (2, 3)]}
-        heads, left = tempo_campaign.node_branches({"nodes": {"n": node}}, "n")
-        self.assertEqual(([h["branch"] for h in heads], left), (["feat/2"], [url(3)]))
-        self.assertNotIn("feat/3", tempo_campaign.node_branch_map({"nodes": {"n": node}}))
+        heads = tempo_campaign.node_branches({"nodes": {"n": node}}, "n")
+        self.assertEqual([h["branch"] for h in heads], ["feat/2"])
 
 
     @unittest.skipIf(os.name == "nt", "a symlink needs a right")

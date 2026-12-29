@@ -37,7 +37,7 @@ both keep the account's usage readings (in the database) for tempo_campaign.py. 
 usage limit (STALLED) keeps `limit_reset_at`, when that limit resets, so a campaign can resume it then.
 
 Usage: tempo_fleet.py <command> ...
-  start KEY --repo DIR [--flow feature|bug|plan] [--lane S|M|L] [--plan-only] [--after K1,K2] [--stack-on K]
+  start KEY --repo DIR [--flow feature|bug|plan] [--lane S|M|L] [--plan-only] [--after K1,K2] [--stack-on K1,K2]
         [--backend auto|hc|tmux|headless] [--cwd DIR] -- <request>
                        queue a worker. KEY is the ticket key or a short name (letters, digits, . _ -), unique in the
                        registry while its worker is live. The request may not carry --explain (a fleet worker runs
@@ -46,8 +46,10 @@ Usage: tempo_fleet.py <command> ...
                        overrides config `task.explain`, so no worker stops at GATE-EXPLAIN). It prints the worker's
                        line, where to see its session, and the NOTIFY line (whether the fleet watcher runs).
                        --after waits until each named worker's task is DONE with a PR, so green and quiet (a workspace
-                       task's PRs are its children's; PLANNED for a plan), and fails this one when a dependency ended FAILED or ABORTED. --stack-on K (implies
-                       --after K) also tells the worker that K's branch and PR are not merged yet.
+                       task's PRs are its children's; PLANNED for a plan), and fails this one when a dependency ended FAILED or ABORTED. --stack-on K1,K2
+                       (implies --after) is for a task that needs their code: the worker gets their branches as `--needs`,
+                       and tempo_base.py pick finds its base from them when it starts. A workspace task, or a K in another
+                       repo, is not stacked: the worker names that PR in its PR text.
                        --repo is a git checkout or a TEMPO workspace root (.tempo/workspace.yaml, no git repo):
                        the worker runs in it (or in --cwd), and its config resolves there.
                        Exit 0 queued or running, 1 refused (the reason on stderr).
@@ -80,7 +82,7 @@ Usage: tempo_fleet.py <command> ...
                        MERGED or CLOSED PR); `?` means gh is missing, failed or took over 10 s. ` · conflicts` (mergeable
                        CONFLICTING or merge state DIRTY) or ` · behind` (BEHIND its base) and ` · review changes-requested|
                        approved|review-required` (the review decision) come from the same read, only when the PR has one.
-                       --json with KEY adds them as "pr_status": [{"url", "state", "ci"[, "merge"][, "review"]}]. No PR, no gh call. --json with no KEY adds
+                       --json with KEY adds them as "pr_status": [{"url", "state", "ci"[, "base"][, "merge"][, "review"]}]. No PR, no gh call. --json with no KEY adds
                        "task_next" to each record: the task's next line from its state (null with none), no gh call.
                        Read these instead
                        of running `gh pr view` or `gh pr checks` yourself. A record whose supervisor
@@ -670,7 +672,7 @@ def standing_request(reviews):
 
 
 def pr_look(url, ignored=(), quiet=None):
-    """{"url", "state", "ci"} of one PR, read now with gh through tempo_ci (as the dashboard reads it). state: OPEN,
+    """{"url", "state", "ci"[, "base"]} of one PR, read now with gh through tempo_ci (as the dashboard reads it). state: OPEN,
     MERGED, CLOSED, or `?` when gh is missing, fails or times out. ci: green, pending, red or none for an OPEN PR, `-`
     for a MERGED or CLOSED one (not read), `?` when it could not be read. An OPEN PR also gets `merge` (`conflicts` for
     mergeable CONFLICTING or merge state DIRTY, `behind` for BEHIND) and `review` (`changes-requested`, `approved`,
@@ -687,6 +689,8 @@ def pr_look(url, ignored=(), quiet=None):
         out["state"] = str(view.get("state") or "?")
     except gone:
         return out
+    if view.get("baseRefName"):
+        out["base"] = view["baseRefName"]
     if out["state"] in ("MERGED", "CLOSED"):
         out["ci"] = "-"
     elif out["state"] == "OPEN":
@@ -876,7 +880,26 @@ def first_message(rec):
         parts += ["--lane", rec["lane"]]
     if rec.get("plan_only") and rec["flow"] != "plan":
         parts.append("--plan-only")
+    needs = [b for k in stack_keys(rec) if (b := branch_below(rec, k))]
+    if needs:  # orchestrator 1.0.9: a script picks the base from them
+        parts += ["--needs", ",".join(needs)]
     return " ".join(parts) + " " + rec["request"] + deps_note(rec)
+
+
+def stack_keys(rec):
+    """The workers whose code this one needs. A record of 0.54.0 or older has the one `stack_on`, which stays the first."""
+    return rec.get("stacks_on") or ([rec["stack_on"]] if rec.get("stack_on") else [])
+
+
+def branch_below(rec, key):
+    """The task branch of `key` that rec's task can start on, else None: a plan, a workspace task (6.1.1 keeps each
+    repo's base) or a task of another repo has none."""
+    dep = load(key) or {}
+    st = task_state(dep) if dep.get("cwd") else None
+    if not st or st.get("flow") == "WORKSPACE" or not pr_of(st) or (Path(rec["cwd"]) / ".tempo" / "workspace.yaml").is_file():
+        return None
+    ids = [r.get("repo_id") or (repo_id(r["repo"]) if r.get("repo") else None) for r in (rec, dep)]
+    return st.get("task_branch") if all(ids) and same_repo(*ids) else None
 
 
 def deps_note(rec):
@@ -885,10 +908,11 @@ def deps_note(rec):
         dep = load(k) or {}
         st = task_state(dep) if dep.get("cwd") else None
         where = pr_of(st) or (f"{dep['task_dir']}/spec.md" if dep.get("task_dir") else k)
-        if k == rec.get("stack_on"):
-            branch = (st or {}).get("task_branch") or "its task branch"
-            notes.append(f"It builds on fleet task {k} ({where}): {branch} is not merged into the base yet; "
-                         "name in the spec what this task needs from it.")
+        if k in stack_keys(rec) and branch_below(rec, k):
+            notes.append(f"It builds on fleet task {k} ({where}): name in the spec what this task needs from it.")
+        elif k in stack_keys(rec):
+            notes.append(f"It needs the change of fleet task {k} ({where}), which this checkout may not hold yet: write "
+                         "\"Depends on <that PR>\" in the PR text.")
         else:
             notes.append(f"It comes after fleet task {k} ({where}).")
     return (" Fleet note: " + " ".join(notes)) if notes else ""
@@ -3412,8 +3436,8 @@ def cmd_start(a):
         sys.exit(f"tempo_fleet: task {key} in {cwd} is {st.get('status')} at {st.get('stage')}: "
                  f"resume it with /tempo:resume {key} instead")
     after = [k for k in (a.after or "").replace(" ", ",").split(",") if k]
-    if a.stack_on and a.stack_on not in after:
-        after.append(a.stack_on)
+    stacks_on = list(dict.fromkeys(k for v in a.stack_on or [] for k in v.replace(" ", ",").split(",") if k))
+    after += [k for k in stacks_on if k not in after]
     for k in after:
         if k == key:
             sys.exit("tempo_fleet: a task cannot wait on itself")
@@ -3430,7 +3454,8 @@ def cmd_start(a):
     if not tempo_os.which("gh"):
         print("WARN: gh is not on PATH; the worker cannot open its PR", file=sys.stderr)
     rec = {"key": key, "repo": str(repo), "cwd": str(cwd), "request": request, "flow": a.flow, "lane": a.lane,
-           "plan_only": a.plan_only, "after": after, "stack_on": a.stack_on, "backend": backend,
+           "plan_only": a.plan_only, "after": after, "stack_on": (stacks_on or [None])[0],
+           "stacks_on": stacks_on, "backend": backend,
            "backend_why": why, "fleet": fleet, "cap": cap, "required_checks": required,  # a campaign reads the names
            "started_by": session_id(), "repo_id": repo_id(repo), "status": "QUEUED",
            "reason": "starting", "created": now(), "runs": [], "session_id": None, "run_id": None}
@@ -4557,7 +4582,7 @@ def main(argv=None):
     s.add_argument("--lane", choices=["S", "M", "L"])
     s.add_argument("--plan-only", action="store_true")
     s.add_argument("--after")
-    s.add_argument("--stack-on")
+    s.add_argument("--stack-on", action="append")
     s.add_argument("--backend", choices=["auto", *BACKENDS])
     s.add_argument("request", nargs="*")
     st = sp.add_parser("status")

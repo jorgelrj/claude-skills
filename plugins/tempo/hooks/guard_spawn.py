@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """TEMPO guard: in a session running a TEMPO task, long-lived processes go through tempo_procs.py.
 
-PreToolUse hook for Bash. On 2026-10-30 a QA agent's `nohup emulator ...` (8.3 GB),
+PreToolUse hook for Bash and PowerShell. On 2026-10-30 a QA agent's `nohup emulator ...` (8.3 GB),
 helper-launched Java services and `nest --watch` watchers outlived their sessions by
 up to 42 hours and pushed the Mac into 11 GB of swap. A process started with nohup,
 setsid, disown, a trailing `&`, or the Bash tool's run_in_background escapes every
@@ -60,6 +60,10 @@ stays there after the task is done (issue #285: a builder lost 2 minutes and the
 It also denies `tempo_run.py wait <ID> && ...`: that wait exits 0 while the run still goes on, so what follows would start
 without a result (#357).
 
+Of a command of the PowerShell tool only detached starts are checked, as read_powershell.py finds them: `Start-Process`
+without `-Wait`, `Start-Job`, `Start-ThreadJob`, `-AsJob`, a trailing `&`, `cmd /c start`, [Diagnostics.Process]::Start,
+a Win32_Process Create and run_in_background. The other rules are about POSIX shells.
+
 Outside TEMPO sessions it does nothing else. Any error in the hook lets the command through. When the store cannot be read,
 it also says that the guard is off, and why.
 """
@@ -67,6 +71,7 @@ import collections
 import json
 import os
 import re
+import shlex
 import sys
 
 if sys.platform == "win32":  # the console code page cannot carry every character a task or a hook holds
@@ -907,6 +912,73 @@ def _crashed(broke, part, error):
         broke.append((f"spawn guard's {part}" if part else "spawn guard", error))
 
 
+def _open_tasks(raw, broke, limit):
+    """(the folders of this session's open tasks, what to say when the store cannot be read, else None)."""
+    try:
+        sys.path.insert(0, SCRIPTS)
+        import tempo_state
+    except Exception as e:
+        _crashed(broke, "", e)
+        return [], None
+    try:
+        import tempo_procs
+        owner = tempo_procs.find_owner()
+        if not owner:
+            return [], None
+        with tempo_state.short_waits():
+            mine = tempo_state.hook_dirs(owner, raw, limit) or []
+            return [d for d in mine
+                    if tempo_procs.task_status(d, stored=True)[0] not in tempo_procs.ENDED | {"GONE"}], None
+    except tempo_state.StoreError as e:
+        return [], tempo_state.hook_off(e)
+    except Exception as e:
+        _crashed(broke, "", e)
+        return [], None
+
+
+def _task_arg(open_tasks):
+    return open_tasks[-1] if len(open_tasks) == 1 else "<task folder: " + " | ".join(open_tasks) + ">"
+
+
+def _powershell_start(command, bg):
+    """How a command of the PowerShell tool starts a process that outlives it, or None. A TEMPO script that starts or runs
+    things, and TEMPO_ALLOW_DETACH=1 (`$env:TEMPO_ALLOW_DETACH=1;` or a comment), let it through as in Bash."""
+    sys.path.insert(0, HERE)
+    import read_powershell
+    found = read_powershell.Reading(command)
+    starts = found.starts + ["a detached start in a shell -c"] * any(map(detaches, found.scripts))
+    if not (starts or bg) or re.search(r"tempo_procs\.py|tempo_run\.py|TEMPO_ALLOW_DETACH\s*=\s*['\"]?1", command):
+        return None
+    if starts:
+        return " and ".join(dict.fromkeys(starts))
+    words = found.alone()
+    return None if words and only_a_watch(shlex.join(words)) else "run_in_background"
+
+
+def _powershell(command, bg, raw, broke, limit):
+    """check() for a command of the PowerShell tool."""
+    try:
+        how = _powershell_start(command, bg)
+    except Exception as e:
+        _crashed(broke, "", e)
+        return None
+    if not how:
+        return None
+    open_tasks, off = _open_tasks(raw, broke, limit)
+    if not open_tasks:
+        return off
+    procs, task = f"{SCRIPTS}/tempo_procs.py", _task_arg(open_tasks)
+    return _deny(
+        f"TEMPO guard: this session runs a TEMPO task, and a process started with {how} can outlive the agent and the "
+        "session (leftover emulators and servers filled a machine's memory). For a command that ends, run it directly, or "
+        "with `Start-Process -Wait`; for a test or build use the run script <run>. For a server, emulator, watcher or "
+        f"container that must keep running: python3 {procs} start --task {task} --label <short name> "
+        "[--ready '<log line regex>'] -- '<command, in bash syntax>'  and stop it when done with: "
+        f"python3 {procs} stop --task {task} --label <short name>. A TEMPO watcher (such as `tempo_ci.py watch`) passes with "
+        "run_in_background when it is the whole command. Only if Jorge asked for this process outside the task, put "
+        "`$env:TEMPO_ALLOW_DETACH=1;` in front of the command. Do not ask the user.")
+
+
 def check(raw, broke=None, limit=None):
     """What the guard says of the hook's input `raw`: the object to print, or None. `broke`: a list that gets each part
     that crashed. `limit`: the seconds a run again on a fixed Python gets. tempo_state.Reran goes through: that run
@@ -916,8 +988,11 @@ def check(raw, broke=None, limit=None):
         ti = data.get("tool_input") or {}
         command = ti.get("command") or ""
         bg = bool(ti.get("run_in_background"))
+        powershell = data.get("tool_name") == "PowerShell"
     except Exception:
         return None
+    if powershell:
+        return _powershell(command, bg, raw, broke, limit)
     try:  # fails open on its own: an error here must not switch off the guards below
         var = var_command(command)
     except Exception as e:
@@ -960,29 +1035,14 @@ def check(raw, broke=None, limit=None):
             # scripts, not by a Bash command.
             if bg and not detaches(command) and only_a_watch(command):
                 return None
-        sys.path.insert(0, SCRIPTS)
-        import tempo_state
     except Exception as e:
         _crashed(broke, "", e)
         return None
-    try:
-        import tempo_procs
-        owner = tempo_procs.find_owner()
-        if not owner:
-            return None
-        with tempo_state.short_waits():
-            mine = tempo_state.hook_dirs(owner, raw, limit) or []
-            open_tasks = [d for d in mine
-                          if tempo_procs.task_status(d, stored=True)[0] not in tempo_procs.ENDED | {"GONE"}]
-        if not open_tasks:
-            return None
-    except tempo_state.StoreError as e:
-        return tempo_state.hook_off(e)
-    except Exception as e:
-        _crashed(broke, "", e)
-        return None
+    open_tasks, off = _open_tasks(raw, broke, limit)
+    if not open_tasks:
+        return off
     procs = f"{SCRIPTS}/tempo_procs.py"
-    task = open_tasks[-1] if len(open_tasks) == 1 else "<task folder: " + " | ".join(open_tasks) + ">"
+    task = _task_arg(open_tasks)
     if cdglob:
         return _deny(f"TEMPO guard: `{cdglob}` removes a glob after a cd. Claude Code cannot follow the cd, so it stops "
                      "`cd ... && rm -rf <glob>` with a \"Dangerous rm operation\" permission prompt even under bypassPermissions, "

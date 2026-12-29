@@ -48,7 +48,7 @@ TEMPO's agents read the project's own docs before they read the code: scouts sta
 | Questions to answer before planning | `/tempo:investigate <questions>`, then `/tempo:feature --from <inv-id> <request>` |
 | Someone's PR to check against its criteria | `/tempo:qa <PR>`: report only; `--post` puts the report on the PR |
 | A change to an open TEMPO PR | `/tempo:feature --onto <task-id> <change>` |
-| Work that must build on another branch, or stay a draft | `--base <branch>`, `--draft` on `/tempo:feature`, `/tempo:bug` or `/tempo:plan` |
+| Work that must build on another branch, or stay a draft | `--needs <branch>`, `--base <branch>`, `--draft` on `/tempo:feature`, `/tempo:bug` or `/tempo:plan` |
 | Several tickets to run at once | `/tempo:fleet <one per line>`: one session each, on autopilot ([fleet.md](docs/fleet.md)) |
 | A sprint, epic or board with dependencies | `/tempo:campaign --sprint <ID>` (or `--epic`, `--jql`, `--board`, a GitHub project): planned once, run to the end on the fleet, waiting out usage limits by itself ([campaign.md](docs/campaign.md)) |
 
@@ -180,7 +180,7 @@ Run any task command from a folder that holds several repos and has `.tempo/work
 
 ## Before adopting
 
-- **Hooks.** The plugin installs guards on Bash, Write and Edit. In a TEMPO session they refuse a push to the base branch, a force push without a lease, a remote branch delete, detached processes and kills by name, and writes by a judging agent outside its own documents. Outside TEMPO sessions they only refuse pushing a `tempo/` branch. They guard against mistakes, not attacks: protect your base branch on the forge too. See [safety.md](docs/safety.md).
+- **Hooks.** The plugin installs guards on Bash, PowerShell, Write and Edit (on PowerShell only for pushes and detached processes). In a TEMPO session they refuse a push to the base branch, a force push without a lease, a remote branch delete, detached processes and kills by name, and writes by a judging agent outside its own documents. Outside TEMPO sessions they only refuse pushing a `tempo/` branch. They guard against mistakes, not attacks: protect your base branch on the forge too. See [safety.md](docs/safety.md).
 - **Network.** At each session start, `hooks/check_update.py` fetches TEMPO's `plugin.json` from GitHub to tell you about updates. PRs, checks and comments go through `gh` as your account.
 - **`gh auth`.** Sign `gh` in on every machine that runs TEMPO.
 - **Local files.** Task folders, config and saved rules stay in `.tempo/` in your repo (listed in `.git/info/exclude`) and in `~/.cache/tempo/`. The state of the tasks is in the store, `~/.tempo/tempo.db`. The first command of this version imports the state files and fleet records an older TEMPO wrote: it saves them in one Backup per group next to the store (`tempo.db.import-tasks-<date>-<digest>.tar.gz`, `tempo.db.import-fleet-<date>-<digest>.tar.gz`), then deletes them. An older TEMPO cannot read the store. A Backup holds private data, and TEMPO never deletes one. Read [safety.md](docs/safety.md#switching-from-0531-or-earlier) before you update.
