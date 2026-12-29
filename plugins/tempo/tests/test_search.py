@@ -6,6 +6,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 PLUGIN = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(PLUGIN / "skills" / "orchestrator" / "scripts"))
@@ -93,6 +94,12 @@ class Search(unittest.TestCase):
 
     def test_an_importer_that_does_not_name_the_target_is_listed(self):
         self.assertIn("- `shop/refund.py` | READ | imports `shop/money.py`", self.run_it("`CENTS`")[2])
+
+    def test_a_word_found_everywhere_does_not_hide_the_target(self):
+        with mock.patch.object(tempo_search, "HITS", 2):  # `total` alone fills what one git grep may print
+            code, _, text = self.run_it("`total` and `CENTS`")
+        self.assertEqual(code, 0)
+        self.assertIn("- `shop/money.py:1` | READ | defines `CENTS`", text)
 
     def test_an_unknown_target_is_thin(self):
         code, out, _ = self.run_it("the `zorblax_sync` job")

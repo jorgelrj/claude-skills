@@ -20,11 +20,13 @@ Exit 2 on a usage or git error. Standard library only, plus git.
 """
 import argparse
 import difflib
+import math
 import posixpath
 import re
 import subprocess
 import sys
 import threading
+import time
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -38,7 +40,7 @@ if sys.platform == "win32":  # the console code page cannot carry every characte
 FILES, TESTS, IMPORTERS, DOCS, SIBLINGS, COMMITS = 25, 15, 10, 8, 5, 6  # lines per list
 TERMS = 16  # terms looked up
 COMMON = 150  # a term in more files than this leads nowhere: only its definitions and paths count
-HITS, SECONDS = 60_000, 25  # what one git grep may print, and how long one git call may take
+HITS, EACH, SECONDS = 60_000, 3_000, 25  # lines one git grep may print, for all terms and for one alone; seconds per call
 READ = 500  # files read to find importers
 SKIP = ["*.lock", "*-lock.json", "*-lock.yaml", "*.min.js", "*.map", "*.snap", "*.svg", "*.g.dart", "*.freezed.dart",
         "*/generated/*", "generated/*", "*/node_modules/*", "node_modules/*", "*/vendor/*", "vendor/*", "*/dist/*", "dist/*"]
@@ -142,8 +144,8 @@ def terms_of(card):
     return found[:TERMS]
 
 
-def grep(repo, ref, terms, flags):
-    """[(path, line number, text)] of the lines of ref that hold one of terms, cut at HITS lines and SECONDS."""
+def grep(repo, ref, terms, flags, most=None, seconds=SECONDS):
+    """([(path, line number, text)] of the lines of ref that hold one of terms, whether it was cut at `most` or `seconds`)."""
     if not terms:
         return [], False
     cmd = ["git", "-C", str(repo), "-c", "core.quotePath=false", "grep", "-n", "-z", "-I", "--full-name", "--no-color", *flags]
@@ -151,7 +153,7 @@ def grep(repo, ref, terms, flags):
         cmd += ["-e", t]
     proc = subprocess.Popen([*cmd, ref, "--", ":(top)", *[f":(top,exclude){g}" for g in SKIP]], stdout=subprocess.PIPE,
                             stderr=subprocess.DEVNULL)
-    late = threading.Timer(SECONDS, proc.kill)
+    late = threading.Timer(seconds, proc.kill)
     late.start()
     out, cut = [], False
     try:
@@ -159,7 +161,7 @@ def grep(repo, ref, terms, flags):
             parts = raw.decode("utf-8", "replace").rstrip("\r\n").split("\0", 2)
             if len(parts) == 3 and parts[1].isdigit():
                 out.append((parts[0][len(ref) + 1:], int(parts[1]), parts[2][:400]))
-            if len(out) >= HITS:
+            if len(out) >= (most or HITS):
                 cut = True
                 break
     finally:
@@ -189,6 +191,11 @@ def look_up(repo, ref, terms, files):
     wide = ["[-_ ]?".join(re.findall(r"\w+", t.text)) for t in phrase]
     for group, words, flags in ((exact, [plain(t) for t in exact], ["-F"]), (phrase, wide, ["-i", "-E"])):
         lines, short = grep(repo, ref, words, flags)
+        if short and len(words) > 1:  # one common word must not hide the others: each on its own, within the same time
+            until, lines = time.monotonic() + SECONDS, []
+            for w in dict.fromkeys(words):
+                lines += grep(repo, ref, [w], flags, EACH, max(1, until - time.monotonic()))[0]
+            lines = list(dict.fromkeys(lines))
         cut |= short
         for path, n, text in lines:
             for t in group:
@@ -213,6 +220,7 @@ def rank(terms, globs=None):
     code, tests, docs = {}, {}, {}
     for t in terms:
         many = len(t.files) > COMMON
+        rare = 1 + math.log10(max(1, sum(any(h[2] for h in hits) for hits in t.files.values())))  # defined everywhere: says little
         for path, hits in t.files.items():
             defined = next((h for h in hits if h[2]), None)
             if many and not defined:
@@ -220,7 +228,7 @@ def rank(terms, globs=None):
             named = bool(defined) and not defined[1]
             n = (defined or hits[0])[0]
             score = (60 if named else 50 if defined else 0) + 4 * min(len(hits), 5) + 10
-            score *= 2 if t.target else 1
+            score *= (2 if t.target else 1) / rare
             why = f"{'is' if named else 'defines' if defined else 'uses'} `{t.text}`"
             kind = docs if DOC.search(path) else tests if ta.is_test(path, globs) else code
             old = kind.get(path)
