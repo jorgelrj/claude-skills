@@ -11,7 +11,8 @@ The change is lane M when one of these holds:
   CI            a CI file changed
   new screen    a page or screen file was added, or a line that registers a screen's route
   concurrency   a changed line holds a lock, a thread, a coroutine, an isolate, a worker or a transaction
-  review        a findings-rN.md of the task confirms a HIGH finding, or a blocking one is left after the first fix
+  review        a review round of the task, a CI or QA round too, confirms a HIGH finding, or a blocking one is left after the
+                first fix
 New screen and concurrency are read from names and words: they prefer a false alarm to a miss.
 Prints one of
   LANE: S | <n> production files, <n> lines        exit 0
@@ -41,10 +42,10 @@ if sys.platform == "win32":  # the console code page cannot carry every characte
 
 FILES, LINES = 3, 150
 NOT_COUNTED = re.compile(
-    tempo_sensitive.TESTS + r"|\.(arb|po|pot|strings|xliff|snap|map|lock|lockb)$|\.min\.(js|css)$"
+    tempo_sensitive.TESTS + r"|(?i:\.(arb|po|pot|strings|xliff|snap|map|lock|lockb)$|\.min\.(js|css)$"
     r"|(^|/)(locales?|i18n|l10n|lang|translations)/.*\.(json|ya?ml|properties)$"
     r"|\.(g|freezed|gr|mocks|pb|pbenum|pbjson|pbgrpc)\.dart$|\.pb\.go$|_pb2(_grpc)?\.pyi?$|\.generated\.[^/]+$"
-    r"|(^|/)(__generated__|generated|node_modules|vendor)/", re.I)
+    r"|(^|/)(__generated__|generated|node_modules|vendor)/)")
 DEPENDENCY = re.compile(r"(^|/)(requirements[^/]*\.(txt|in)|Pipfile(\.lock)?|setup\.(py|cfg)|composer\.(json|lock)|Gemfile|Podfile(\.lock)?|npm-shrinkwrap\.json|"
                         r"Package\.(swift|resolved)|packages\.config|Directory\.(Packages|Build)\.props|[^/]+\.versions\.toml|environment\.ya?ml|constraints[^/]*\.txt|mix\.exs|"
                         r"build\.sbt|deps\.edn|go\.work|Cartfile|vcpkg\.json|conanfile\.(txt|py)|[^/]+\.(csproj|fsproj|vbproj|gemspec|lock|lockfile))$"
@@ -127,12 +128,12 @@ def measure(repo, base, head):
 def reviewed(d):
     """What the task's review rounds say against the fast lane."""
     out = []
-    rounds = sorted((int(m[1]), p) for p in Path(d).glob("findings-r*.md") if (m := re.fullmatch(r"findings-r(\d+)\.md", p.name)))
-    for i, (_, p) in enumerate(rounds):
+    rounds = sorted((not m[1], int(m[1] or m[2] or m[3]), p) for p in Path(d).glob("findings-*.md") if (m := tempo_state.ROUND_FILE.match(p.name)))
+    for i, (other, _, p) in enumerate(rounds):
         text = p.read_text(encoding="utf-8", errors="replace")
         if re.search(r"^###\s+F-\d+:\s*HIGH\b", tempo_state.section(text, 2), re.M):
             out.append(f"a HIGH finding ({p.name})")
-        elif i and re.match(r"[-*\s]*FAIL\b", tempo_state.section(text, 6)):
+        elif i and not other and re.match(r"[-*\s]*FAIL\b", tempo_state.section(text, 6)):
             out.append(f"a blocking finding after the fix ({p.name})")
     return out
 

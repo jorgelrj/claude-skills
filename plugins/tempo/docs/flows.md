@@ -45,7 +45,7 @@ Triage sizes the task from the request; the plan re-sizes an M: more than 8 prod
 
 | Lane | Production files | What runs | Rough time |
 |---|---|---|---|
-| S | 1 to 3 | Work Order from the Task Card, Build, correctness review (plus security when the change touches auth, input, secrets, money or a dependency), QA, PR | ~15 min |
+| S | 1 to 3 | Work Order from the Task Card, Build, correctness review (plus security when the script finds [sensitive code](review-and-qa.md) or the task is Critical), QA, PR | ~15 min |
 | M | 4 to 8, one area | scripted search, Spec and Work Orders in one architect call, Build, correctness and spec review (plus security when it applies), QA, PR | ~25 min |
 | L | more than 8, a new design, schema or dependency | scripted search, up to 2 scouts, Spec and Work Orders in one architect call, plan pre-check, spec gate, parallel Build, three-lens review, QA, PR | 60+ min |
 

@@ -13,20 +13,26 @@ HARM = {
     "DELETE": [("a.py", "    os.replace(tmp, target)"), ("a.py", 'run(["git", "-C", repo, "reset", "--hard", ref])'), ("a.ts", "await fs.promises.rm(dir, { recursive: true })"),
                ("a.dart", "await File(path).delete();"), ("A.java", "Files.deleteIfExists(target);"), ("a.kt", "dir.deleteRecursively()"), ("a.go", "if err := os.RemoveAll(dir); err != nil {"),
                ("a.rb", "User.where(old: true).destroy_all"), ("a.php", "unlink($file);"), ("a.sh", 'rm -rf "$dir"'), ("a.sh", "git branch -D old"), ("a.sql", "DELETE FROM users WHERE id = 1;"),
-               ("a.ts", "await prisma.order.deleteMany({ where })"), ("a.sql", "update orders set state = 'x';")],
+               ("a.ts", "await prisma.order.deleteMany({ where })"), ("a.sql", "update orders set state = 'x';"),
+               ("a.js", "fs.writeFileSync(target, data)"), ("a.py", "p.write_text(data)"), ("a.py", "open(name(p), 'w').write(x)"), ("a.py", "with p.open('wb') as f:"),
+               ("a.dart", "await file.writeAsString(text);"), ("a.py", "shutil.copyfile(a, b)"), ("a.swift", "try FileManager.default.removeItem(at: url)"),
+               ("a.js", "await db.collection('u').doc(id).remove()")],
     "ACCESS": [("a.py", "os.chmod(path, 0o644)"), ("a.py", "fd = os.open(path, flags, 0o666)"), ("a.ts", "if (user.isAdmin) return next()"), ("a.dart", "await authService.signIn(email);"),
-               ("A.java", '@PreAuthorize("hasRole(\'ADMIN\')")'), ("a.go", "role := claims.Role"), ("a.rb", "before_action :authenticate_user!"), ("ci.yml", "permissions:")],
+               ("A.java", '@PreAuthorize("hasRole(\'ADMIN\')")'), ("a.go", "role := claims.Role"), ("a.rb", "before_action :authenticate_user!"), ("ci.yml", "permissions:"),
+               ("firestore.rules", "allow read, write: if true;"), ("a.sql", "create policy p on orders using (true);"), ("a.py", "requests.get(u, verify=False)")],
     "SECRETS": [("a.py", 'print(f"sent with {api_key}")'), ("a.ts", "const accessToken = res.token"), ("a.go", "Password string"), ("a.sh", "curl -H \"Authorization: Bearer $T\" $URL")],
     "MONEY": [("a.ts", "const total = unitPrice * qty"), ("a.py", "def refund(order):"), ("A.kt", "val currencyCode = locale.currency")],
     "MIGRATION": [("a.sql", "ALTER TABLE users ADD COLUMN age int;"), ("db/migrate/2026_add_x.rb", "x = 1"), ("a.dart", "onUpgrade: (db, from, to) async {"), ("a.py", "SCHEMA = 4")],
     "COMMAND": [("a.py", "exe = shutil.which('tool')"), ("a.py", "subprocess.run(cmd, shell=True)"), ("a.js", "exec(`ls ${dir}`)"), ("a.dart", "await Process.run('sh', ['-c', cmd]);"),
                 ("A.java", "new ProcessBuilder(cmd).start();"), ("a.go", 'exec.Command("sh", arg)'), ("a.rb", "system(cmd)"), ("a.php", "shell_exec($cmd);"),
-                ("a.py", 'db.execute(f"SELECT * FROM t WHERE id = {i}")'), ("a.ts", "res.sendFile(path.join(root, req.params.name))"), ("a.sh", 'eval "$line"')],
+                ("a.py", 'db.execute(f"SELECT * FROM t WHERE id = {i}")'), ("a.ts", "res.sendFile(path.join(root, req.params.name))"), ("a.sh", 'eval "$line"'),
+                ("a.py", "cur.execute(sql % name)"), ("a.py", "cur.execute(sql + name)"), ("a.py", "cur.execute(sql.format(name))"), ("a.rb", """User.where("name = '#{x}'")"""),
+                ("a.py", "tar.extractall(dest)")],
     "KILL": [("a.py", "os.killpg(pid, 9)"), ("a.js", "process.kill(pid)"), ("a.go", "syscall.Kill(pid, 9)"), ("a.sh", 'pkill -f server'), ("a.sh", 'kill "$pid"'), ("a.py", '["taskkill", "/F"]')],
 }
 PLAIN = [("a.tsx", '<Button role="button" onClick={onOpen}>Open the list</Button>'), ("a.tsx", "      Enter your password to see the total price"), ("a.dart", "title: const Text('Please delete the old items'),"),
          ("a.ts", "const author = book.author ?? 'unknown';"), ("a.py", "# os.remove(path) would lose the file"), ("a.ts", "const m = /a+/.exec(name)"), ("a.kt", "val label = \"Your order is on its way\""),
-         ("a.py", "syntax = parse(text)"), ("a.css", "color: red;"), ("a.vue", "<h1>Payment details for you</h1>")]
+         ("a.py", "syntax = parse(text)"), ("a.css", "color: red;"), ("a.py", "with open(p, 'r') as f:"), ("a.py", "items.remove(x)"), ("a.js", "localStorage.removeItem('x')"), ("a.vue", "<h1>Payment details for you</h1>")]
 
 
 class Sensitive(unittest.TestCase):

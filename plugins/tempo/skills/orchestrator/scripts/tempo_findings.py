@@ -89,6 +89,8 @@ def candidates(path, lens):
             fence = not fence
         head, m = (None, None) if fence else (HEAD.match(line), FIELD.match(line))
         if head:
+            if any(c["id"] == f"{lens} C-{head[1]}" for c in out):
+                raise Fail(f"two candidates are numbered C-{head[1]}: give each its own number")
             file, a, b = place(head[3])
             out.append({"id": f"{lens} C-{head[1]}", "lens": lens, "severity": head[2].upper(), "where": head[3], "file": file, "lines": (a, b)})
             field = None
@@ -127,12 +129,19 @@ def lacking(c, first):
 
 
 def verdicts(d, tag, raw):
-    """{candidate id: (verdict, why)} of the HIGH check, {} when a raw file is newer than it."""
+    """{candidate id: (verdict, why)} of the HIGH check, {} when a raw file is newer than it. Fail when it says two things of
+    one candidate."""
     f = d / "review" / f"check-{tag}.md"
     if not f.is_file() or any(p.stat().st_mtime_ns > f.stat().st_mtime_ns for p in raw):
         return {}
     found = [VERDICT.match(x) for x in f.read_text(encoding="utf-8", errors="replace").splitlines()]
-    return {f"{m[1].upper()} C-{m[2]}": (m[3].upper(), m[4].strip()) for m in found if m and m[4].strip()}
+    out = {}
+    for m in found:
+        if m and m[4].strip():
+            name, verdict = f"{m[1].upper()} C-{m[2]}", m[3].upper()
+            if out.setdefault(name, (verdict, m[4].strip()))[0] != verdict:
+                raise Fail(f"{name} has two verdicts, {out[name][0]} and {verdict}: keep the one that holds")
+    return out
 
 
 def kind_of(c):
@@ -260,7 +269,11 @@ def merge(d, a):
     if bad:
         print("\n".join(bad))
         return 2
-    seen, dropped = verdicts(d, a.round, raw.values()), []
+    try:
+        seen, dropped = verdicts(d, a.round, raw.values()), []
+    except Fail as e:
+        print(f"INCOMPLETE: {d / 'review' / f'check-{a.round}.md'}: {e}")
+        return 2
     todo = [c["id"] for c in found if c["severity"] == "HIGH" and c["id"] not in seen]
     if todo:
         print(f"CHECK: {len(todo)} HIGH ({', '.join(todo)}) | write {d / 'review' / f'check-{a.round}.md'}")

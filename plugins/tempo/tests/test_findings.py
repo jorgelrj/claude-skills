@@ -174,6 +174,26 @@ class Merge(unittest.TestCase):
             self.assertIn("Kind: NARROW", self.text(name))
             self.assertIsNotNone(tempo_state.ROUND_FILE.match(name))
 
+    def test_two_candidates_with_one_number_and_two_verdicts_on_one_are_refused(self):
+        f = self.raw("CORRECTNESS", candidate(1, "HIGH"), candidate(1, "HIGH", where="src/other/b.py:9", problem="Anyone reads it"))
+        self.assertIn("two candidates are numbered C-1", "\n".join(check_doc.check_file(str(f), check_doc.load_templates())[0]))
+        self.assertEqual(self.merge(code=2), [f"INCOMPLETE: {f}: two candidates are numbered C-1: give each its own number"])
+        self.raw("CORRECTNESS", candidate(1, "HIGH"))
+        check = self.d / "review" / "check-r1.md"
+        check.write_text("- CORRECTNESS C-1: HOLDS: src/app.py:10 does it\n- CORRECTNESS C-1: FALSE POSITIVE: guarded\n")
+        self.assertIn(f"INCOMPLETE: {check}: CORRECTNESS C-1 has two verdicts", self.merge(code=2)[0])
+        self.assertFalse((self.d / "findings-r1.md").exists())
+
+    def test_the_raw_files_of_an_older_round_have_a_way_on(self):
+        """0.54.0's candidates lack the fields the merge needs, and its verifier is gone: resume says who fills them."""
+        old = "\n".join(x for x in candidate(1).splitlines() if not x.startswith(("- Blocking", "- Introduced", "- Area", "- Fix kind")))
+        f = self.raw("SPEC", old)
+        self.assertEqual(self.merge(code=2), [f"INCOMPLETE: {f}: C-1 has no blocking"])
+        step = (PLUGIN / "commands" / "resume.md").read_text(encoding="utf-8").split("\n6.2.2 ")[1].split("\n6.3 ")[0]
+        self.assertRegex(step, r"`verifier`.*off §8(.|\n)*`INCOMPLETE:` lines, start one fresh `reviewer` per raw file")
+        for mode in ("<find> merge", "<audit>", "REPRO-CHANGE"):
+            self.assertIn(mode, step)
+
 
 if __name__ == "__main__":
     unittest.main()

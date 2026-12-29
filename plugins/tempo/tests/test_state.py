@@ -271,6 +271,18 @@ class Counters(Base):
         self.assertNotIn("review_fix_only", self.json()["counters"])
         self.assertIn("- Review rounds: 4 of 3. Extensions: 1", tempo_state.render(tempo_state.read(self.d)))
 
+    def test_a_round_whose_findings_fail_is_not_logged_as_a_pass(self):
+        self.init()
+        self.state("set", "--stage", "REVIEW")
+        for name in ("findings-r1.md", "findings-ci-1.md", "findings-qa-1.md"):
+            (self.d / name).write_text(self.findings(("HIGH", "it loses the order. NIL")))
+        r = subprocess.run(self.cmd("log", "REVIEW", "findings-r1.md", "PASS"), capture_output=True, text=True, env=self.env)
+        self.assertEqual((r.returncode, self.json()["log"]), (1, []))
+        self.assertIn("log it as FAIL", r.stderr)
+        self.state("log", "REVIEW", "findings-r1.md", "FAIL")  # the hard stop logs it so too
+        self.state("log", "REVIEW", "findings-qa-1.md", "PASS")
+        self.state("log", "CI-WAIT", "findings-ci-1.md", "PASS")  # the round's list of reds, all fixed
+
     def test_log_sets_the_next_stage_and_step_in_the_same_write(self):
         self.init()
         self.state("set", "--stage", "REVIEW")

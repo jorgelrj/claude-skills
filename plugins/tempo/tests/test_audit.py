@@ -195,7 +195,7 @@ class Audit(unittest.TestCase):
         ws.mkdir(parents=True)
         s = {**tempo_state.read(self.d), "task": "T-009", "flow": "WORKSPACE"}
         state_seed.seed_task(ws.parent, ws.name, s)
-        (ws / "plan.md").write_text("# Plan: T-009\n\n## 9 Joint checks\n- [AC-1] a. Live: API /x\n- [AC-2] b. Live: NONE (guard: x)\n")
+        (ws / "plan.md").write_text("# Plan: T-009\n\n## 3 Slices\n### S-1\n- [AC-3] a slice's own. Live: API /y\n\n## 9 Joint checks\n- [AC-1] a. Live: API /x\n- [AC-2] b. Live: NONE (guard: x)\n")
         (ws / "qa").mkdir()
         for f in ("AC-1.http.txt", "AC-2.txt"):
             (ws / "qa" / f).write_text("x\n")
@@ -209,6 +209,68 @@ class Audit(unittest.TestCase):
         self.assertEqual(code, 3)
         self.assertIn("MISMATCH: 3 | code moved since QA saw", out)
         self.assertNotIn("AUTOPILOT", out)
+
+    def older(self):
+        s = tempo_state.read(self.d)
+        s.pop("flow_rules")
+        state_seed.seed_task(self.d.parent, self.d.name, s)
+
+    def test_a_decision_from_before_the_critical_line_is_judged_without_it(self):
+        self.reviewed()
+        self.esc("Autopilot: accepted (a), 2026-12-01", kind="FIX-CHAIN")
+        p = self.d / "esc-1.md"
+        p.write_text(p.read_text().replace("Critical: NO\n", ""))
+        self.decided(kind="FIX-CHAIN")
+        self.assertIn("it has no `Critical:` line", self.audit()["MISMATCH"])
+        self.older()
+        self.assertEqual(self.audit()["AUDIT"], "AUDIT: PASS")
+        self.decided(kind="FIX-CHAIN", choice="(b) oldest first")
+        self.assertIn("not the recommendation", self.audit()["MISMATCH"])
+        p.write_text(p.read_text().replace("## 3 Context\n", "## 3 Context\n- NEEDS-JORGE\n"))
+        self.decided(kind="FIX-CHAIN")
+        self.assertIn("only Jorge answers esc-1.md", self.audit()["MISMATCH"])
+        (self.d / "spec.md").write_text("# Spec: T-001\n\n## 1 Assumptions and open decisions\n- D-1: Which list order? Options: (a) newest first (b) oldest first. Recommended: a, users look for new ones.\n")
+        self.decided(kind="GATE-SPEC", **{"from": "spec.md §1"})
+        self.assertIn("CHECK 1: PASS", self.audit()["1"])
+
+    def test_a_criterion_dropped_by_an_answer_is_not_owed(self):
+        self.reviewed()
+        p = self.d / "wo-01.md"
+        p.write_text(p.read_text().replace("\n## 3", "- [AC-3] WHEN e, the system shall f. Test: t. Live: API /z\n\n## 3"))
+        (self.d / "repro.md").write_text("# Repro\n\n## 5 Acceptance criteria\n- [AC-3] DROPPED (esc-1.md, 2026-12-01). Was: WHEN e, the system shall f.\n")
+        self.esc("NIL", kind="LOOP-LIMIT")
+        self.assertIn("no result for AC-3", self.audit()["3"])
+        self.esc("c, 2026-12-01", kind="LOOP-LIMIT")
+        self.assertIn("CHECK 3: PASS", self.audit()["3"])
+
+    def test_an_open_high_finding_needs_jorges_answer(self):
+        self.reviewed()
+        f = self.d / "findings-r1.md"
+        f.write_text(f.read_text().replace("## 2 Confirmed findings\n- NIL", "## 2 Confirmed findings\n### F-1: HIGH \u00b7 `app.py:1`\n- Problem: x").replace("- PASS", "- FAIL"))
+        out = self.audit()
+        self.assertIn("MISMATCH: 6 | F-1 of findings-r1.md is HIGH and open", out["MISMATCH"])
+        self.assertIn("ASK | a HIGH finding is open", out["AUTOPILOT"])
+        self.esc("b, 2026-12-01", kind="GATE-PR", mark="HIGH")
+        self.assertIn("FAIL", self.audit()["6"])  # he asked for another round
+        self.esc("a, open it, 2026-12-01", kind="GATE-PR", mark="HIGH")
+        self.assertEqual(self.audit()["AUDIT"], "AUDIT: PASS")
+        (self.d / "esc-1.md").unlink()
+        (self.d / "pr.md").write_text("# PR Summary: T-001\n\n## 5 Findings left open\n- F-1, HIGH, a follow-up (Jorge's answer, 2026-12-01)\n")
+        self.assertIn("CHECK 6: PASS", self.audit()["6"])
+        (self.d / "pr.md").unlink()
+        self.state("decide", "--accept-audit", "6", "--hash", self.head, "--gate", "ship it")
+        self.assertIn("CHECK 6: PASS", self.audit()["6"])
+        s = tempo_state.read(self.d)
+        s.pop("audit_accepts")
+        state_seed.seed_task(self.d.parent, self.d.name, s)
+        self.assertIn("FAIL", self.audit()["6"])
+        for name in ("findings-ci-1-review.md", "findings-qa-1.md"):  # a CI or QA round that fixed it
+            (self.d / name).write_text(f.read_text().replace("### F-1: HIGH \u00b7 `app.py:1`\n- Problem: x", "- NIL").replace("- FAIL", "- PASS"))
+            with self.subTest(name):
+                self.assertNotIn("is HIGH and open", self.audit()["6"])
+            (self.d / name).unlink()
+        self.older()
+        self.assertIn("CHECK 6: PASS", self.audit()["6"])
 
     def test_autopilot_accepts_a_base_line_beside_the_tasks_only_with_a_green_integrate_on_that_head(self):
         self.base = self.commit("base", **{"app.py": "one = 1\n"})

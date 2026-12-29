@@ -37,12 +37,12 @@ Security joins at QUICK and STANDARD when the task is Critical, or when `tempo_s
 
 | Code | What it finds |
 |---|---|
-| DELETE | files, rows, branches or data deleted, overwritten or moved |
-| ACCESS | sign-in, roles, permissions, file modes |
+| DELETE | files, rows, branches or data deleted, overwritten or moved; a plain file write or copy counts |
+| ACCESS | sign-in, roles, permissions, file modes, security rules files and row policies, a TLS check turned off |
 | SECRETS | passwords, tokens, keys |
 | MONEY | prices, payments, refunds |
 | MIGRATION | schema and data migrations |
-| COMMAND | started programs, evaluated code, queries and paths built from input |
+| COMMAND | started programs, evaluated code, queries and paths built from input, unpacked archives |
 | KILL | stopped processes |
 
 It flags too much rather than too little. A task cannot move to QA, and its PR cannot open, while a sensitive change has no security review. A task that started before this rule finishes with the lenses it started with.
@@ -81,7 +81,7 @@ A reviewer opens the cited line, walks its own scenario and drops what the code 
 
 ### The audit
 
-`tempo_audit.py` audits the run read-only, with no agent: right after QA passes, before the PR opens, and before each later push. It checks the decisions autopilot took (none that should have stopped, by the [critical list](flows.md#autopilot)), that every escalation has its answer, QA on that head (a doc-only move keeps the pass, and so does an update onto the base whose only conflict was the docs home's `.acks.json`, which is not retested; a QA comment rendered for that head says so), the reproduction test, the planned docs, the review audit, and in the [fast lane](flows.md#the-fast-lane) its limits. A workspace is audited per child repo.
+`tempo_audit.py` audits the run read-only, with no agent: right after QA passes, before the PR opens, and before each later push. It checks the decisions autopilot took (none that should have stopped, by the [critical list](flows.md#autopilot)), that every escalation has its answer, QA on that head (a doc-only move keeps the pass, and so does an update onto the base whose only conflict was the docs home's `.acks.json`, which is not retested; a QA comment rendered for that head says so), the reproduction test, the planned docs, the review audit, that a HIGH finding still open has your answer, and in the [fast lane](flows.md#the-fast-lane) its limits. A workspace is audited per child repo.
 
 - Right after QA, TEMPO corrects what it names (a criterion with no result, a planned doc) without asking.
 - A document whose form alone is wrong is a `FORM:` line: TEMPO corrects the form and runs the audit again.

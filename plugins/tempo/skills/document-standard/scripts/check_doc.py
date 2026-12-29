@@ -468,8 +468,10 @@ def check_findings(lines, add, raw=False):
                 blocks[-1]["scenario"] = sc.group(1)
             if bl and blocks[-1]["blocking"] is None:
                 blocks[-1]["blocking"] = (bl.group(1).lower(), bl.group(2), i)
-    for b in blocks:
+    for k, b in enumerate(blocks):
         tag = b["id"]
+        if raw and any(x["id"] == tag for x in blocks[:k]):
+            add(b["line"], "CANDIDATE", f"two candidates are numbered {tag}: give each its own number")
         for name, form in CANDIDATE_FIELDS.items() if raw else ():
             if not any(re.match(rf"\s*[-*]\s+{name}:\s*(?:{form})", x) for x in b["body"]):
                 add(b["line"], "CANDIDATE", f"{tag} needs a '- {name}:' line as review-rules §4.7 says")

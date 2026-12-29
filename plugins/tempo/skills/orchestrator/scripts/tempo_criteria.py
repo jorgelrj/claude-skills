@@ -3,11 +3,13 @@
 
   tempo_criteria.py <task dir> --repo R --worktree W --head H --out qa-r<N>.md
 
-It reads the criteria of spec.md or repro.md and of the Work Orders (for a tag in several, the line with a `Check:` wins):
+It reads the criteria of spec.md or repro.md and of the Work Orders. For a tag in several, the line with a `Check:` wins; in the
+fast lane the Work Order's always does. One dropped from scope (`[AC-n] DROPPED (esc-N.md, ...)`, answered) is left out:
   Live: NONE (<class>: ...)   runs its `Test:` command, or the Work Order §5 command that runs the test it names
   Live: CLI, Live: API        runs the one command the criterion gives, `Check: <command> · Expect: <what it shows>`
-Expect is a list, with commas or `and`, of an exit code (`exit 2`), an HTTP status (`201`; API only and always there; the
-command then prints the response head, `curl -sS -i`) and texts in backticks or quotes the output must hold. Any other word
+Expect is a list, with commas or `and`, of an exit code (exit 2), an HTTP status (201; API only and always there; the
+command then prints the response head, `curl -sS -i`) and texts in backticks or quotes the output must hold. Quoted, a whole
+`exit 2` is still the exit code, and for API a whole `201` or `HTTP 201` the status. Any other word
 (a `not`, a text outside quotes) is something the script cannot check. A command must exit 0 unless Expect names another code.
 For API it starts the config's api surface whose `url` (or `health` address) the command calls, and what that needs, through tempo_procs.py, and
 stops it after; it leaves to the QA agent an address that answers already, a surface with neither `url` nor `health`, and a
@@ -94,7 +96,7 @@ def orders(d):
 
 def criteria(d):
     """{tag: its text on one line}, in the order the documents define them."""
-    out = {}
+    out, fast, gone = {}, (tempo_state.read(d) or {}).get("fast"), tempo_state.dropped(d)
     for p in (d / "spec.md", d / "repro.md", *orders(d)):
         tag, found = None, {}
         for line in read(p).splitlines():
@@ -107,7 +109,7 @@ def criteria(d):
             else:
                 tag = None
         for t, text in found.items():
-            if t not in out or ("Check:" in text and "Check:" not in out[t]):
+            if t not in gone and (t not in out or fast or ("Check:" in text and "Check:" not in out[t])):
                 out[t] = text
     return out
 
@@ -133,8 +135,9 @@ def check_line(text):
     return (m[2] or m[3]).strip(), m[4].strip()
 
 
-def expected(words):
+def expected(words, api=False):
     """(exit code, HTTP status or None, [texts]) of an Expect. Blocked when it says anything else."""
+    words = re.sub(r"([`\"])(exit(?: code)?\s+\d+" + (r"|(?:HTTP\s+)?[1-5]\d\d" if api else "") + r")\1", r" \2 ", words)
     spans = [a or b for a, b in re.findall(r"`([^`]+)`|\"([^\"]+)\"", words)]
     rest = re.sub(r"`[^`]+`|\"[^\"]+\"", " ", words)
     code = re.search(r"\bexit(?: code)?\s+(\d+)\b", rest)
@@ -376,7 +379,7 @@ class Checks:
                 cmd, words = check_line(text)
                 if not cmd or not words:
                     raise Blocked("it gives no `Check: <command> · Expect: <what it shows>`")
-                want = expected(words)
+                want = expected(words, method == "LIVE-API")
                 if method == "LIVE-API" and not want[1]:
                     raise Blocked("its Expect names no HTTP status")
                 if method == "LIVE-CLI" and re.search(r"https?://|\blocalhost\b|\b127\.0\.0\.1\b", cmd):
@@ -455,9 +458,9 @@ def done_when(d, results):
         for line in text.splitlines():
             if m := re.match(r"\s*-\s*Done-when map:\s*(.*)$", line):
                 entries = {k: v.strip(" ,;.") for k, v in check_doc.DW_MAP_ENTRY_RE.findall(m[1])} | entries
-    out = []
+    out, gone = [], tempo_state.dropped(d)
     for dw, line in steps.items():
-        by = re.findall(r"AC-\d+", entries.get(dw, ""))
+        by = [t for t in re.findall(r"AC-\d+", entries.get(dw, "")) if t not in gone]
         answer = re.search(r"NOT BUILT:.*\(Jorge,\s*([QD]-\d+)\)", line)
         if answer:
             out.append((dw, "NOT BUILT", f"Jorge's answer {answer[1]}", "the step is set aside, nothing was built for it"))

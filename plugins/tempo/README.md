@@ -60,7 +60,7 @@ Triage sizes each task into a lane, and the lane decides which stages run:
 | M | 4 to 8 files in one area | Scripted search, one plan (Spec and Work Orders), Build, correctness and spec review, QA, PR | ~25 min |
 | L | more, or a new design, schema or dependency | Scripted search, up to 2 scouts, one plan, an independent plan check, your approval, parallel Build, three-lens review, QA, PR | 60+ min |
 
-Security review joins any lane when the change touches auth, external input, secrets, money or a dependency. QA runs in every lane. Every flag is in [commands.md](docs/commands.md).
+Security review joins any lane when a script finds that the change deletes or overwrites data, migrates it, opens access, holds secrets, touches money, runs commands or kills processes, or when the task is Critical. QA runs in every lane. Every flag is in [commands.md](docs/commands.md).
 
 ## First steps
 

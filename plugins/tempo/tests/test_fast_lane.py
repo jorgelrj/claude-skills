@@ -136,6 +136,23 @@ class Lane(Task):
         self.review(head, "correctness", "spec")
         self.state("set", "--stage", "QA")
 
+    def test_a_production_file_named_like_a_test_counts(self):
+        self.start("--fast")
+        head = self.commit(**{"src/Contest.kt": "a\n" * 100, "src/Latest.kt": "a\n" * 100, "src/CartTest.kt": "a\n"})
+        self.assertEqual(self.lane(head), (3, "LANE: M | 200 production lines (over 150)\n"))
+
+    def test_a_high_finding_of_a_ci_round_moves_it_too(self):
+        self.start("--fast")
+        head = self.commit(**{"app.py": "x = 2\n"})
+        self.review(head, "correctness")
+        (self.d / "findings-ci-1-review.md").write_text(FINDINGS.format(base=self.base, head=head, found="### F-1: HIGH \u00b7 `app.py:1`", result="FAIL"))
+        self.assertEqual(self.lane(head), (3, "LANE: M | a HIGH finding (findings-ci-1-review.md)\n"))
+
+    def test_a_raise_of_the_lane_ends_the_fast_lane(self):
+        self.start("--fast")
+        self.state("set", "--lane", "M")
+        self.assertNotIn("\u00b7 Fast", self.state("show"))
+
     def test_each_other_limit(self):
         self.start("--fast")
         for said, files in {"sensitive: DELETE (app.py)": {"app.py": "import os\nos.remove(p)\n"},
@@ -254,6 +271,11 @@ class Criteria(Task):
         for said in ("exit 0, prints 4 rows and the order is cancelled", "exit 0, the output does not hold `3 rows`", "`3 rows` or `4 rows`", "a list", "200 rows"):
             with self.assertRaises(tempo_criteria.Blocked, msg=said):
                 tempo_criteria.expected(said)
+        for said in ("`exit 2`", "`exit code 2`, `gone`", '"exit 2"'):
+            self.assertEqual(tempo_criteria.expected(said)[0], 2, said)
+        for said in ("`201`, `id`", "`HTTP 201`, `id`"):
+            self.assertEqual(tempo_criteria.expected(said, api=True), (0, "201", ["id"]), said)
+        self.assertEqual(tempo_criteria.expected("`201`"), (0, None, ["201"]))  # what a command prints
         self.assertEqual(tempo_criteria.expected("exit 2, HTTP 404 and the body holds `a, not b`"), (2, "404", ["a, not b"]))
         self.start("--fast")
         code, out, _ = self.run_it("Test: t. Live: CLI · Check: `PY check.py ok` · Expect: exit 0, prints 4 rows")
@@ -318,6 +340,15 @@ class Criteria(Task):
         code, out, _ = self.run_it("Test: `PY -m unittest tests/test_a.py 2>&1`. Live: NONE (guard: x).", "Test: `PY -m unittest tests/test_a.py | cat`. Live: NONE (guard: x).",
                                    **{"tests/test_a.py": TESTS.split("class Skipped")[0], "tests/__init__.py": ""})
         self.assertRegex(out, r"AC-1: PASS(.|\n)*AC-2: BLOCKED")
+
+    def test_the_orders_line_wins_and_a_dropped_criterion_is_left_out(self):
+        self.start("--fast")
+        (self.d / "repro.md").write_text("# Repro\n\n## 5 Acceptance criteria\n- [AC-1] It passes. Test: the reproduction test in §2. Live: NONE (bar: x).\n"
+                                         "- [AC-2] DROPPED (esc-1.md, 2026-12-01). Was: it fails.\n")
+        (self.d / "esc-1.md").write_text("# Escalation\n\n## 2 Kind\nLOOP-LIMIT\n\n## 6 Answer\nc\n")
+        code, out, _ = self.run_it("Test: `PY check.py ok`. Live: NONE (bar: x).", "Test: `PY check.py no`. Live: NONE (guard: x).")
+        self.assertEqual(code, 0, out)
+        self.assertNotIn("AC-2", out)
 
     def test_the_documented_command_runs_from_the_main_checkout(self):
         self.start("--fast")

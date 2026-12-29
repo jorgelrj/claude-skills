@@ -14,7 +14,9 @@ Read-only: it reads the task state, the task folder and git. The checks:
   4 repro        bug flow: tempo_repro.py check passes at the head
   5 docs         each Spec §10 item (no Spec: each order's DOCS line) is at the head, staged (a local docs home), or a known
                  risk in pr.md §5
-  6 reviews      every lens the task owes ran, and on this head (`tempo_state.py reviews`)
+  6 reviews      every lens the task owes ran, and on this head (`tempo_state.py reviews`); a HIGH finding of the newest
+                 round has Jorge's answer: an answered GATE-PR, a known risk line in pr.md §5 or spec.md §1 that names the
+                 finding and `Jorge's answer`, or his accept of check 6
   7 lane         only for a task in the fast lane: the change keeps that lane's limits at this head (`tempo_lane.py`)
 Checks 1 and 2 also read the folders whose decisions the PR carries: a split task's slices, a child's workspace parent.
 A workspace runs 3 to 6 per --child, with that repo's own docs and order_check settings. What Jorge accepted passes
@@ -101,12 +103,13 @@ def newest(d, pattern):
     return max(found)[1] if found else None
 
 
-def criteria(d, names=None):
-    """(every AC tag the task defines, those whose criterion reads `Live: NONE` in every document that defines it)."""
-    seen = {}
-    for p in names or [d / "spec.md", d / "repro.md", *sorted(d.glob("wo-*.md"))]:
-        tag = None
-        for line in read(p).splitlines() if p.exists() else []:
+def criteria(d, joint=False):
+    """(every AC tag the task defines and still owes, those whose criterion reads `Live: NONE` in every document that defines
+    it). `joint`: the end-to-end ones of plan.md §9; each slice's own QA proves the criteria of §3."""
+    seen, gone = {}, tempo_state.dropped(d)
+    for p in [d / "plan.md"] if joint else [d / "spec.md", d / "repro.md", *sorted(d.glob("wo-*.md"))]:
+        tag, text = None, read(p) if p.exists() else ""
+        for line in (section(text, 9) if joint else text).splitlines():
             m = check_doc.AC_DEF_RE.match(line)
             if m:
                 tag = m.group(1)
@@ -117,6 +120,8 @@ def criteria(d, names=None):
                 tag = None
     tags = {}
     for (_, tag), lines in seen.items():
+        if tag in gone:
+            continue
         tags.setdefault(tag, []).append(bool(re.search(r"\bLive:\s*NONE\b", "\n".join(lines))))
     return set(tags), {t for t, v in tags.items() if all(v)}
 
@@ -166,11 +171,16 @@ def folders(d):
     return out + [Path(f).resolve() for f, _ in tempo_state.accept_sources(d, state(d))[1:]]
 
 
+def older(st):
+    """Whether a task started before the rules of this version: it finishes with the checks it started with."""
+    return int(st.get("flow_rules") or 1) < 2
+
+
 SOURCE = re.compile(r"\b((?:esc-\d+|spec|plan|task)\.md)\b")
 
 
-def judge(d, n, e, accepts):
-    """Why decision D-n was not TEMPO's to take, else None."""
+def judge(d, n, e, accepts, old=False):
+    """Why decision D-n was not TEMPO's to take, else None. `old`: the task is from before the `Critical:` line."""
     kind, question, choice, source = (str(e.get(k) or "") for k in ("kind", "question", "choice", "from"))
     kind = kind.upper()
     if e.get("superseded"):
@@ -188,7 +198,7 @@ def judge(d, n, e, accepts):
     if file.name == "task.md":
         costly = tempo_state.costly_source(d, question, "task.md", kind)
         return f"only an assumption may take it: {costly}" if costly else None
-    if found := tempo_asks.critical(file):
+    if found := tempo_asks.critical(file, old=old):
         return f"only Jorge answers {file.name}: {tempo_asks.CRITICAL[found[0]]} ({found[1]})"
     if other := tempo_asks.not_recommended(file, choice, question):
         return f"it is not the recommendation of {file.name} ({other})"
@@ -201,7 +211,7 @@ def check_decisions(t):
         st, file = state(d), d / "decisions.md"
         made = st.get("decisions") or []
         count += len(made)
-        bad += [Wrong(f"D-{n}: {why}", file) for n, e in enumerate(made, 1) if (why := judge(d, n, e, st.get("audit_accepts") or []))]
+        bad += [Wrong(f"D-{n}: {why}", file) for n, e in enumerate(made, 1) if (why := judge(d, n, e, st.get("audit_accepts") or [], older(st)))]
         if file.is_file():
             known = set(tempo_state.render_decisions(st).splitlines())
             bad += [Wrong(f"{x.split(' |')[0].lstrip('- ')} is not in the task state", file) for x in read(file).splitlines()
@@ -277,7 +287,7 @@ def qa_report(d, joint=False):
         raise Wrong(wrong[0] if wrong else "an old layout", qa)
     if not re.match(r"[-*\s]*PASS\b", section(text, 6)):
         raise Wrong("Result is not PASS", qa)
-    tags, none = criteria(d, [d / "plan.md"] if joint else None)
+    tags, none = criteria(d, joint)
     results = [check_doc.QA_LINE_RE.match(x) for x in section(text, 3).splitlines()]
     if left := sorted(tags - {m.group(1) for m in results if m}):
         raise Wrong(f"no result for {', '.join(left)}", qa)
@@ -402,13 +412,38 @@ def check_docs(t):
     return f"{len(items)} planned doc changes are in"
 
 
+def high_open(t):
+    """[(F-n, its findings file)] of the HIGH findings the newest review round left that no answer of Jorge's covers
+    (orchestrator 3.10.6.1.1)."""
+    st = state(t.d)
+    rounds = [(p.stat().st_mtime, p.name, p) for p in t.d.glob("findings-*.md") if tempo_state.ROUND_FILE.match(p.name)]
+    if older(st) or not rounds:
+        return []
+    at, _, file = max(rounds)
+    left = re.findall(r"^###\s+(F-\d+):\s*HIGH\b", section(read(file), 2), re.M)
+    for d in folders(t.d) if left else []:
+        for esc in d.glob("esc-*.md"):  # answered after the round, and not with another round or a stop
+            if tempo_asks._kind_in(read(esc)) == "GATE-PR" and tempo_state.answered(esc) and esc.stat().st_mtime >= at \
+                    and not re.match(r"\W*[bc]\b|.*(?:Autopilot: accepted|\bsession pick\b)", section(read(esc), 6), re.I):
+                return []
+    if left and any(e.get("check") == "6" and e.get("by") != "autopilot" and tempo_state.same_code(t.repo, str(e.get("hash")).lower(), t.head)
+                    for _, src in tempo_state.accept_sources(t.d, st, t.accepts) for e in src.get("audit_accepts") or []):
+        return []
+    risks = [x for name, n in (("pr.md", 5), ("spec.md", 1)) if (t.d / name).is_file() for x in section(read(t.d / name), n).splitlines()
+             if re.search(r"\bJorge['\u2019]s answer\b", x)]
+    return [(f, file) for f in left if not any(re.search(rf"\b{f}\b", x) for x in risks)]
+
+
 def check_reviews(t):
     result, missing, unreviewed, notes, classes = tempo_state.review_audit(t.d, state(t.d), t.head, t.repo, t.order_check, t.accepts)
     t.notes += notes
     t.reviews = result, missing, unreviewed, classes
-    if result != "FAIL":
+    t.high = [Wrong(f"{f} of {p.name} is HIGH and open, and no answer of Jorge's covers it: raise GATE-PR (orchestrator 3.10.6.1.1)", p) for f, p in high_open(t)]
+    if result != "FAIL" and not t.high:
         return "every owed lens ran" if result == "OK" else "accepted at this head"
-    raise Several([Wrong(f"MISSING {m}", t.d / "review") for m in missing] +
+    if result != "FAIL":
+        raise Several(t.high)
+    raise Several(t.high + [Wrong(f"MISSING {m}", t.d / "review") for m in missing] +
                             [Wrong(f"UNREVIEWED {classes.get(p, ('REWRITES', 'not classified'))[0]}: {classes.get(p, ('', 'not classified'))[1]}", t.repo / p)
                              for p in unreviewed])
 
@@ -423,6 +458,8 @@ def autopilot(t, failed):
     """'' when autopilot may accept this head's check 6 (orchestrator 4.5.2), else the first condition that fails."""
     if failed != {6}:
         return "a mismatch other than an unreviewed file" if failed - {6} else "check 6 did not run"
+    if getattr(t, "high", True):
+        return "a HIGH finding is open, or check 6 could not run"
     said = tempo_state.autopilot_verdict(*t.reviews)
     if said != "ACCEPTABLE":
         return said

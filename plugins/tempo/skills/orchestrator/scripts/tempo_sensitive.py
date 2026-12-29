@@ -9,10 +9,12 @@ style sheets and lockfiles never count, and neither does a line that is only a c
                                                 removed line is the old file's
 and last `SENSITIVE: YES (<codes>)` or `SENSITIVE: NO`. <what> is the words that matched, never the whole line: it may
 hold a secret. The codes:
-  DELETE     deletes or overwrites files or rows          ACCESS    sign-in, roles, permissions, file modes
+  DELETE     deletes or overwrites files or rows          ACCESS    sign-in, roles, permissions, file modes, security
+                                                                    rules, a TLS check turned off
   SECRETS    tokens, passwords, keys, credentials         MONEY     prices, charges, refunds, invoices
   MIGRATION  migrations, schema changes, data imports     COMMAND   a command, query, path or page built from input,
-  KILL       ends processes                                         and the lookup of an executable
+  KILL       ends processes                                         an unpacked archive, the lookup of an executable
+A plain file write (write_text, open 'w', writeFile) counts as DELETE: it overwrites the file.
 It prefers a false alarm to a miss. Import it: find(repo, base, head, paths=None) -> [(code, path, line, what)], which
 raises Fail on a git error: every caller counts that as sensitive.
 Exit 0 NO, 3 YES, 2 a usage or git error (sensitive for the caller). Standard library only, plus git.
@@ -82,9 +84,13 @@ CODE = {
         r"|\b(?i:delete\s+from|truncate\s+table|drop\s+(?:table|column|database|index|schema|view|constraint)|replace\s+into|insert\s+or\s+replace|do\s+update\s+set|update\s+\S+\s+set)\b"
         r"|(?:^|[\s;&|(\[\"'`])rm\s+(?:-\w+|[\"'$/~.\w])|\bgit\b[^#]*?\b(?:clean|reset\s+--(?:hard|merge)|branch\s+(?:-\w+\s+)*-(?:D|d|f)\b|worktree\s+(?:remove|prune)|checkout\s+(?:--|-f)|"
         r"stash\s+(?:drop|clear)|push\b.*(?:--force|--delete|\s-f\b)|update-ref\s+-d)|\bbranch\s+-D\b|\breset\s+--hard\b|\bworktree\s+remove\b"
-        r"|\bfind\b.*\s-delete\b|--delete\b|\bmv\s+-f\b|\bdd\s+.*\bof=|\bshred\b|\bRemove-Item\b|\bdel\s+/"),
+        r"|\bfind\b.*\s-delete\b|--delete\b|\bmv\s+-f\b|\bdd\s+.*\bof=|\bshred\b|\bRemove-Item\b|\bdel\s+/"
+        r"|\bshutil\.copy\w*|\bcopy(?:file|File(?:Sync)?)\s*\(|\bFiles\.copy\b|\.removeItem\s*\(\s*at(?:Path)?\s*:|(?:[Dd]oc(?:ument)?|[Rr]ef(?:erence)?|[Cc]ollection)(?:\([^()]*\))?\.remove\s*\("
+        r"|\.write_(?:text|bytes)\s*\(|\bopen\s*\((?:[^()]*(?:\([^()]*\)[^()]*)*[,\s])?\s*(?:mode\s*=\s*)?[\"']?[wx][bt]?\+?[\"']\s*[,)]|\b[wW]riteFile(?:Sync)?\s*\("
+        r"|\bwriteAs(?:String|Bytes)(?:Sync)?\s*\(|\.write(?:Text|Bytes)\s*\(|\bFiles\.write(?:String)?\s*\("),
     "ACCESS": re.compile(r"\b0o?[0-7]{3}\b(?=\s*[,)])|\bmode\s*[=:]\s*(?:0o?[0-7]{3}|\"[0-7]{3,4}\")|@(?:PreAuthorize|Secured|RolesAllowed|PermitAll|login_required)\b"
-                         r"|^\s*permissions:|\bAccess-Control-Allow|\b(?:GRANT|REVOKE)\s+\w+"),
+                         r"|^\s*permissions:|\bAccess-Control-Allow|\b(?:GRANT|REVOKE)\s+\w+"
+                         r"|\b(?i:(?:create|alter|drop)\s+policy|row\s+level\s+security)\b|\bverify\s*=\s*False\b|\brejectUnauthorized\s*:\s*false\b|\bInsecureSkipVerify\s*:\s*true\b"),
     "SECRETS": re.compile(r"-----BEGIN |\bprocess\.env\.\w*(?:KEY|TOKEN|SECRET|PASS)|(?<![\w.])\.env\b(?!\.example)|\bAKIA[0-9A-Z]{8}"),
     "MIGRATION": re.compile(r"\b(?i:alter\s+table|create\s+(?:unique\s+)?(?:table|index)|add\s+column|rename\s+column|pragma\s+user_version|load\s+data)\b"
                             r"|\bCOPY\s+\S+\s+(?:FROM|\()|\bSCHEMA(?:_VERSION)?\s*=\s*\d"),
@@ -94,13 +100,15 @@ CODE = {
         r"|\bProcess\.(?:run|runSync|start)\b|\bProcessBuilder\b|\bgetRuntime\(\)|\bexec\.(?:Command|LookPath)\w*|\bLookPath\b|\bsyscall\.Exec\b|\bOpen3\.|\bKernel\.(?:system|exec|spawn)\b"
         r"|\bshutil\.which\b|(?<![.\w])which\s*\(|\bcommand\s+-v\b|\bfind_executable\b|(?:^|[;&|]\s*)\s*eval\s|\b(?:ba|z)?sh\s+-c\b|\bxargs\b|%x[\[({]|\bInvoke-Expression\b"
         r"|\b(?:SELECT|INSERT|UPDATE|DELETE|WHERE|VALUES|FROM)\b.*(?:\$\{|#\{|\{\w|%s?[\"']\s*%|[\"']\s*(?:\+|\.)\s*\$?\w|\$\w)"
-        r"|\b(?:raw|rawQuery|execute|executemany|query|\$queryRawUnsafe|\$executeRawUnsafe)\s*\(\s*(?:f[\"']|`[^`]*\$\{|[\"'][^\"']*[\"']\s*(?:\+|%|\.format))"
+        r"|\b(?:raw|rawQuery|execute|executemany|query|\$queryRawUnsafe|\$executeRawUnsafe)\s*\(\s*(?:f[\"']|`[^`]*\$\{|[\"'][^\"']*[\"']\s*(?:\+|%|\.format)|\w[\w.]*\s*(?:\+|%|\.format\b))"
+        r"|\b(?:where|having|joins|order|find_by_sql)\s*\(?\s*(?:\"[^\"]*#\{|`[^`]*\$\{)|\b(?i:extract_?all)\s*\(|\bunpack_archive\b"
         r"|\b(?:join|joinpath|resolve|Path|path|open|openSync|readFile\w*|writeFile\w*|sendFile|File|include|require|redirect)\s*\([^)]*\b(?:req|request|params|argv|args|input|user_?[iI]nput|query|body|filename|fileName)\b"
         r"|\bdangerouslySetInnerHTML\b|\binnerHTML\s*=|\bv-html\b|\bpickle\.loads?\b|\byaml\.load\b|\bunserialize\s*\(|\bMarshal\.load\b|\breadObject\s*\("),
     "KILL": re.compile(r"\bos\.kill(?:pg)?\b|\bkillpg\b|\.(?:kill|killSync|terminate|destroyForcibly|send_signal)\s*\(|\btaskkill\b|\bTerminateProcess\b|\bpkill\b|\bkillall\b"
                        r"|\bprocess\.kill\b|\bSIG(?:KILL|TERM|INT|HUP|QUIT)\b|\bsyscall\.Kill\b|(?:^|[\s;&|(\[\"'])kill\s+(?:-|\"?\$|%|\d)|\bStop-Process\b|\bposix_kill\b|\bProcess\.kill\w*"),
 }
-PATHS = {"MIGRATION": re.compile(r"(^|/)(migrations?|migrate|alembic|flyway|liquibase)/|(^|/)V\d[\d_.]*__[^/]+\.sql$|(^|/)schema\.(sql|rb|prisma)$")}
+PATHS = {"ACCESS": re.compile(r"\.rules(\.json)?$"),  # Firestore, Storage and Realtime Database security rules
+         "MIGRATION": re.compile(r"(^|/)(migrations?|migrate|alembic|flyway|liquibase)/|(^|/)V\d[\d_.]*__[^/]+\.sql$|(^|/)schema\.(sql|rb|prisma)$")}
 JOINED = re.compile(r"""["'],\s*["']""")
 CAMEL = re.compile(r"(?<=[a-z0-9])(?=[A-Z])|(?<=[A-Z])(?=[A-Z][a-z])")
 
@@ -179,7 +187,7 @@ def find(repo, base, head, paths=None):
         for code, rule in PATHS.items():
             if (code, path) not in seen and rule.search(path):
                 seen.add((code, path))
-                hits = [(code, "a migration or schema file"), *(h for h in hits if h[0] != code)]
+                hits = [(code, "a security rules file" if code == "ACCESS" else "a migration or schema file"), *(h for h in hits if h[0] != code)]
         out += [(code, path, n, f"{'removed: ' if sign == '-' else ''}{what}") for code, what in hits]
     return out
 

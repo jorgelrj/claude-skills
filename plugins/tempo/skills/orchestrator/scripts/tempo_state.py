@@ -1235,6 +1235,17 @@ def answered(path):
     return bool(said) and not re.fullmatch(r"[-*\s]*(?:NIL\.?|\{\{.*\}\})", said, re.S | re.I)
 
 
+def dropped(d):
+    """The AC tags taken out of scope: a definition reads `- [AC-n] DROPPED (esc-N.md, <date>). Was: ...`, and that escalation
+    has its answer. A copy of the criterion in another document may still stand (orchestrator 4.2 step 1.1.2)."""
+    out, d = set(), Path(d)
+    for p in (d / "spec.md", d / "repro.md", d / "plan.md", *sorted(d.glob("wo-*.md"))):
+        for tag, esc in re.findall(r"^\s*(?:[-*]|\d+\.)\s+\[(AC-\d+)\]\W*DROPPED\b[^\n]*?\b(esc-\d+\.md)", p.read_text(encoding="utf-8", errors="replace"), re.M) if p.is_file() else ():
+            if (d / esc).is_file() and answered(d / esc):
+                out.add(tag)
+    return out
+
+
 def known_agent(aid, cache={}):
     """True when the subagent metadata Claude Code keeps on this machine names this agent id; None when this machine
     keeps none at all (nothing to check against). Claude Code deletes old sessions' transcripts and metadata (about
@@ -5201,6 +5212,7 @@ def _edit(a, d, st, slow, out):
         if a.fast == "off" and st.get("fast") and past and st.get("lane") not in ("M", "L"):
             sys.exit("tempo_state: a task leaves the fast lane for lane M or L: pass --lane M with --fast off (orchestrator 3.1.1 step 7)")
         if a.fast: st["fast"] = a.fast == "on"
+        if a.lane in ("M", "L"): st.pop("fast", None)  # only an S lane is fast, whoever raised it
         if a.explain: st["explain"] = a.explain == "on"
         if a.draft: st["draft"] = a.draft == "on"
         if a.linked: st["linked"] = a.linked == "on"
@@ -5249,6 +5261,11 @@ def _edit(a, d, st, slow, out):
             print(f"WARNING: logging {a.stage} while the current stage is {st['stage']}. Its start time is when "
                   f"{st['stage']} began. Run `set --stage {a.stage}` when that stage starts, so its time is its own.",
                   file=sys.stderr)
+        if a.stage == "REVIEW" and a.result == "PASS" and int(st.get("flow_rules") or 1) >= 2 and re.fullmatch(r"findings-r\d+\.md", Path(a.artifact).name):
+            f = d / Path(a.artifact).name
+            if f.is_file() and re.match(r"[-*\s]*FAIL\b", section(f.read_text(encoding="utf-8", errors="replace"), 6)):
+                sys.exit(f"tempo_state: {f.name} §6 reads FAIL, so the round did not pass: log it as FAIL and fix what blocks "
+                         "(orchestrator 3.10.5). At the hard stop log it as FAIL with `--to QA` (3.10.6.2).")
         prev = st["log"][-1][-4] if st["log"] else st["started"]  # end of the previous entry
         last = st["log"][-1] if st["log"] else None
         if last and len(last) == 5 and last[2] == a.stage and last[3] == a.artifact and st.get("stage_since") == last[1]:

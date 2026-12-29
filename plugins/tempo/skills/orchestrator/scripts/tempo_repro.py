@@ -24,7 +24,8 @@ The source hash is the sha256 of ast.get_source_segment (from the first decorato
 and not NIL and the test can be located at REF; otherwise `git rev-parse REF:F` is compared with B.
 A class that only gained new tests or helpers passes too (`PASS: ... only additions`): the class in blob B is the one H records,
 each of its members and its head are still there unchanged and in order, and no new one is a setup, a fixture or a name the
-class or unittest already uses.
+class or unittest already uses. A class with a base that is not unittest's own may gain only `test...` methods: another name may
+override a helper of that base.
 Standard library only; a bad file prints the reason and never raises.
 """
 import argparse
@@ -166,6 +167,17 @@ def located(repo, obj, file, name):
     return seg, node, None
 
 
+def plain_class(cls, repo, obj):
+    """Whether a class has no base but unittest's own, so that no name added to it overrides one of a base."""
+    try:
+        tree = ast.parse(git(repo, "show", obj)[2])
+    except (SyntaxError, ValueError, RecursionError):
+        return False
+    known = {al.asname or al.name for x in tree.body if isinstance(x, ast.ImportFrom) and x.module == "unittest" for al in x.names}
+    return all(isinstance(b, ast.Name) and b.id in known | {"object"} or isinstance(b, ast.Attribute) and isinstance(b.value, ast.Name) and b.value.id == "unittest"
+               for b in cls.bases)
+
+
 def only_additions(repo, ref, file, name, blob, recorded):
     """True when the class of the reproduction test only gained new tests and helpers since the recorded source."""
     old_seg, old, _ = located(repo, blob, file, name)
@@ -186,8 +198,10 @@ def only_additions(repo, ref, file, name, blob, recorded):
     used |= {n.value for n in ast.walk(old) if isinstance(n, ast.Constant) and isinstance(n.value, str)}
     used |= {x.name for x in old.body if hasattr(x, "name")}
 
+    plain = plain_class(new, repo, f"{ref}:{file}")
+
     def harmless(x):
-        return (isinstance(x, (ast.FunctionDef, ast.AsyncFunctionDef)) and x.name not in used and not HOOKS.match(x.name)
+        return (isinstance(x, (ast.FunctionDef, ast.AsyncFunctionDef)) and x.name not in used and (plain or x.name.startswith("test")) and not HOOKS.match(x.name)
                 and not hasattr(unittest.IsolatedAsyncioTestCase, x.name)
                 and not any("fixture" in ast.dump(d) for d in x.decorator_list))
     return head(old) == head(new) and not left and all(map(harmless, added))

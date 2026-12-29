@@ -283,7 +283,7 @@ def _decisions(path, section):
     return out
 
 
-def _gate_decisions(path, section):
+def _gate_decisions(path, section, old=False):
     """critical() of the open decisions a Spec or plan stops on. Each is judged by its own `Critical:` mark, COSTLY or not, and a
     mark that says NO against what the choice does is not believed."""
     found = _decisions(path, section)
@@ -304,6 +304,10 @@ def _gate_decisions(path, section):
         code = costly.group(1) if costly and costly.group(1) in CRITICAL else "DATA"
         if costly and (costly.group(1) == "ACCESS" or costly.group(2)):
             return code, f"{name} is COSTLY {costly.group(1)}"
+        if old and not marks:
+            if "NEEDS-JORGE" in said:
+                return "NO-RECOMMENDATION", f"{name} says \"NEEDS-JORGE\""
+            continue
         choice = f"{question}\n{pick[1]}"  # not what the options that are not taken would do
         sure = SURE.search(said if costly else choice) or re.search("NEEDS-JORGE", said)
         if sure:
@@ -316,15 +320,16 @@ def _gate_decisions(path, section):
     return None
 
 
-def critical(file, refused=None):
+def critical(file, refused=None, old=False):
     """(code of CRITICAL, why) when the question in `file` needs a person's word though a person approved the campaign or
     batch, else None: its recommendation may be taken. In doubt it is a person's: a file that cannot be read or judged, and
-    an answer that the worker did not take (`refused`)."""
+    an answer that the worker did not take (`refused`). `old`: the file of a task from before the `Critical:` line. One without
+    the line is then judged by what such a file can say: its kind, a NEEDS-JORGE mark and a recommendation."""
     if refused:
         return "NO-RECOMMENDATION", f"the worker did not take the last answer: {refused}"
     path = Path(file or "")
     if path.name in GATES:
-        return _gate_decisions(path, GATES[path.name])
+        return _gate_decisions(path, GATES[path.name], old)
     text = _read(path) if re.fullmatch(r"esc-\d+\.md", path.name) else None
     kind = _kind_in(text) if text else None
     if not kind:
@@ -346,6 +351,10 @@ def critical(file, refused=None):
     if kind in ("AUDIT", "REPRO-TEST") and (re.search(r"\baccept", pick, re.I) or re.search(
             r"\bas (?:it )?is\b|\b(?:go on|continue|proceed)\b|\bopen the PR\b", chosen, re.I)):
         return "HIGH", f"it would accept what an {kind} stopped on unseen"
+    if not marks and old:
+        if "NEEDS-JORGE" in text:
+            return "NO-RECOMMENDATION", "it says \"NEEDS-JORGE\""
+        return _gate_decisions(path.with_name(GATES[kind][0]), GATES[kind][1], old) if kind in GATES else None
     if not marks:  # a file of 0.54.0 or older, or a worker that left it out
         return "NO-RECOMMENDATION", "it has no `Critical:` line"
     everything = "\n".join((asks, context, pick))
@@ -359,7 +368,7 @@ def critical(file, refused=None):
     if found:
         return found
     if kind in GATES:
-        inner = _gate_decisions(path.with_name(GATES[kind][0]), GATES[kind][1])
+        inner = _gate_decisions(path.with_name(GATES[kind][0]), GATES[kind][1], old)
         if inner:
             return inner
     earlier = [t for p in path.parent.glob("esc-*.md") for m in [re.fullmatch(r"esc-(\d+)\.md", p.name)]

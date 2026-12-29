@@ -121,6 +121,16 @@ class SourceHashTest(Fixture):
                 code, out = tool("check", "--repo", str(self.repo), "--ref", "HEAD", "--file", self.rel, "--name", NAME, "--source-hash", source, "--blob", blob)
                 self.assertEqual(code, want, out)
 
+    def test_a_helper_that_may_override_one_of_a_base_fails(self):
+        for base, code in (("Base", 1), ("TestCase", 0), ("django.test.TestCase", 1)):
+            text = REPRO_FILE.replace("(unittest.TestCase)", f"({base})").replace("import unittest\n", "import unittest\nfrom unittest import TestCase\n", 1)
+            old = self.commit(text)
+            source = self.hash_at(old)
+            for added, want in (("def make_app(self):\n        return 1\n", code), ("def test_more(self):\n        pass\n", 0)):
+                self.commit(text.rstrip("\n") + "\n\n    " + added)
+                with self.subTest(base=base, added=added):
+                    self.assertEqual(self.check("HEAD", "--name", NAME, "--source-hash", source, "--blob", self.blob(old))[0], want)
+
     def test_a_decorator_added_to_the_test_changes_the_hash_and_fails(self):
         repro = self.commit(REPRO_FILE)
         skipped = self.commit(REPRO_FILE.replace("class PageWithAStubEngine",
