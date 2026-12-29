@@ -46,6 +46,8 @@ FAKE_FLEET = r'''#!PY
 import json, os, sys, time
 sys.path.insert(0, @SCRIPTS@)
 import tempo_os
+
+import _skill
 f = os.environ["FAKE_FLEET_STATE"]
 a = sys.argv[1:]
 lk = open(f + ".lock", "a+")
@@ -4286,7 +4288,7 @@ class Docs(unittest.TestCase):
 
     def test_no_command_in_campaign_md_needs_python3_on_path(self):
         cmd = self.read("commands/campaign.md")
-        orch = self.read("skills/orchestrator/SKILL.md")
+        orch = _skill.orchestrator()
         for name, rule, script in (("campaign", "0.23 Campaign", "tempo_campaign.py"),
                                    ("fleet", "0.22 Fleet", "tempo_fleet.py")):
             words = (f"`<{name}>` is `uv tool run --quiet python <orch>/scripts/{script}` when `uv` is on PATH, "

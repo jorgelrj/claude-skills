@@ -1,0 +1,19 @@
+# Plan-only runs
+
+Part of the TEMPO orchestrator skill, read only when its case comes up. The numbers are those of the skill: a number that is not here is in `../SKILL.md` or in the file its line names. `<orch>` and every other `<name>` mean what SKILL.md section 0 says.
+
+### 3.13 PLAN-ONLY stop (single repo)
+- In PLAN-ONLY mode, run the route up to and including HANDOFF, then stop. Do not create work-order worktrees or branches, and do not BUILD.
+- The bug route keeps REPRODUCE and ROOT-CAUSE: they commit only a test, on the repro branch.
+- Write `plan.md` from the template, SCOPE: REPO. One slice per Work Order. Each Work Order's DEPENDS ON becomes a blocks-start edge. Open decisions come from Spec §1 (or Repro §6). Check it.
+- Split. IF the architect replied `SPLIT` (9.1), THEN keep its `plan.md` (9.2) and do not write one: the orders sit in the slice folders. Register no slice and init none. The next action is "Run slices S-1 to S-<n> (resume with build)".
+- While `Explain: PENDING` (1.0.4), write `explain.md` (3.6.1) before the stop and open the GATE-PLAN message with its §1 to §3; GATE-PLAN is the one stop, so there is no GATE-EXPLAIN.
+- `<state> log <dir> HANDOFF plan.md PASS --to PLANNED --next "Run BUILD wave 1 (resume with build)"` (or the split's next action), then raise GATE-PLAN.
+
+### 3.14 Resume from PLANNED
+- `/tempo:resume <task-id> build` starts here.
+- Run the base sync (1.3.0). On `BASE: STOP`, stop and tell Jorge as 1.3.0.2 says; do not build. IF its `HEAD:` differs from the base commit in `<state> show <dir>` §1 Base branch, THEN call `reviewer` with lens SPEC-PRECHECK on `spec.md` (or `repro.md`) against the new head. IF it has candidate findings, THEN call `architect` in AMEND mode, then HANDOFF again. Record the new base with `<state> set <dir> --base-commit <hash>`.
+- With a ticket, run the first merged-already check now (1.7.0.1): the plan skipped it. On `LANDED:` raise ASK (4.2) before anything is built.
+- Then the Card check (3.12), so a card that changed since the plan is known before BUILD: its option (a) here is `triage`, `architect` AMEND and HANDOFF again, and its Next action is `3.14 build: card check answered -> (a) triage, AMEND, HANDOFF, ticket-news --ack, then the rest of 3.14 / (b) or (c) ticket-news --ack, then the rest of 3.14`. Nothing is built yet: never go to SHIP from it.
+- Only from stage PLANNED: IF the stage is not PLANNED (a task waiting on `explain.md` included), THEN `build` is not a plan approval; resume step 5 says what it is.
+- `<state> wait <dir> --clear` (the GATE-PLAN wait, 4.4), then the ticket sync `start` with `--task <dir>` (1.10.1; `<state>` refuses BUILD and SLICES without it when it is due), then `<state> set <dir> --mode FULL --stage BUILD --explain off` (GATE-PLAN carried the explanation), then continue at 3.8. A split plan (3.13) has no orders in the task folder: after the clear and the sync, run `<state> set <dir> --mode FULL --stage SLICES --explain off --next "Slices S-1 to S-<n>"` instead, then continue at 9.3.

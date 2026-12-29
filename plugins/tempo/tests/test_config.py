@@ -27,6 +27,7 @@ STATE_DIR = CONFIG.parent / "orchestrator" / "scripts"
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 sys.path.insert(0, str(CONFIG / "scripts"))
 import _inproc  # noqa: E402
+import _skill
 try:
     import tempo_config as _TC  # noqa: E402
 except ImportError:
@@ -448,7 +449,7 @@ class Config(unittest.TestCase):
     def test_triage_and_orchestrator_never_skip_a_ticket_body_silently(self):  # #164
         root = CONFIG.parent.parent
         triage = (root / "agents" / "triage.md").read_text()
-        orch = (root / "skills" / "orchestrator" / "SKILL.md").read_text()
+        orch = _skill.orchestrator()
         for text in (triage, orch):
             self.assertIn("ticket <KEY>", text)
             self.assertIn("TICKET-READ: FAILED", text)

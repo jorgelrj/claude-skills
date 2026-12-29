@@ -99,7 +99,7 @@ Keys added in 0.44.0: `pr_base` and `draft` (`--base`, `--draft`), `from` (`--fr
 
 | Skill | Role |
 |---|---|
-| `skills/orchestrator/SKILL.md` | The stage machine every task command runs: gates, loops, worktrees, PR, CI-WAIT, workspaces, split tasks, teardown. Holds most scripts. |
+| `skills/orchestrator/SKILL.md` | The stage machine every task command runs: gates, loops, worktrees, PR, CI-WAIT, teardown. Holds most scripts. Rare cases (workspaces, split tasks, standalone QA, investigations, CI rounds, ledgers and others) are in `skills/orchestrator/references/`, read when their case comes up. |
 | `skills/config/SKILL.md` | The config files, their schema, defaults and starters, and `tempo_config.py`. |
 | `skills/triage-rubric/SKILL.md` | The clarity rubric (Target, Outcome, Anchor, Check), task types, lanes and routes. |
 | `skills/review-rules/SKILL.md` | Which rules files apply, review depth, and the lenses; a starter `REVIEW.md`. |

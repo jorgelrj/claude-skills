@@ -4,6 +4,7 @@ Run: python3 -m unittest discover -s <plugin>/tests -v
 """
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -124,6 +125,17 @@ class Reorient(unittest.TestCase):
         out = json.loads(self.run_hook(cwd=self.tmp))  # from a folder that holds no task: the list is the machine's
         self.assertIn("1 thing waits on you\nWAITS: A-1 repo/T-001", out["systemMessage"])
         self.assertIn("A-1 repo/T-001", out["hookSpecificOutput"]["additionalContext"])
+
+    def test_a_rare_case_names_the_file_that_holds_its_rules(self):
+        self.task("QA-AV-1", "QA", flow="QA")
+        self.task("T-002", "CI-WAIT", next="CI-WAIT: watch PR 7")
+        self.task("T-003", "CI-WAIT", next="CI round 1: collect the evidence")
+        self.task("T-004", "BUILD", below=[{"branch": "feat/a", "head": "abc", "url": "u"}])
+        self.task("W-1", "REPOS", root=self.tmp)
+        lines = {l.split(" ")[1]: l for l in self.context(self.run_hook()).splitlines() if l.startswith("- ")}
+        found = {t: re.findall(r"/references/([\w-]+\.md)", l) for t, l in lines.items()}
+        self.assertEqual(found, {"QA-AV-1": ["standalone-qa.md"], "T-002": [], "T-003": ["ci-rounds.md"], "T-004": ["stacked.md"],
+                                 "W-1": ["workspaces.md"]})
 
     def test_only_on_compact(self):
         self.task("T-001", "BUILD")
