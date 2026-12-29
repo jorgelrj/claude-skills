@@ -5330,8 +5330,8 @@ def _edit(a, d, st, slow, out):
                      f"run `wait`, and ask Jorge.")
         costly = None if judged else ("a COSTLY decision" if COSTLY_WORD.search(f"{a.question} {a.choice}") else None) or costly_source(d, a.question, a.source, kind)
         if costly:
-            sys.exit(f"tempo_state: autopilot does not accept {costly} (orchestrator 4.5.1 COSTLY): the wrong reading costs "
-                     "data, access or a contract. Write the esc file of kind COSTLY, run `wait`, and ask Jorge.")
+            sys.exit(f"tempo_state: autopilot does not accept {costly} (orchestrator 4.5.1): the wrong reading costs "
+                     "data, access or a contract. Write the esc file of kind COSTLY and name it with --from: `tempo_asks.py critical` judges it.")
         if not a.not_a_source and MISSING_SOURCE.search(f"{a.question} {a.choice}"):
             sys.exit("tempo_state: this reads like a missing source (orchestrator 4.5.1.1). A stand-in for something "
                      "the ticket names is not a decision: raise MISSING-SOURCE and ask Jorge. If the missing thing is "

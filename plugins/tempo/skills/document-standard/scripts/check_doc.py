@@ -340,7 +340,7 @@ def check_assumptions(found, title, spec_only_tagged, add):
 
 
 def check_costly(lines, add):
-    """COSTLY marks a question that stops even on autopilot (orchestrator 4.5.1): kept rare and well formed."""
+    """COSTLY marks a question that is costly to reverse (orchestrator 4.5.1): kept rare and well formed."""
     hits, in_fence = [], False
     for i, line in enumerate(lines, start=1):
         if line.startswith("```"):

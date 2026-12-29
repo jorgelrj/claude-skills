@@ -19,4 +19,4 @@ Critical: {{NO | DATA | SECRETS | ACCESS | HIGH | SCOPE | SOURCE: what the recom
 {{a}}, because {{reason}}. Reply "yes" to accept.
 
 ## 6 Answer
-{{NIL until Jorge answers; then the answer, verbatim, and the date. On autopilot: "Autopilot: accepted (<letter>), <date>"}}
+{{NIL until Jorge answers; then the answer, verbatim, and the date. On autopilot: "Autopilot: accepted (<letter>), <date>"; a pick of the session that runs the campaign or batch: "session pick, <date>"}}
