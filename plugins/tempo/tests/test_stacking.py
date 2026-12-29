@@ -219,6 +219,20 @@ class Pick(Bench):
             got = self.pick("feat/a", "feat/b")
             self.assertEqual((got["HEAD"], got["INIT"].split()[1]), (b, "feat/b"))
 
+    def test_two_prs_on_the_same_lower_one_are_no_line(self):
+        self.commit("feat/x", "x1", "main", x="x")
+        self.commit("feat/a", "a1", "feat/x", a="a")
+        self.commit("feat/b", "b1", "feat/x", b="b")
+        self.open_pr(1, "feat/x")
+        self.open_pr(2, "feat/a", "feat/x")
+        self.open_pr(3, "feat/b", "feat/x")
+        self.squash("feat/x")
+        self.prs["feat/a"]["baseRefName"] = self.prs["feat/b"]["baseRefName"] = "main"
+        self.squash("feat/a")
+        got = self.pick("feat/a", "feat/b")  # b shares x with a, and lacks a
+        self.assertEqual(got["INIT"].split()[1], "main")
+        self.assertEqual([self.git("show", f"{got['HEAD']}:{f}") for f in "ab"], ["a", "b"])
+
     def test_work_merged_into_another_final_branch_is_taken_from_there(self):
         self.config["pr"] = {"base": "release"}
         self.commit("release", "r1", "main", r="r")

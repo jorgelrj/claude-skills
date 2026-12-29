@@ -580,7 +580,12 @@ class Below:
         if (self.pr(branch) or {}).get("baseRefName") == merged[0]:
             return True
         meet = git(self.repo, "merge-base", last, tip, check=False).stdout.strip() if last and rev(self.repo, last) else ""
-        return bool(meet) and not ancestor(self.repo, meet, self.tip(merged[2]))
+        if not (meet and made and rev(self.repo, f"{made}^")) or ancestor(self.repo, meet, self.tip(merged[2])):
+            return False
+        # both may only stand on one lower PR that merged before: then what they share was in the base ahead of this merge, and
+        # the open branch lacks the merged work. A conflict, or a git older than 2.38, says no: the start then takes both.
+        r = git(self.repo, "merge-tree", "--write-tree", f"{made}^", meet, check=False)
+        return r.returncode == 0 and r.stdout.split()[:1] != [git(self.repo, "rev-parse", f"{made}^^{{tree}}").stdout.strip()]
 
     def start(self, onto, holds, owner=""):
         """The commit the task's own work begins at. The separate PRs are merged in a worktree of this process alone; the same
