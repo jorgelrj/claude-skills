@@ -305,6 +305,58 @@ class Moves(Bench):
         self.assertEqual((st["base_branch"], st["pr_base"], st["below"]), ("main", None, []))
         self.assertEqual(self.base("below", "--task", self.d), {"BELOW": "NONE"})
 
+    def stacked(self):
+        """The task's PR on feat/a, pushed and linked, and then the lower one merges."""
+        self.upper()
+        self.git("push", "-q", "origin", "feat/me")
+        self.open_pr(2, "feat/me", "feat/a")
+        self.assertEqual(_inproc.run_main(tempo_state.main, ["set", self.d, "--pr", f"{URL}2", "--linked", "on"]).returncode, 0)
+        self.squash("feat/a", delete=False)
+
+    def github_rebases(self, **files):
+        """What GitHub does with the rest of a stack after a merge below: the head is rewritten on the new base."""
+        self.git("checkout", "-q", "-B", "gh", "feat/me")
+        self.git("rebase", "-q", "--onto", "origin/main", self.state()["base_commit"], "gh")
+        for name, text in files.items():
+            (self.repo / name).write_text(text)
+            self.git("add", "-A")
+            self.git("commit", "-q", "-m", "more")
+        self.git("push", "-q", "-f", "origin", "gh:feat/me")
+        head = self.git("rev-parse", "gh")
+        self.git("checkout", "-q", "--detach")
+        return head
+
+    def test_a_pr_github_rebased_after_a_partial_merge_is_taken_over(self):
+        self.stacked()
+        head = self.github_rebases()
+        got = self.base("below", "--task", self.d)
+        self.assertEqual(got["BELOW"], f"REBASED feat/me to {head} by GitHub")
+        self.assertNotIn("ONTO", got)
+        self.assertEqual(_inproc.run_main(tempo_state.main, ["set", self.d, *shlex.split(got["SET"])]).returncode, 0)
+        self.assertEqual((self.state()["base_commit"], self.state()["below"]), (self.git("rev-parse", "origin/main"), []))
+
+    def test_a_branch_with_other_changes_on_github_is_not_taken_over(self):
+        self.stacked()
+        self.github_rebases(other="x\n")
+        self.assertIn("ONTO", self.base("below", "--task", self.d))
+
+    def test_a_later_push_to_the_lower_pr_puts_the_ended_stack_out_of_line(self):
+        self.upper()
+        self.git("push", "-q", "origin", "feat/me")
+        set_ = lambda d, **kw: tempo_state.change(d, lambda s: s.update(kw))  # noqa: E731
+        low = self.d.with_name("T-0")
+        self.init({"INIT": f"--base-branch main --base-commit {self.git('rev-parse', 'main')}"}, "feat/a", low)
+        for d, n in ((low, 1), (self.d, 2)):
+            self.assertEqual(_inproc.run_main(tempo_state.main, ["set", d, "--pr", f"{URL}{n}"]).returncode, 0)
+            set_(d, status="DONE")
+        set_(self.d, linked=True)
+        look = lambda: [(b, u) for _, _, b, u in tempo_base.out_of_line([(str(d), tempo_state.read(d)) for d in (low, self.d)])]  # noqa: E731
+        self.assertEqual(look(), [])
+        self.commit("feat/a", "a3", a="aaa\n")
+        self.assertEqual(look(), [("feat/a", f"{URL}1")])
+        set_(low, status="RUNNING")  # still being changed: not judged yet
+        self.assertEqual(look(), [])
+
     def test_a_lower_branch_that_was_rewritten_brings_none_of_its_old_commits(self):
         self.upper()
         self.assertEqual(self.base("below", "--task", self.d), {"BELOW": "SAME"})

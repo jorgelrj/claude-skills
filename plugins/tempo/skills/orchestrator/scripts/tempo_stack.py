@@ -1,9 +1,10 @@
 #!/usr/bin/env python3
-"""GitHub stacks of pull requests: show one, link pull requests into one, merge one.
+"""GitHub stacks of pull requests: say whether a repo can use them, show one, link pull requests into one, merge one.
 
 Standalone: it keeps no state, and needs Python 3.9 and a logged-in gh.
 
 Usage:
+  tempo_stack.py check [--base BRANCH] [--repo DIR]
   tempo_stack.py status --pr N [--json] [--repo DIR]
   tempo_stack.py link --prs A,B,C [--poll S] [--repo DIR]            bottom to top, 2 to 100 pull requests
   tempo_stack.py merge --pr N --head SHA [--method squash|merge|rebase] [--dry-run] [--max S] [--poll S] [--repo DIR]
@@ -12,12 +13,16 @@ N is a number, #number or a pull request URL; a URL picks the repository and hos
 folder) on gh's default host. --head is the full 40-character SHA of N's head. --method defaults to squash, --max to 600
 seconds, --poll to 2 seconds for link and 5 for merge.
 
-status prints the stack N is in. link creates the stack, adds the missing top pull requests, or unstacks and creates it
-again when every pull request of each old stack is listed. merge merges N and the open pull requests below it. merge runs
-only when a person says merge, and this script does not judge readiness: GitHub merges pull requests whose checks still
-run when no rule forbids it.
+check asks GitHub whether the repository offers stacks, and reads .github at the remote's --base branch (default: the
+remote's default branch) for automation that cannot handle a stack: GitHub refuses the old merge call for a stacked pull
+request, and one above another has that one's branch as its base. status prints the stack N is in. link creates the
+stack, adds the missing top pull requests, or unstacks and creates it again when every pull request of each old stack is
+listed. merge merges N and the open pull requests below it. merge runs only when a person says merge, and this script does
+not judge readiness: GitHub merges pull requests whose checks still run when no rule forbids it.
 
 Result lines on stdout (<n> is a stack number):
+  STACKS: OK | OFF <why> | UNKNOWN <why>    check
+  WARN: <file>:<line> <why>                 check: the repository's own automation at that line
   STACK: <n>  BASE: <ref>  OPEN: yes|no
   PR: #N  STATE: open|closed|merged  DRAFT: yes|no  HEAD: <ref>@<sha>   bottom to top
   STACK: NONE                               the pull request is in no stack (--json: {"stack": null})
@@ -38,8 +43,8 @@ Result lines on stdout (<n> is a stack number):
   REFUSED: <reason>
   ERROR: <cause>
 
-Exit codes: 0 done (also STACK: NONE and a dry run); 1 ERROR; 2 usage; 3 REFUSED; 4 FAILED; 5 PENDING; 6 UNKNOWN;
-7 ENQUEUED; 9 STACK: OFF. After UNLINKED: the code is 9 when stacks are off, else 1.
+Exit codes: 0 done (also STACK: NONE, STACKS: UNKNOWN and a dry run); 1 ERROR; 2 usage; 3 REFUSED; 4 FAILED; 5 PENDING; 6 UNKNOWN;
+7 ENQUEUED; 9 STACK: OFF or STACKS: OFF. After UNLINKED: the code is 9 when stacks are off, else 1.
 """
 import argparse
 import json
@@ -173,17 +178,22 @@ def pull(ctx, n):
     return body
 
 
+def stacks_off(ctx):
+    """What a 404 on the repository's stacks means: they are off, unless the repository itself cannot be read."""
+    status, body = api(ctx, ctx.repo)
+    if status == 404:
+        return not_there(ctx)
+    if status != 200:
+        return error(why(status, body))
+    return Stop(9, "STACK: OFF ", f"the repository {ctx.name()} does not offer stacked pull requests "
+                                  "(GitHub answers 404 on its stacks)")
+
+
 def stack_of(ctx, n):
     """The stack that holds PR n (the open one of several), or None."""
     status, body = api(ctx, f"{ctx.repo}/stacks?pull_request={n}")
     if status == 404:
-        repo_status, repo_body = api(ctx, ctx.repo)
-        if repo_status == 404:
-            raise not_there(ctx)
-        if repo_status != 200:
-            raise error(why(repo_status, repo_body))
-        raise Stop(9, "STACK: OFF ", f"the repository {ctx.name()} does not offer stacked pull requests "
-                                     "(GitHub answers 404 on its stacks)")
+        raise stacks_off(ctx)
     if status != 200 or not isinstance(body, list):
         raise error(why(status, body))
     return next((s for s in body if s.get("open")), body[0] if body else None)
@@ -195,6 +205,65 @@ def hashes(numbers):
 
 def say(line):
     print(line, flush=True)
+
+
+# check
+
+# (what a line of .github holds, why it does not work with a stack)
+UNSUITED = (
+    (r"pulls/[^/[:space:]]+/merge([^-[:alnum:]_]|$)", "calls the old merge API, which GitHub refuses for a pull request in a stack"),
+    (r"mergePullRequest|pulls\.merge\(", "calls a merge that is not known to work on a pull request in a stack"),
+    (r"gh pr merge", "runs `gh pr merge`, which is not known to work on a pull request in a stack"),
+    (r"base\.ref[^=!]*[=!]=|baseRefName|gh pr list.*--base", "picks pull requests by their base branch, and one above another "
+                                                          "in a stack has that one's branch as its base"),
+)
+
+
+def offered(cwd):
+    """(OK, OFF or UNKNOWN; why): whether GitHub offers stacks in the repository of the folder. Asks once."""
+    try:
+        ctx = Ctx(cwd)
+        status, body = api(ctx, f"{ctx.repo}/stacks?per_page=1")
+        if status == 200:
+            return "OK", ""
+        raise stacks_off(ctx) if status == 404 else error(why(status, body))
+    except Stop as e:
+        return ("OFF" if e.code == 9 else "UNKNOWN"), e.cause
+    except BROKEN as e:
+        return "UNKNOWN", str(e)
+
+
+def unsuited(cwd, base=None):
+    """["<file>:<line> <why>"] of the repository's own automation that cannot handle a stack, as the remote's base branch
+    has it. A bot that lives elsewhere (a GitHub App) is not seen."""
+    def git(*args):
+        try:
+            r = subprocess.run(["git", "-C", str(cwd), *args], capture_output=True, text=True, encoding="utf-8", errors="replace",
+                               timeout=TIMEOUT, stdin=subprocess.DEVNULL)
+        except (OSError, subprocess.TimeoutExpired):
+            return ""
+        return r.stdout if r.returncode == 0 else ""
+
+    ref = next((x for x in ([f"refs/remotes/origin/{base}"] if base else []) + ["refs/remotes/origin/HEAD", "HEAD"]
+                if git("rev-parse", "--verify", "--quiet", f"{x}^{{commit}}")), None)
+    found = {}
+    for pattern, reason in UNSUITED if ref else ():
+        for row in git("grep", "-n", "-I", "-z", "-E", "-e", pattern, ref, "--", ".github").splitlines():
+            where, _, rest = row.partition("\0")
+            line, text = re.split(r"[:\0]", rest + ":", maxsplit=1)
+            path = where[len(ref) + 1:]
+            if text.lstrip().startswith("#") or path.endswith(".md") or (pattern == "gh pr merge" and "--auto" in text):
+                continue
+            found.setdefault((path, int(line)), reason)
+    return [f"{path}:{line} {reason}" for (path, line), reason in sorted(found.items())]
+
+
+def check_command(a):
+    word, cause = offered(a.repo)
+    say(f"STACKS: {word} {cause}".rstrip())
+    for x in unsuited(a.repo, a.base) if word != "OFF" else ():
+        say(f"WARN: {x}")
+    return 9 if word == "OFF" else 0
 
 
 # status
@@ -483,17 +552,17 @@ def checked_chain(ctx, a):
     for head in (r["head"]["sha"] for r in reads):
         if head.lower() != a.head:
             raise refused(f"#{n} has moved: its head is {head}, not {a.head}")
-    chain = []
+    chain, drafts = [], [p["number"] for p in prs[:upto] if not p.get("merged_at") and p.get("draft")]
     for p in (p for p in prs[:upto] if not p.get("merged_at")):
         if p["state"] != "open":
             raise refused(f"#{p['number']} is closed")
-        if p.get("draft"):
-            raise refused(f"#{p['number']} is a draft")
         chain.append((p["number"], p["head"]["ref"], p["head"]["sha"]))
-    for (low, _, low_sha), (up, _, up_sha) in zip(chain, chain[1:]):
+    if drafts:  # all of them at once: GitHub merges none while one below is a draft
+        raise refused(f"#{drafts[0]} is a draft" if not drafts[1:] else f"{hashes(drafts)} are drafts")
+    for (low, _, low_sha), (up, up_ref, up_sha) in zip(chain, chain[1:]):
         if read(ctx, f"{ctx.repo}/compare/{low_sha}...{up_sha}").get("status") not in ("ahead", "identical"):
             raise refused(f"#{low} and #{up} are not one line (#{up} does not contain the head of #{low}); "
-                          "the stack needs a rebase")
+                          f"the stack needs a rebase: update {up_ref} first")
     return chain
 
 
@@ -567,6 +636,9 @@ def parser():
     p = argparse.ArgumentParser(prog="tempo_stack.py",
                                 description=f"GitHub stacks of pull requests. {PERSON} {READINESS}")
     sp = p.add_subparsers(dest="cmd", required=True)
+    s = sp.add_parser("check", help="whether the repository can use stacks")
+    s.add_argument("--base", help="the branch whose .github is read")
+    s.add_argument("--repo", default=".")
     s = sp.add_parser("status", help="show the stack a pull request is in")
     s.add_argument("--pr", type=pr_arg, required=True)
     s.add_argument("--json", action="store_true")
@@ -599,7 +671,7 @@ def main(argv=None):
     try:
         if not a.repo or not Path(a.repo).is_dir():
             raise error(f"--repo {a.repo} is not a folder; give the checkout's path")
-        return {"status": status_command, "link": link_command, "merge": merge_command}[a.cmd](a)
+        return {"check": check_command, "status": status_command, "link": link_command, "merge": merge_command}[a.cmd](a)
     except Stop as e:
         say(e.line)
         return e.code

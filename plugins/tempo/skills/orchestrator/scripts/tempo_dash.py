@@ -576,6 +576,7 @@ def waiting_body(found, unread=()):
     items, bad = [], [{"where": u["dir"], "why": u["why"]} for u in unread]
     by_dir = {t["dir"]: t for t in found}
     done, keys = set(), set()  # the task folders and fleet keys that were judged
+    told = set()  # the PRs a campaign names as ones that cannot merge
 
     def real(d):
         return str(Path(d).resolve()) if d else None
@@ -602,6 +603,8 @@ def waiting_body(found, unread=()):
         done.update(real(d) for d in taken)
         for nd in needs:
             d = real(nd["task_dir"])
+            if nd["kind"] == "blocked-pr":
+                told.add(nd["pr"])
             what, who, file, since = nd["text"], "you", nd["question"], nd["ended"]
             fill = nd["actions"][0]["fill"] if nd["actions"] else ""
             st = state(d)
@@ -686,7 +689,15 @@ def waiting_body(found, unread=()):
                 add("question" if who == "you" else "merge", where, what, resume + (" <answer>" if who == "you" else ""),
                     folder, who, file, since)
 
-    for name, part in (("campaigns", campaigns), ("fleet", fleet), ("tasks", sessions)):
+    def stacks():
+        import tempo_base
+        for d, st, low, url in tempo_base.out_of_line([(t["dir"], t["state"]) for t in found]):
+            if st["pr"] not in told:
+                add("blocked-pr", f"{Path(d).parent.parent.name}/{Path(d).name}",
+                    f"{st['task_branch']} (PR {st['pr']}) lacks the last change of the PR below it, {url} ({low}): update that branch before "
+                    f"you merge the stack", f"/tempo:feature --onto {Path(d).name} move the PR onto its new base", str(Path(d).parent.parent))
+
+    for name, part in (("campaigns", campaigns), ("fleet", fleet), ("tasks", sessions), ("stacks", stacks)):
         try:
             part()
         except Exception as e:  # noqa: BLE001 - one part that fails never hides the others

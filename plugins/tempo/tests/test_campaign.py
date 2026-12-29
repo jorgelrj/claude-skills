@@ -622,20 +622,96 @@ class Edges(Base):
     def test_a_chain_of_five_starts_each_within_five_minutes_of_the_one_below(self):
         ids = "ABCDE"
         self.campaign(self.plan([node(x) for x in ids], [edge(a, b, "code") for a, b in zip(ids, ids[1:])]))
+        patched = mock.patch.object(tc, "contains", lambda *a: (True, ""))
+        patched.start()
+        self.addCleanup(patched.stop)
         self.tick()
+
+        def ends(k, n):
+            url = f"https://github.com/o/r/pull/{n}"
+            state_seed.seed_task(self.repo / ".tempo", k, {"status": "DONE", "stage": "DONE", "linked": n > 1, "pr": url})
+            self.fleet_set(k, status="DONE", task_dir=str(self.repo / ".tempo" / k),
+                           pr_status=[{"url": url, "state": "OPEN", "ci": "green", "head": str(n) * 40}])
         for n, (low, up) in enumerate(zip(ids, ids[1:]), 1):
             self.assertEqual(self.started()[-1], low)
-            d = self.repo / ".tempo" / low
-            state_seed.seed_task(d.parent, low, {"status": "DONE", "stage": "DONE", "linked": n > 1})
-            self.fleet_set(low, status="DONE", task_dir=str(d), pr_status=[{"url": f"https://github.com/o/r/pull/{n}", "state": "OPEN", "ci": "green"}])
+            ends(low, n)
             ended = self.clock
             while up not in self.started():
                 self.at(self.clock + self.rec()["settings"]["poll_seconds"])
                 self.tick()
                 self.assertLessEqual(self.clock - ended, 300)
             self.assertEqual(self.calls("start")[-1][self.calls("start")[-1].index("--stack-on") + 1], low)
-        self.assertEqual(self.needs(), [("merge", "D")])  # one merge for the stack, on the highest that is ready
+        self.assertEqual(self.needs(), [])  # E can still become ready: the stack asks for one merge, at its top
         self.assertIn("1. D https://github.com/o/r/pull/4: the top of A > B > C > D.", tc.write_summary(self.rec()).read_text())
+        ends("E", 5)
+        self.tick()
+        self.assertEqual((self.rec()["state"], self.needs()), ("DONE", [("merge", "E")]))
+        self.assertIn("NEEDS YOU: camp-1 merge: E https://github.com/o/r/pull/5", "\n".join(tc.watch_step({}, 0)[0]))
+        self.assertIn("- A > B > C > D > E: `/tempo:verify ", (Path(self.rec()["plan_path"]).with_name("summary.md")).read_text())
+        tempo_state.change(self.repo / ".tempo" / "E", lambda s: s.update(prs=[{"url": s["pr"], "main": True, "state": "MERGED"}]))
+        self.assertEqual(self.needs(), [])  # merged: the request is settled
+
+    def stack(self, **over):
+        """A and B, one GitHub stack of two green PRs that ended; `over` changes B's PR."""
+        r = self.low({"A": ("OPEN", "main"), "B": ("OPEN", "feat/A")}, [edge("A", "B", "code"), edge("B", "C", "merged")])
+        r["nodes"]["B"]["linked"] = True
+        for k, n in (("A", "1"), ("B", "2")):
+            r["nodes"][k]["prs"][0]["head"] = n * 40
+        r["nodes"]["B"]["prs"][0].update(over)
+        tc._save(r)
+        return r
+
+    def test_a_stack_out_of_line_names_the_branch_to_update_and_asks_for_no_merge(self):
+        r = self.stack()
+        said = {"1" * 40: False, "3" * 40: None}
+        with mock.patch.object(tc, "contains", lambda repo, low, up, *b: (said[low], "")):
+            tc.look_at_stacks(r)
+            [need] = tc.status_body()["campaigns"][0]["needs_you"]
+            self.assertEqual((need["kind"], need["node"]), ("blocked-pr", "B"))
+            self.assertIn("cannot merge: feat/B lacks the last change of A's PR below it", need["text"])
+            self.assertIn("/tempo:feature --onto B ", need["text"])
+            self.assertIn("(update feat/B first: it lacks the last change", tc.write_summary(self.rec()).read_text())
+            r = self.rec()
+            r["nodes"]["A"]["prs"][0]["head"] = "3" * 40  # a head nobody could compare is not ready either
+            tc._save(r)
+            self.assertNotIn(("merge", "B"), self.needs())
+            for _ in range(3):
+                tc.look_at_stacks(self.rec())
+            self.assertIn("nobody can tell whether it holds A's PR", tc.status_body()["campaigns"][0]["needs_you"][0]["text"])
+            said["3" * 40] = True  # updated: the merge is offered again
+            tc.look_at_stacks(self.rec())
+            self.assertEqual(self.needs(), [("merge", "B")])
+
+    def test_the_one_request_names_drafts_and_prs_without_checks(self):
+        with mock.patch.object(tc, "contains", lambda *a: (True, "")):
+            tc.look_at_stacks(self.stack(draft=True, ci="none"))
+        [need] = tc.status_body()["campaigns"][0]["needs_you"]
+        self.assertEqual((need["kind"], need["node"]), ("merge", "B"))
+        for part in ("the top of A > B, one GitHub stack: it merges those below it too", "mark as ready first, a draft does not merge: B https://github.com/o/r/pull/2", "no checks ran on B"):
+            self.assertIn(part, need["text"])
+
+    def test_contains_asks_git(self):
+        def commit(name):
+            tc.git(self.repo, "-c", "user.name=t", "-c", "user.email=t@example.com", "commit", "-q", "--allow-empty", "-m", name)
+            return tc.git(self.repo, "rev-parse", "HEAD").stdout.strip()
+        a, b = commit("a"), commit("b")
+        self.assertEqual([tc.contains(self.repo, a, b)[0], tc.contains(self.repo, b, a)[0], tc.contains(self.repo, a, "f" * 40)[0],
+                          tc.contains(self.repo, a, "None")[0]], [True, False, None, None])
+
+    def test_a_repo_that_cannot_use_stacks_is_named_before_the_start_and_keeps_chained_prs(self):
+        import tempo_stack
+        tc.git(self.repo, "remote", "add", "origin", str(self.repo))
+        f = self.write_plan(self.plan([node("A"), node("B")], [edge("A", "B", "code")]))
+        with mock.patch.object(tempo_stack, "offered", lambda cwd: ("OFF", "the repository o/r does not offer them")):
+            out = self.run_main("check", f)
+        self.assertIn("WARN: this repo cannot use GitHub stacks (the repository o/r does not offer them): its PRs stay ordinary chained PRs", out)
+        self.assertIn("they stay ordinary chained PRs", f.with_name("plan.md").read_text())
+        r = self.stack()
+        r["nodes"]["B"]["linked"] = False
+        r["settings"]["stacks_off"] = "off"
+        tc._save(r)
+        self.assertEqual([x["nodes"] for x in tc.github_lines(r)], [["A"], ["B"], ["C"]])
+        self.assertEqual(self.needs(), [("merge", "A")])  # one by one, from the bottom
 
     def needs(self):
         return [(x["kind"], x["node"]) for x in tc.status_body()["campaigns"][0]["needs_you"]]
@@ -4464,13 +4540,13 @@ class WorkspaceNodePrs(Base):
 class Ending(Base):
     """What the end of a campaign and an answer leave."""
 
-    def test_green_done_nodes_finish_the_campaign_and_ask_for_no_merge(self):
+    def test_green_done_nodes_finish_the_campaign_and_leave_its_merge_request(self):
         self.campaign(self.plan([node("A")]))
         self.tick()
         self.fleet_set("A", status="DONE", pr_status=[{"url": "https://github.com/o/r/pull/1", "state": "OPEN", "ci": "green"}])
         self.tick()
         self.assertEqual(self.rec()["state"], "DONE")
-        self.assertEqual(tc.status_body()["campaigns"][0]["needs_you"], [])
+        self.assertEqual([(x["kind"], x["node"]) for x in tc.status_body()["campaigns"][0]["needs_you"]], [("merge", "A")])
 
     def test_a_session_pick_is_marked_and_listed(self):
         self.campaign(self.plan([node("A")]))

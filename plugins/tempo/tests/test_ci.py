@@ -75,6 +75,8 @@ if a[:2] == ["run", "view"] and (d / "log.fail").exists():  # one failed read (a
 if a[:2] == ["run", "view"] and "--log" in a: blip("joblog.fail")
 if a[:1] == ["api"] and "/actions/jobs/" in a[1]: blip("job.fail")
 if a[:2] == ["run", "view"]: out("log.txt" if "--log-failed" in a else "joblog.txt")
+if a[:1] == ["api"] and any("/stacks?" in x for x in a) and (d / "stacks.json").exists(): out("stacks.json")
+if a[:1] == ["api"] and any("/compare/" in x for x in a): out("compare.json")
 if a[:1] == ["api"] and "/rules/branches/" in a[1]:
     if (d / "rules.err").exists():
         sys.stderr.write((d / "rules.err").read_text()); sys.exit(1)
@@ -593,6 +595,23 @@ class MergeAndReview(StubBase):
             self.put("pr.json", {**PR, "mergeable": "CONFLICTING", "mergeStateStatus": status})
             out = self.ci("watch", "--poll", "0.1", "--max", "0.3")
             self.assertTrue(out.startswith("CONFLICT:"), f"{status}: {out}")
+
+    def test_a_pr_in_a_stack_meets_the_rules_of_the_stacks_base_and_is_compared_with_the_one_below(self):
+        member = lambda n, ref: {"number": n, "state": "open", "draft": False, "merged_at": None, "head": {"ref": ref, "sha": str(n) * 40}}  # noqa: E731
+        self.put("pr.json", {**PR, "url": "https://github.com/o/r/pull/7", "baseRefName": "feat/a", "mergeable": "MERGEABLE", "headRefOid": "7" * 40})
+        self.put("stacks.json", [{"number": 4, "open": True, "base": {"ref": "main"}, "pull_requests": [member(6, "feat/a"), member(7, "feat/b")]}])
+        self.put("compare.json", {"status": "ahead"})
+        self.put("rules-feat-a.json", [])
+        self.put("rules-main.json", [required_rule("late")])
+        watch = lambda: self.ci("watch", "--poll", "0.1", "--max", "0.3")  # noqa: E731
+        self.assertNotIn("GREEN", watch())  # `late` is required on main and has not reported
+        self.put("checks.json", [{"name": "late", "bucket": "pass"}])
+        out = watch()
+        self.assertTrue(out.startswith("GREEN:"), out)
+        self.assertIn("2 of 2 in GitHub stack 4", out)
+        self.assertNotIn("NOT in line", out)
+        self.put("compare.json", {"status": "diverged"})  # GitHub still says CLEAN
+        self.assertIn("NOT in line with #6 below it: update feat/b before the stack is merged", watch())
 
     def test_a_draft_behind_its_base_that_needs_an_approval_is_green_and_says_so(self):
         # none of the three is TEMPO's to wait for: the task ends, the final message names them
@@ -1188,7 +1207,7 @@ class Snapshot(StubBase):
         calls = (self.tmp / "calls.txt").read_text().splitlines()
         self.assertFalse([c for c in calls if c.startswith("pr checks 8")])  # a merged PR's checks are not read
         self.assertTrue(all(c.split()[:2] in (["pr", "view"], ["pr", "checks"])
-                            or (c.startswith("api ") and "/rules/branches/" in c) for c in calls))  # reads only
+                            or (c.startswith("api ") and ("/rules/branches/" in c or "/stacks?" in c)) for c in calls))  # reads only
         self.assertEqual(sorted(p.name for p in self.tmp.iterdir()), sorted(before + ["calls.txt"]))
         text = self.snap("--pr", "7")
         self.assertIn("PR 7: OPEN  merge BEHIND  review CHANGES_REQUESTED  green 1  pending 1  red 2", text)

@@ -672,11 +672,11 @@ def standing_request(reviews):
 
 
 def pr_look(url, ignored=(), quiet=None):
-    """{"url", "state", "ci"[, "base"]} of one PR, read now with gh through tempo_ci (as the dashboard reads it). state: OPEN,
+    """{"url", "state", "ci"[, "base", "head"]} of one PR, read now with gh through tempo_ci (as the dashboard reads it). state: OPEN,
     MERGED, CLOSED, or `?` when gh is missing, fails or times out. ci: green, pending, red or none for an OPEN PR, `-`
     for a MERGED or CLOSED one (not read), `?` when it could not be read. An OPEN PR also gets `merge` (`conflicts` for
     mergeable CONFLICTING or merge state DIRTY, `behind` for BEHIND) and `review` (`changes-requested`, `approved`,
-    `review-required`) from the same `pr view` answer, each only when there is a word. With reviewDecision empty,
+    `review-required`) from the same `pr view` answer, each only when there is a word, and `draft` when it is one. With reviewDecision empty,
     `review` is `changes-requested` when the latest decisive review of any author (the `reviews` field of the same
     call) requests changes. A check in `ignored` (pr.ignored_checks) counts as passed, and so
     does one that the watch found red on the base too, while the PR is at the head it saw (`quiet`: {head, base_red})."""
@@ -691,13 +691,15 @@ def pr_look(url, ignored=(), quiet=None):
         return out
     if view.get("baseRefName"):
         out["base"] = view["baseRefName"]
+    if view.get("headRefOid"):
+        out["head"] = view["headRefOid"]
     if out["state"] in ("MERGED", "CLOSED"):
         out["ci"] = "-"
     elif out["state"] == "OPEN":
         merge = ("conflicts" if view.get("mergeStateStatus") == "DIRTY" or view.get("mergeable") == "CONFLICTING"
                  else "behind" if view.get("mergeStateStatus") == "BEHIND" else "")
         review = REVIEW_WORDS.get(view.get("reviewDecision") or "", "") or standing_request(view.get("reviews"))
-        out.update({k: v for k, v in (("merge", merge), ("review", review)) if v})
+        out.update({k: v for k, v in (("merge", merge), ("review", review), ("draft", bool(view.get("isDraft")))) if v})
         if quiet and quiet.get("head") and quiet["head"] == view.get("headRefOid"):  # a push makes that answer an old one
             ignored = [*ignored, *(quiet.get("base_red") or [])]
         try:
@@ -739,9 +741,10 @@ def pr_status(st, task_dir=None):
 
 
 def pr_lines(looks):
-    """One `  PR: <url>  state <STATE>  ci <word>[ · conflicts| · behind][ · review <word>]` line per PR, under the worker's line."""
+    """One `  PR: <url>  state <STATE>  ci <word>[ · conflicts| · behind][ · review <word>][ · draft]` line per PR, under the
+    worker's line."""
     return [f"  PR: {x['url']}  state {x['state']}  ci {x['ci']}" + (f" · {x['merge']}" if x.get("merge") else "")
-            + (f" · review {x['review']}" if x.get("review") else "") for x in looks]
+            + (f" · review {x['review']}" if x.get("review") else "") + (" · draft" if x.get("draft") else "") for x in looks]
 
 
 def pr_wait(st):
