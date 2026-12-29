@@ -75,6 +75,23 @@ class Asks(unittest.TestCase):
 
     live = staticmethod(lambda targets, real=tempo_dash.live: real(targets, ttl=0))
 
+    def test_a_stack_of_drafts_is_one_request_for_its_top(self):
+        def pr(n, **st):
+            return self.done(f"T-{n}", n, task_branch=f"b{n}", linked=n > 1, below=[{"branch": f"b{n - 1}", "head": "x", "url": URL.format(n - 1)}] if n > 1 else [], **st)
+        folders = [pr(n) for n in range(1, 5)]
+        self.looks = {URL.format(n): {**GREEN, "isDraft": True} for n in range(1, 5)}
+        with mock.patch("tempo_base.out_of_line", return_value=[]):
+            [line] = self.lines()
+            self.assertIn(f"PR {URL.format(4)} waits on your merge; one GitHub stack: it merges the 3 below it too; mark the drafts as ready first: "
+                          + ", ".join(URL.format(n) for n in range(1, 5)), line)
+            self.looks[URL.format(2)] = GREEN  # it can merge now, whatever the drafts above it do
+            self.assertEqual(sorted(x.split("root/")[1][:3] for x in self.lines()), ["T-2", "T-4"])
+            self.looks[URL.format(2)] = {**GREEN, "isDraft": True}
+            self.campaign(folders[3], state="DONE", ended=time.time())  # the top is in an ended campaign: its request covers all four
+            tempo_state.change_record("campaign", "camp-1", lambda r: r["nodes"]["A"]["prs"][0].update(url=URL.format(4)))
+            [line] = self.lines()
+            self.assertIn("campaign camp-1/A", line)
+
     def due(self, later=0):
         """Bring the rows in line and send what is due, `later` seconds from now."""
         self.lines()

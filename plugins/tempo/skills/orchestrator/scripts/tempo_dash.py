@@ -839,6 +839,25 @@ def waiting_body(found, unread=(), check=False):
             stopped |= more
             held |= more
 
+        direct = {e["url"]: below for t, e, _, below in rows if t["state"].get("linked") and e.get("main", True)}
+
+        def under(url):
+            """Every open PR below this one in its GitHub stack: a task names only the one its own PR is based on."""
+            out, todo = [], list(direct.get(url, ()))
+            while todo:
+                u = todo.pop(0)
+                if u != url and u not in out:
+                    out.append(u)
+                    todo += direct.get(u, ())
+            return out
+
+        def draft(url):
+            return bool((looks.get(url) or {}).get("isDraft"))
+
+        def covered(url):
+            """Those whose merge the request for `url` stands for. One that is ready keeps its own under a draft."""
+            return [u for u in under(url) if not draft(url) or draft(u)]
+
         def drop(urls):  # merge requests of ended campaigns that no longer hold
             items[:] = [i for i in items if not (i.get("pr") in urls and i["pr"] in last and i["kind"] == "merge" and i.get("source") == "campaign")]
         drop(held)
@@ -847,23 +866,25 @@ def waiting_body(found, unread=(), check=False):
         for t, e, words, below in rows:
             st, url = t["state"], e["url"]
             if url in listed and st.get("linked") and not pr_trouble(looks.get(url)):  # those below wait with it, one request per stack
-                upper.update(dict.fromkeys(below, url))
+                upper.update(dict.fromkeys(under(url), url))
             if url in listed or url in held or not words:
                 continue
             if below and e.get("main", True):
                 if not st.get("linked"):
                     continue  # it comes after the one below
-                if words[0] == "merge" and not (looks.get(url) or {}).get("isDraft"):
-                    upper.update(dict.fromkeys(below, url))
-            mine.append((t, e, words, below if st.get("linked") else []))
-        drop({u for _, e, (kind, _), below in mine if kind == "merge" and not (looks.get(e["url"]) or {}).get("isDraft") for u in below})
+                if words[0] == "merge":
+                    upper.update(dict.fromkeys(covered(url), url))
+            mine.append((t, e, words, under(url)))
+        drop({u for _, e, (kind, _), _ in mine if kind == "merge" for u in covered(e["url"])})
         for t, e, (kind, stops), below in mine:
             url, st = e["url"], t["state"]
             if url in upper and not stops:
                 continue  # the merge of the one above it merges it too
             look, onto = looks.get(url) or {}, f"/tempo:feature --onto {t['task']}"
             what = (f"PR {url} cannot merge: {stops}" if stops else
-                    f"PR {url} is a draft: mark it ready, then merge it" if look.get("isDraft") else
+                    f"PR {url} is a draft: mark it ready, then merge it" if look.get("isDraft") and not below else
+                    f"PR {url} waits on your merge; one GitHub stack: it merges the {len(below)} below it too; mark the drafts as ready "
+                    f"first: {', '.join(u for u in [*below[::-1], url] if draft(u))}" if any(map(draft, [url, *below])) else
                     f"PR {url} waits on your merge" + (f"; one GitHub stack: it merges the {len(below)} below it too" if below else ""))
             todo = "move the PR onto its new base" if stops and stops.startswith("its base is still") else "<what to do>"
             unsure = check and unverified(look) or not look.get("state")
