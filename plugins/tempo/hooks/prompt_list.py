@@ -15,11 +15,31 @@ import json
 import os
 import re
 import sys
+import threading
 from pathlib import Path
 
 SCRIPTS = Path(__file__).resolve().parent.parent / "skills" / "orchestrator" / "scripts"
 CLAIM = re.compile(r"\b(?:merged|approved|landed|shipped|all done)\b", re.I)
 MAX_PRS = 8
+LIST_S = 2.5  # seconds the list may take to build: hooks.json ends the hook after 5
+
+
+def fresh():
+    """The items of the waiting list as they are now; None when that fails or takes longer than LIST_S: the stored rows are
+    the same list as it was last brought in line."""
+    got = []
+
+    def look():
+        try:
+            import tempo_dash
+            got.append(tempo_dash.waiting(check=False)["items"])
+        except Exception:  # noqa: BLE001
+            pass
+
+    worker = threading.Thread(target=look, daemon=True)
+    worker.start()
+    worker.join(LIST_S)
+    return got[0] if got else None
 
 
 def main():
@@ -42,12 +62,8 @@ def main():
         gone = tempo_state.person_here()
         found, block, notes = tempo_state.asks(), "", []
         if gone is not None and gone >= tempo_asks.AWAY_S:
-            try:
-                import tempo_dash
-                items = tempo_dash.waiting(check=False)["items"]
-            except Exception:  # noqa: BLE001 - the stored rows are the same list as it was last brought in line
-                items = tempo_asks.rows(found)
-            block = tempo_asks.block(items)
+            items = fresh()
+            block = tempo_asks.block(tempo_asks.rows(found) if items is None else items)
             if block:
                 notes.append("TEMPO: the person is back after a while and was shown this list of what waits on them:\n" + block)
         for a in tempo_asks.asked_by(data.get("session_id"), found):

@@ -1390,10 +1390,16 @@ def cmd_tick(say=print):
     return 0
 
 
-# Items of the waiting list that were told when they came up: tempo_state.py wait and fleet send those themselves.
-def _told(a):
-    return a["source"] in ("task", "gone") or a["source"] == "fleet" and a["kind"] != "orphaned" \
+def _fleet_told(a):
+    """Fleet's own event told this item when it came up (`event`), so only its reminders are left to send."""
+    return a["source"] == "fleet" and a["kind"] != "orphaned" \
         or a["source"] == "campaign" and a["kind"] in ("question", "gate-pr", "blocked", "stalled", "failed")
+
+
+def _muted(a):
+    """The fleet's kill switches cover the item: `fleet.notify: false` of its worker, or TEMPO_FLEET_NOTIFY=0."""
+    return bool(a["item"].get("muted")) or os.environ.get("TEMPO_FLEET_NOTIFY") == "0" and (
+        _fleet_told(a) or a["source"] in ("fleet", "campaign") and a["kind"] == "orphaned")
 
 
 def _ask_due(a, pol, t):
@@ -1404,13 +1410,12 @@ def _ask_due(a, pol, t):
             tempo_state.change_ask(a["key"], lambda value, state: value.setdefault("sent", {}).update(session={"at": t}) or state)
         if since is None or t - since < FALLBACK["session_hold_minutes"] * 60:
             return None
-    first = min((x["first"] for x in a["sent"].values() if x.get("first")), default=None)
-    if first is None and (a["item"].get("told") or not pol["alert"]):
+    none = None if _fleet_told(a) or not pol["alert"] else 0
+    if none is None or a["item"].get("told"):
         first = a["asked"]  # told in another way, or no alert is wanted: the reminders count from then
-        return max([m for m in pol["ladder"] if m * 60 <= t - first], default=0 if pol["alert"] else None)
-    if first is None:
-        return 0
-    return max([m for m in pol["ladder"] if m * 60 <= t - first], default=0)
+    else:  # the first try, sent or not: when every try of the alert failed, the next reminder gets new ones
+        first = min((x["first"] for x in a["sent"].values() if x.get("first")), default=t)
+    return max([m for m in pol["ladder"] if m * 60 <= t - first], default=none)
 
 
 def _claim_ask(a, channel, step, t):
@@ -1426,7 +1431,7 @@ def _claim_ask(a, channel, step, t):
             if e["state"] == "sent" or e["tries"] >= MAX_ATTEMPTS or (e["state"] == "sending" and t - e["at"] < STALE_CLAIM):
                 return None
         else:
-            e = {**e, "step": step, "tries": 0}
+            e = {"first": t, **e, "step": step, "tries": 0}
         sent[channel] = {**e, "state": "sending", "tries": e["tries"] + 1, "at": t}
         got.append(True)
         return state
@@ -1436,8 +1441,8 @@ def _claim_ask(a, channel, step, t):
 
 
 def asks_due(say=print):
-    """Send what is due for the asks that no task's wait covers: one alert each on every channel, then the reminders of its
-    kind (question, or external for a PR to merge) until it is closed. What is due for one destination at once is one
+    """Send what is due for the asks that no task's wait covers: one alert each on every channel (fleet sends that of its
+    workers itself), then the reminders of its kind (question, or external for a PR to merge) until it is closed. What is due for one destination at once is one
     message. Quiet hours hold the remote channels. The rows must be fresh (tempo_dash.waiting). Returns how many went out."""
     if _off():
         return 0
@@ -1445,7 +1450,7 @@ def asks_due(say=print):
     quiet_now = {}
     for a in tempo_state.asks():
         i = a["item"]
-        if _told(a) or not i.get("where") or i.get("unsure"):
+        if a["source"] == "task" or _muted(a) or not i.get("where") or i.get("unsure"):
             continue
         s = settings_for(repo_of(i.get("in") or os.getcwd()))
         n = s["notify"]
@@ -1476,9 +1481,7 @@ def asks_due(say=print):
             def end(value, state):
                 e = value["sent"][ch]
                 e["state"] = "sent" if res["ok"] else "failed"
-                if res["ok"]:
-                    e.setdefault("first", t)
-                elif res["final"]:
+                if not res["ok"] and res["final"]:
                     e["tries"] = MAX_ATTEMPTS
                 return state
             repeated(lambda: tempo_state.change_ask(a["key"], end), f"the end of {ch} for {a['id']}")

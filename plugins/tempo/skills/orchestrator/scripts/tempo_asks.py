@@ -10,11 +10,12 @@ derive is on the list as its `item` says.
 Usage: tempo_asks.py <command> [args]
   add    --kind KIND (--file F | --text T) [--recommend R] [--campaign ID] [--node N] [--pr URL] [--blocks B] [--repo DIR]
                          record a question this session asks a person: it is on the list, sends one alert and its reminders,
-                         until `close`. With --pr it closes by itself once that PR merged or closed. The same question again
-                         (same campaign, node, kind and PR, else words) updates its row. KIND is a free word: scope, replan,
-                         skip, merge, cleanup, question. Prints `ASK: A-n <question>` and how to close it.
+                         until `close`. With --pr it closes by itself once that PR merged or closed. The same words again
+                         (for the same campaign or repo, node, kind and PR) are the same row; other words are a question of
+                         their own, so close the one they replace. KIND is a free word: scope, replan, skip, merge,
+                         cleanup, question. Prints `ASK: A-n <question>` and how to close it.
   close  A-n [--answer W] [--why W]
-                         the question is answered or no longer needed. For the PR of a finished task, or a session that ended:
+                         the question is answered or no longer needed. For a PR to merge, or a session that ended:
                          leave it off the list from now on. Any other ask is refused: it ends when its wait does.
   check  [--repo DIR]    ask GitHub now about every PR that TEMPO records as open for this repo: one `OPEN: <url> ...` line for
                          each that is, `UNVERIFIED: <url> ...` for one GitHub did not answer for, then `CHECK: ...`
@@ -156,16 +157,26 @@ def sync(body, begun=0.0):
         if key is None or i.get("id"):
             continue
         keep.add(key)
-        item = {**{k: i.get(k) for k in ("where", "what", "from", "who", "file", "since", "answer", "in", "pr", "unsure", "told")}, "under": None}
+        item = {**{k: i.get(k) for k in ("where", "what", "from", "who", "file", "since", "answer", "in", "pr", "unsure", "told", "muted")}, "under": None}
         a = known.get(key)
+        if a and a["state"] != "OPEN" and tempo_state.ask_dismissed(a["key"], a["why"]):
+            continue
         if not a or a["state"] != "OPEN" or a["kind"] != i["kind"] or any(a["item"].get(k) != v for k, v in item.items()):
             write.append({"kind": i["kind"], "item": item, "asked": i["since"], **(
                 {"dir": i["task"][0], "seq": i["task"][1]} if i.get("task") else {"key": key, "source": i["source"]})})
     if write:
         tempo_state.put_asks(write)
     lost = [str(u["where"]) for u in body["unreadable"]]
+    if lost:
+        import tempo_dash
+        looks = tempo_dash.live_cache()
 
     def unread(a):
+        if a["key"].startswith("pr|") and lost:
+            if (looks.get(a["key"][3:]) or {}).get("state") in tempo_dash.CLOSED:
+                return False  # GitHub settled it
+            # a campaign or a finished task lists it, whichever wrote the row
+            return any(w == "PRs" or w.startswith("campaign") or os.path.isabs(w) for w in lost)
         if a["source"] in ("campaign", "fleet"):
             return any(w.startswith(a["source"]) for w in lost)
         return any(w == "tasks" or w == a["item"].get("dir") or os.path.isabs(w) for w in lost)
@@ -191,7 +202,7 @@ def label(body):
     out = []
     for i in body["items"]:
         a = known.get(tuple(i["task"]) if i.get("task") else i.get("key"))
-        if a and a["why"] and a["source"] in ("pr", "gone"):
+        if a and tempo_state.ask_dismissed(a["key"], a["why"]):
             continue
         out.append({**i, "id": a["id"]} if a else i)
     body["items"] = out
@@ -221,7 +232,7 @@ def add(kind, text, recommend=None, campaign=None, node=None, pr=None, blocks=No
     if not said:
         sys.exit("tempo_asks: the question is empty")
     repo = str(Path(repo or os.getcwd()).resolve())
-    same = [campaign or repo, node or "", kind, pr or ("" if campaign and node else said)]
+    same = [campaign or repo, node or "", kind, pr or "", said]
     key = "session|" + hashlib.sha256("|".join(same).encode("utf-8")).hexdigest()[:16]
     sid = os.environ.get("CLAUDE_CODE_SESSION_ID") or None
     item = {"where": f"campaign {campaign}" + (f"/{node}" if node else "") if campaign else f"{Path(repo).name} session",
@@ -229,7 +240,7 @@ def add(kind, text, recommend=None, campaign=None, node=None, pr=None, blocks=No
             "question": said[:2000], "from": "you", "who": "person", "file": str(Path(file).resolve()) if file else None, "in": repo,
             "pr": pr, "campaign": campaign, "node": node, "session": sid,
             "answer": "in the session that asked" + (f"; when it is closed: claude --resume {sid}" if sid else "")}
-    tempo_state.put_asks([{"key": key, "source": "session", "kind": kind, "item": item}])
+    tempo_state.put_asks([{"key": key, "source": "session", "kind": kind, "item": item, "again": True}])
     return next(a for a in tempo_state.asks() if a["key"] == key)
 
 
@@ -240,7 +251,7 @@ def close(ident, answer=None, why=None):
         return False, f"no ask {ident}"
     if a["state"] != "OPEN":
         return True, f"{a['id']} is closed already"
-    if a["source"] in ("task", "campaign", "fleet"):
+    if a["source"] in ("task", "campaign", "fleet") and not a["key"].startswith("pr|"):
         return False, f"{a['id']} ends when its wait does; answer it with: {a['item'].get('answer') or '/tempo:waiting'}"
     said = " ".join((answer or why or "closed").split())[:2000]
     tempo_state.change_ask(a["key"], lambda value, state: value.update(why=said, answered=bool(answer)) or "CLOSED")

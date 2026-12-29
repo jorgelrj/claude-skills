@@ -3926,14 +3926,26 @@ def _note_wait(db, uid, old, new):
                  {"stage": new.get("stage"), "file": str(new["waiting"])}, uid, seq)
 
 
-def _put_ask(db, key, source, kind, item, task_uid=None, seq=None, asked=None):
-    """Write the ask `key` as open. One that is there keeps its number and what was sent for it, a closed one too: a need
-    that comes back sends no second alert."""
-    row = db.one("SELECT uid, state, kind, value FROM asks WHERE machine_id = ? AND source_key = ?", (_machine(db), key))
+ASK_FLAP_S = 1800  # an ask that is back so soon after it was closed is the same one: its alert went out already
+
+
+def ask_dismissed(key, why):
+    """Whether a person took this PR or ended session off the list for good (tempo_asks.close)."""
+    return bool(why) and key.startswith(("pr|", "gone|"))
+
+
+def _put_ask(db, key, source, kind, item, task_uid=None, seq=None, asked=None, again=False):
+    """Write the ask `key` as open. One that is there keeps its number and what was sent for it. A closed one that comes
+    back after ASK_FLAP_S, or with `again`, is a new need: it is alerted anew. One that a person dismissed stays closed."""
+    row = db.one("SELECT uid, state, kind, closed_at, value FROM asks WHERE machine_id = ? AND source_key = ?", (_machine(db), key))
     if row:
         value = _loads(row["value"])
+        if row["state"] != "OPEN" and ask_dismissed(key, value.get("why")):
+            return
         after = {**value, "item": {**(value.get("item") or {}), **item}}
         if row["state"] != "OPEN":
+            if again or not row["closed_at"] or time.time() - tempo_db.epoch_seconds(row["closed_at"]) > ASK_FLAP_S:
+                after = {"item": after["item"]}
             _update(db, "asks", {"uid": row["uid"]}, {"kind": kind, "state": "OPEN", "closed_at": None,
                                                      "asked_at": asked or _stamp(), "value": _json(after)})
         elif row["kind"] != kind or not _same(value, after):
@@ -3974,15 +3986,15 @@ def asks(closed=False):
 
 
 def put_asks(found):
-    """Write each of the asks `found` as open: {key, source, kind, item, asked}, or for a task's wait {dir, seq, kind,
-    item, asked}, which is dropped when the task moved on. Returns nothing."""
+    """Write each of the asks `found` as open: {key, source, kind, item, asked, again}, or for a task's wait {dir, seq,
+    kind, item, asked}, which is dropped when the task moved on. Returns nothing."""
     _require_import()
     placed = [(a, _locate(a["dir"])[1] if a.get("dir") else None) for a in found]
     with _backend().write() as db:
         for a, task in placed:
             asked = tempo_db.utc_text(a["asked"]) if a.get("asked") else None
             if not a.get("dir"):
-                _put_ask(db, a["key"], a["source"], a["kind"], a["item"], asked=asked)
+                _put_ask(db, a["key"], a["source"], a["kind"], a["item"], asked=asked, again=bool(a.get("again")))
                 continue
             now = db.one("SELECT status, wait_seq FROM tasks WHERE uid = ?", (task["uid"],)) if task else None
             if now and now["status"] == "WAITING-ON-JORGE" and (now["wait_seq"] or 0) == a["seq"]:

@@ -620,13 +620,15 @@ def waiting_body(found, unread=(), check=False):
                 bad.append({"where": d, "why": str(e)})
 
     def add(kind, where, what, answer, folder, who="you", file=None, since=None, key=None, source=None, task=None,
-            pr=None, session=False):
-        """task: (folder, state) of the task whose wait it is. session: the session that runs it acts on it."""
+            pr=None, session=False, worker=None):
+        """task: (folder, state) of the task whose wait it is. session: the session that runs it acts on it. worker: the
+        fleet record it is about, whose `fleet.notify: false` mutes its alerts."""
         if task and tempo_asks.audience(file, task[1].get("refused")) == "session" and tempo_notify.held(
                 task[0], task[1], {"session_hold_minutes": tempo_asks.SESSION_HOLD_MIN}, tempo_notify.clock()):
             session = True
         items.append({"kind": kind, "where": where, "what": tempo_state.shown(" ".join(str(what).split())), "from": who, "file": file, "since": since,
                       "answer": answer, "in": folder, "pr": pr, "who": "session" if session else "person",
+                      "muted": True if worker and not (worker.get("fleet") or {}).get("notify", True) else None,
                       **({"task": [real(task[0]), task[1].get("wait_seq") or 0]} if task else {"key": key, "source": source})})
 
     def campaigns():
@@ -641,6 +643,10 @@ def waiting_body(found, unread=(), check=False):
             what, who, file, since = nd["text"], "you", nd["question"], nd["ended"]
             fill = nd["actions"][0]["fill"] if nd["actions"] else ""
             st, task = state(d), None
+            try:
+                worker = tempo_fleet.load(nd["key"]) if nd["key"] else None
+            except tempo_state.StoreError:  # fleet() names it
+                worker = None
             if st and nd["kind"] in ("question", "gate-pr", "merge"):
                 own = st.get("status") == "WAITING-ON-JORGE"
                 task = (d, st) if own else next(iter(tempo_fleet.child_waits(st)), None) if nd["kind"] != "merge" else None
@@ -648,7 +654,6 @@ def waiting_body(found, unread=(), check=False):
                 asked, who, _, since = asks(*task)
                 what = asked if nd["kind"] == "question" else what
             elif nd["kind"] in ("blocked", "stalled", "orphaned"):
-                worker = tempo_fleet.load(nd["key"])
                 since = tempo_fleet.quiet_since(worker) if worker else None
             if nd["not_taken"] and "not taken" not in what:
                 what += f" ({nd['not_taken']})"
@@ -656,7 +661,9 @@ def waiting_body(found, unread=(), check=False):
                 (fill.strip().replace("--max-usd  --max-hours", "--max-usd <usd> --max-hours <h>")
                  + (" <answer>" if " answer " in fill else "")), nd["repo"], who, file, since, task=task, pr=nd["pr"],
                 source="campaign", key=f"pr|{nd['pr']}" if nd["kind"] in ("merge", "blocked-pr") and nd["pr"] else
-                f"campaign|{nd['campaign']}|{nd['node'] or ''}|{nd['kind']}|{nd['pr'] or ''}",
+                f"campaign|{nd['campaign']}|{nd['node'] or ''}|{nd['kind']}|{nd['pr'] or ''}"
+                + (f"|{nd['run'] or worker and worker.get('supervisor_pid')}" if nd["kind"] in ("cap", "campaign-orphaned", "orphaned") else ""),
+                worker=worker if nd["kind"] in ("question", "gate-pr", "blocked", "stalled", "failed", "orphaned") else None,
                 session=nd["session"] and tempo_notify.campaign_watched(nd["campaign"]))
             if d:
                 done.add(d)
@@ -679,7 +686,8 @@ def waiting_body(found, unread=(), check=False):
             if d:
                 done.add(d)  # its own supervisor watches it: no session of its own is no news
             quiet = tempo_fleet.quiet_since(rec)
-            row = {"source": "fleet", "key": f"fleet|{key}|{rec.get('created')}|{status}"}
+            row = {"source": "fleet", "worker": rec, "key": f"fleet|{key}|{rec.get('created')}|{status}"
+                   + (f"|{rec.get('supervisor_pid')}" if status == "ORPHANED" else "")}
             if status == "ORPHANED":
                 add("orphaned", f"fleet {key}", "its supervisor died; nothing watches the worker", "/tempo:fleet repair",
                     rec["repo"], since=quiet, **row)
@@ -740,12 +748,12 @@ def waiting_body(found, unread=(), check=False):
 
     def prs():
         """Drop what a merge settled, and list the PRs of finished tasks that no campaign lists."""
-        nodes = set()  # a campaign that runs, or ended today, lists its own
+        nodes = set()  # a campaign that has not ended lists its own
         import tempo_campaign
         for rec in tempo_campaign.records([]):
-            if rec["state"] != "STOPPED" and tempo_campaign.listed(rec, 24, time.time()):
+            if rec["state"] not in tempo_campaign.FINAL_STATES:
                 nodes |= {real(n["task_dir"]) for n in rec["nodes"].values() if n.get("task_dir")}
-        ended = [t for t in found if t["state"].get("status") == "DONE" and t["dir"] not in nodes | done]
+        ended = [t for t in found if t["state"].get("status") == "DONE" and t["dir"] not in nodes]
         targets = [(i["pr"], i["in"]) for i in items if i.get("pr")]
         stuck = {t["dir"]: open_prs(t["state"]) for t in found
                  if t["state"].get("status") == "WAITING-ON-JORGE" and t["state"].get("stage") == "CI-WAIT"}
@@ -763,7 +771,7 @@ def waiting_body(found, unread=(), check=False):
             url, gone = i.get("pr"), i["kind"] == "closed-pr"
             if url and i["kind"] != "gate-pr" and not gone and over(url):
                 items.remove(i)
-                if i["source"] == "session":
+                if i.get("source") == "session":
                     items.append({**i, "settled": f"its PR is {looks[url]['state'].lower()}"})
             elif url and i["kind"] == "merge" and (merge_words(looks.get(url)) or ("", None))[1]:
                 i.update(kind="blocked-pr", what=f"PR {url} cannot merge: {merge_words(looks[url])[1]}")

@@ -69,10 +69,10 @@ Each wait is listed once: by its campaign, else its fleet worker, else its task.
 - **PRs are checked first.** The command asks GitHub about each PR on the list, at most once every 120 s. A merged or closed one is gone. When GitHub does not answer, the line stays and says so.
 - **What a session does by itself is a `SESSION:` line, at the end.** That is a conflict in a running campaign (it rebuilds the node), a stalled worker, and a question the session may answer for you with the recommendation, for as long as it watches its workers. After 10 minutes such a question is yours.
 - **Every item is a record in the store.** It is written when the wait starts and closed when the wait is settled, so it survives a compaction and a restart of the watcher.
-- **One alert per item.** It goes to the channels of [Notifications](../README.md#notifications), and its reminders stop when the item is settled. Questions remind after 15, 60 and 240 minutes, PRs to merge after 240.
+- **One alert per item.** It goes to the channels of [Notifications](../README.md#notifications), and its reminders stop when the item is settled. Questions remind after 15, 60 and 240 minutes, PRs to merge after 240. When every try of the alert failed, the next reminder tries again. A need that was settled and comes back more than 30 minutes later is alerted anew.
 - **The full list comes to you** when you write in any session after 30 minutes away from all of them, and after a compaction (the first five, and how many more).
 - **"All merged" is checked.** When you say so and TEMPO knows of an open PR in that repo, the session checks GitHub and tells you which one is still open before it goes on.
-- **Take something off the list** with `tempo_asks.py close A-7 --why "..."`: a finished task's PR you leave open, an ended session, or a question a session asked. A task's own question ends with its answer.
+- **Take something off the list** with `tempo_asks.py close A-7 --why "..."`: a PR you leave open, an ended session, or a question a session asked. A task's own question ends with its answer.
 
 With nothing waiting it prints `WAITS: nothing waits on you`. A record that cannot be read is an `UNREADABLE:` line and the command never says "nothing" then; a store that cannot be used ends it with exit 5, old files that wait for their import with exit 4.
 

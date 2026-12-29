@@ -111,16 +111,44 @@ class Asks(unittest.TestCase):
         [line] = self.lines()
         self.assertIn(f"PR {URL.format(2)} waits on your merge; one GitHub stack: it merges the 1 below it too", line)
 
-    def test_a_conflict_of_a_campaign_is_its_sessions(self):
-        d = self.done("T-1", 1)
+    def campaign(self, d, **state):
         plan = {"version": 1, "id": "camp-1", "title": "Demo", "repo": str(self.root), "source": {"kind": "pasted", "ref": None},
                 "backend": None, "edges": [], "nodes": [{"id": "A", "key": "T-1", "ticket": None, "title": "x", "flow": "feature",
                                                         "lane": "S", "heavy": False, "request": "x", "decided": [], "questions": []}]}
         settings = tempo_campaign.merge_settings({})
         rec = tempo_campaign.new_record(plan, str(self.root / "plan.json"), str(self.root), settings, 3, tempo_campaign.analyze(plan, settings))
-        rec["state"] = "RUNNING"
+        rec.update({"state": "RUNNING", **state})
         rec["nodes"]["A"].update(status="DONE", task="T-1", task_dir=str(d), prs=[{"url": URL.format(1), "state": "OPEN", "ci": "green"}])
         tempo_campaign._save(rec)
+        return rec
+
+    def test_the_pr_of_a_campaign_that_ended_stays_until_it_is_closed_for_good(self):
+        self.campaign(self.done("T-1", 1))
+        self.looks = {URL.format(1): GREEN}
+        self.assertIn("WAITS: A-1 campaign camp-1/A", self.lines()[0])
+        tempo_state.change_record("campaign", "camp-1", lambda r: r.update(state="DONE", ended=time.time()))
+        [line] = self.lines()
+        self.assertIn("WAITS: A-1 root/T-1", line)
+        for part in ("open_prs", "live_cache"):  # its folder, or the PRs, cannot be read: nothing was settled
+            with mock.patch.object(tempo_dash, part, side_effect=[RuntimeError("x")] if part == "open_prs" else [{}, RuntimeError("x"), {}]):
+                self.lines(check=False)
+            self.assertEqual([a["id"] for a in tempo_state.asks()], ["A-1"])
+        self.assertEqual(self.run_asks("close", "A-1", "--why", "parked")[0], 0)
+        self.due(10)
+        self.due(300 * 60)
+        self.assertEqual((tempo_state.asks(), self.sent), ([], []))
+
+    def test_a_second_cap_is_alerted_again(self):
+        d = self.done("T-1", 1)
+        self.looks = {URL.format(1): {**GREEN, "state": "MERGED"}}
+        for usd in (5, 9):
+            self.campaign(d, state="CAPPED", reason=f"max_usd {usd}")
+            tempo_state.change_record("campaign", "camp-1", lambda r: r["settings"].update(max_usd=usd))
+            self.due()
+        self.assertEqual(len(self.sent), 2, self.sent)
+
+    def test_a_conflict_of_a_campaign_is_its_sessions(self):
+        self.campaign(self.done("T-1", 1))
         self.looks = {URL.format(1): {**GREEN, "mergeable": "CONFLICTING"}}
         tempo_state.change_record("watcher", "campaign:camp-1", lambda w: w.update(session="s-9", pid=os.getpid(), beat=time.time()))
         [_, line] = self.lines()
@@ -148,12 +176,19 @@ class Asks(unittest.TestCase):
                                   "yes", "--repo", str(self.root))
         ident = out.split()[1]
         self.assertEqual((code, out.splitlines()[0]), (0, f"ASK: {ident}  Leave B out?"))
-        self.run_asks("add", "--kind", "scope", "--text", "Leave B out, or later?", "--campaign", "c-1", "--node", "B")
-        [line] = self.lines()
-        self.assertIn(f"WAITS: {ident} campaign c-1/B", line)
-        self.assertIn("Leave B out, or later?", line)
-        self.assertEqual(self.run_asks("close", ident, "--answer", "yes")[0], 0)
+        again = ("add", "--kind", "scope", "--text", "Which  colour?", "--campaign", "c-1", "--node", "B")
+        self.run_asks(*again)
+        self.run_asks(*again)
+        first, second = self.lines()  # another question of the same kind on the same node replaces nothing
+        self.assertIn(f"WAITS: {ident} campaign c-1/B", first)
+        self.assertIn("Which colour?", second)
+        self.due()
+        for a in tempo_state.asks():
+            self.assertEqual(self.run_asks("close", a["id"], "--answer", "yes")[0], 0)
         self.assertEqual(self.lines(), ["WAITS: nothing waits on you"])
+        self.run_asks(*again)  # asked anew: told anew
+        self.due(60)
+        self.assertEqual(len(self.sent), 2, self.sent)
 
     def test_a_question_about_a_pr_closes_when_it_merged(self):
         self.run_asks("add", "--kind", "merge", "--text", "Merge it?", "--pr", URL.format(5), "--repo", str(self.root))
@@ -195,6 +230,42 @@ class Asks(unittest.TestCase):
         self.looks[URL.format(2)] = {**GREEN, "state": "MERGED"}
         self.due(1000 * 60)
         self.assertEqual(len(self.sent), 3)
+
+    def test_a_need_that_comes_back_later_is_alerted_again(self):
+        row = {"key": "campaign|c|A|closed-pr|", "source": "campaign", "kind": "closed-pr", "item": {"where": "campaign c/A", "what": "x"}}
+        for back, alerts in ((0, 1), (60, 1), (tempo_state.ASK_FLAP_S + 60, 2)):
+            with mock.patch.object(tempo_state.time, "time", lambda now=time.time() + back: now):
+                tempo_state.put_asks([row])
+                tempo_notify.asks_due(lambda line: None)
+            self.assertEqual(len(self.sent), alerts, back)
+            tempo_state.change_ask(row["key"], lambda value, state: "CLOSED")
+
+    def test_a_failed_alert_is_tried_again_at_the_next_reminder(self):
+        self.done("T-1", 1)
+        self.looks = {URL.format(1): GREEN}
+        with mock.patch.object(tempo_notify.channels, "send", lambda *a: {"ok": False, "final": False, "reason": "offline"}):
+            for minute in (0, 5, 10, 15):
+                self.due(minute * 60)
+        self.due(20 * 60)
+        self.assertEqual(self.sent, [])
+        self.due(241 * 60)
+        self.due(600 * 60)
+        self.assertEqual(len(self.sent), 1)
+
+    def test_what_fleet_told_is_reminded_and_a_session_that_ended_is_alerted(self):
+        for key, kind in (("fleet|K|1|BLOCKED", "blocked"), ("gone|d|1", "gone")):
+            tempo_state.put_asks([{"key": key, "source": key.split("|")[0], "kind": kind, "item": {"where": kind, "what": "x"}}])
+        now = time.time()
+        told = []
+        for minute in (0, 14, 16, 17, 61):
+            with mock.patch.object(tempo_notify.time, "time", lambda: now + minute * 60):
+                before = len(self.sent)
+                tempo_notify.asks_due(lambda line: None)
+                told.append(["blocked" in s for s in self.sent[before:]])
+        self.assertEqual(told, [[False], [], [True], [], [True]])
+        with mock.patch.dict(os.environ, {"TEMPO_FLEET_NOTIFY": "0"}), mock.patch.object(tempo_notify.time, "time", lambda: now + 241 * 60):
+            tempo_notify.asks_due(lambda line: None)
+        self.assertNotIn("blocked", self.sent[-1])
 
     def test_whose_question_it_is(self):
         def esc(n, kind, recommend="Take (a).", context="", header="Raised by: architect"):
@@ -244,6 +315,10 @@ class Asks(unittest.TestCase):
         self.assertIn("1 thing waits on you\nWAITS: A-1 root/T-1", shown)
         self.assertIn("A-1", context)
         self.assertEqual(self.prompt("and now?"), ("", ""))  # once
+        with mock.patch.object(tempo_dash, "waiting", lambda check: time.sleep(0.2)), mock.patch.object(prompt_list, "LIST_S", 0.01):
+            self.assertIn("A-1 root/T-1", self.prompt("hi", away=7200)[0])  # too slow: the stored rows
+        with mock.patch.object(tempo_asks, "rows", lambda found: []):
+            self.assertIn("A-1 root/T-1", self.prompt("hi", away=7200)[0])  # the fresh list is used
         with mock.patch.dict(os.environ, {"TEMPO_FLEET": "K"}):
             self.assertEqual(self.prompt("hi", away=7200), ("", ""))
 
