@@ -3,7 +3,8 @@
 
 Everything that waits on a person, or on the session that runs a campaign or a fleet, is one row of the store's `asks`,
 named A-n: a task's wait (written by `tempo_state.py wait` itself), a need of a campaign or a fleet worker, the green PR of
-a finished task, a session that ended in the middle of a task, and a question a session asked itself (`add`). A row is
+a finished task, a session that ended in the middle of a task, a question a session asked itself (`add`), and a permission
+prompt nobody answered for two minutes (hooks/ask_prompt.py; answered only in its session). A row is
 closed when its wait is settled. A new source of asks needs no change here: any open row of a source this script does not
 derive is on the list as its `item` says.
 
@@ -25,6 +26,7 @@ Exit 0 ok, 1 refused, 4 old files not imported, 5 the store cannot be used.
 """
 import argparse
 import hashlib
+import json
 import os
 import re
 import subprocess
@@ -115,10 +117,13 @@ def for_person(items):
 
 
 def rows(open_asks=None):
-    """The list as the stored rows have it, first the one to act on first: no other read, so a hook can ask for it."""
-    out = []
+    """The list as the stored rows have it, first the one to act on first. It reads nothing else but whether a permission
+    prompt is still open, for LOOK_S at most, so a hook can ask for it."""
+    out, looked = [], {}
     for a in tempo_state.asks() if open_asks is None else open_asks:
         i = a["item"]
+        if a["source"] == "prompt" and prompt_open(i, looked, LOOK_S) is False:
+            continue
         if a["source"] == "task" and not i.get("where") and not i.get("under"):  # nothing looked at it since its wait was written
             d = Path(a["dir"])
             i = {"where": f"{d.parent.parent.name}/{d.name}", "what": f"question at {i.get('stage')}",
@@ -131,7 +136,7 @@ def rows(open_asks=None):
 
 def ordered(items):
     """What needs a person first, a question or gate before all else, a PR to merge last, then the longest wait first."""
-    rank = {"question": 0, "gate-pr": 0, "blocked": 0, "merge": 2, "pr-conflict": 2}
+    rank = {"permission": 0, "question": 0, "gate-pr": 0, "blocked": 0, "merge": 2, "pr-conflict": 2}
     return sorted(items, key=lambda i: (i.get("who") == "session", rank.get(i.get("kind"), 1), i.get("since") or time.time()))
 
 
@@ -190,19 +195,18 @@ def sync(body, begun=0.0):
             # another item stands for it: its parent's wait, or the campaign that has its answer on the way
             tempo_state.change_ask(a["key"], lambda value, state: value.update(item={**value["item"], "where": None, "under": True}) or "OPEN")
     for i in body["items"]:
-        if i.get("source") == "session" and i.get("settled"):
+        if i.get("settled"):
             tempo_state.change_ask(i["key"], lambda value, state: value.update(why=i["settled"]) or "CLOSED")
-    body["items"] = [i for i in body["items"] if not i.get("settled")]
     return label(body)
 
 
 def label(body):
-    """Give the items the ids of their rows, and leave out what a person took off the list (`close`)."""
+    """Give the items the ids of their rows, and leave out what is settled or a person took off the list (`close`)."""
     known = {(a["dir"], a["seq"]) if a["source"] == "task" else a["key"]: a for a in tempo_state.asks(closed=True)}
     out = []
     for i in body["items"]:
         a = known.get(tuple(i["task"]) if i.get("task") else i.get("key"))
-        if a and tempo_state.ask_dismissed(a["key"], a["why"]):
+        if i.get("settled") or a and tempo_state.ask_dismissed(a["key"], a["why"]):
             continue
         out.append({**i, "id": a["id"]} if a else i)
     body["items"] = out
@@ -265,6 +269,103 @@ def of_campaign(cid):
 
 def asked_by(session, open_asks):
     return [a for a in open_asks if a["source"] == "session" and session and a["item"].get("session") == session]
+
+
+# ---------- permission prompts ----------
+
+LOOK_S = 1.5  # seconds a hook may wait for Claude Code's answer
+TAIL = 1 << 20  # bytes of a transcript that are read for the call a prompt is about
+CALL_WORDS = ("command", "file_path", "notebook_path", "url", "description")  # the first of these says what a call does
+
+
+def claude_sessions(claude=None, config=None, limit=5):
+    """{session id: its entry} of the running sessions, by `claude agents --json`; None when that cannot be read. claude: the
+    program that the session's hook found, for a caller with another PATH. config: its CLAUDE_CONFIG_DIR."""
+    exe = claude if claude and os.path.isfile(claude) else tempo_os.which("claude")
+    env = {k: v for k, v in os.environ.items() if k != "CLAUDE_CONFIG_DIR"}
+    if config:
+        env["CLAUDE_CONFIG_DIR"] = config
+    try:
+        r = subprocess.run([exe or "", "agents", "--json"], capture_output=True, text=True, encoding="utf-8", errors="replace",
+                           stdin=subprocess.DEVNULL, timeout=limit, env=env, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+        return {s["sessionId"]: s for s in json.loads(r.stdout) if s.get("sessionId")} if r.returncode == 0 else None
+    except (OSError, ValueError, TypeError, AttributeError, subprocess.SubprocessError):
+        return None
+
+
+def tool_calls(transcript):
+    """({id: (name, what it does)} of the last answer's tool calls without a result, {ids with one}) at a transcript's end."""
+    calls, last, ended = {}, None, set()
+    try:
+        with open(transcript or "", "rb") as f:
+            f.seek(max(0, f.seek(0, os.SEEK_END) - TAIL))
+            lines = f.read().splitlines()
+    except OSError:
+        return {}, ended
+    for text in lines:
+        if b'"tool_use"' not in text and b'"tool_result"' not in text:
+            continue
+        try:
+            message = json.loads(text)["message"]
+            for part in message["content"]:
+                if part.get("type") == "tool_result":
+                    ended.add(part["tool_use_id"])
+                elif part.get("type") == "tool_use":
+                    if message.get("id") != last:
+                        calls, last = {}, message.get("id")
+                    given = part.get("input") or {}
+                    calls[part["id"]] = (part["name"], next((str(given[k]) for k in CALL_WORDS if given.get(k)), ""))
+        except (ValueError, KeyError, TypeError, AttributeError):  # half a line, or another format
+            continue
+    return {k: v for k, v in calls.items() if k not in ended}, ended
+
+
+def prompt_item(session, transcript, cwd, since):
+    """The list's item of the permission prompt that session `session` shows since `since`."""
+    calls, _ = tool_calls(transcript)
+    return {"where": f"{Path(cwd).name} session", "from": "you", "who": "person", "in": cwd, "since": since, "session": session,
+            "answer": "allow or refuse it in that session", "transcript": transcript, "calls": sorted(calls),
+            "claude": tempo_os.which("claude"), "config": os.environ.get("CLAUDE_CONFIG_DIR")}
+
+
+def prompt_open(item, looked=None, limit=5):
+    """Whether the session still shows its prompt: False once it was answered or the session is gone, None when neither Claude
+    Code nor the transcript tells. looked: what claude_sessions said, kept for the other prompts of one look."""
+    if item.get("calls") and set(item["calls"]) <= tool_calls(item.get("transcript"))[1]:
+        return False
+    looked = {} if looked is None else looked
+    of = (item.get("claude"), item.get("config"))
+    if of not in looked:
+        looked[of] = claude_sessions(*of, limit)
+    found = looked[of]
+    if found is None or item["session"] not in found:
+        return False if found is not None and item.get("listed") else None
+    now = found[item["session"]]
+    item["listed"], item["name"] = True, now.get("name")
+    return now.get("status") == "waiting" and now.get("waitingFor") != "input needed"  # that is a question of its own
+
+
+def add_prompt(item):
+    """Write the prompt of `item` as an ask. Whether it did: not when it was answered, when nothing says that it is open, or
+    when a row stands for it already (one session shows one prompt at a time)."""
+    calls, _ = tool_calls(item.get("transcript"))
+    still = prompt_open(item)
+    if still is False or still is None and not (item["calls"] and calls):
+        return False
+    for a in tempo_state.asks():
+        if a["source"] == "prompt" and a["item"].get("session") == item["session"]:
+            if prompt_open(a["item"]) is not False:
+                return False
+            tempo_state.change_ask(a["key"], lambda value, state: value.update(why="answered") or "CLOSED")
+    import tempo_evidence
+    said = " or ".join(f"{name}: {what}" if what else name for name, what in calls.values())
+    said = " ".join(tempo_evidence.redact(tempo_state.shown(said)).split())  # an alert may leave this machine
+    item = {**item, "what": "a permission prompt is open" + (f": {said[:200]}{'...' if len(said) > 200 else ''}" if said else "")}
+    if item.get("name"):
+        item["where"] += f" {item['name']}"
+    tempo_state.put_asks([{"key": f"prompt|{item['session']}|{int(item['since'])}", "source": "prompt", "kind": "permission",
+                           "item": item, "asked": item["since"]}])
+    return True
 
 
 def near(folder, cwd):

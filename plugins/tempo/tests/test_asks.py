@@ -1,4 +1,5 @@
-"""Tests for the waiting list's record (tempo_asks.py), its alerts and the hook that shows it (hooks/prompt_list.py).
+"""Tests for the waiting list's record (tempo_asks.py), its alerts and the hooks that show it (hooks/prompt_list.py) and
+put a permission prompt on it (hooks/ask_prompt.py).
 
 Run: python3 -m unittest discover -s <plugin>/tests -v
 """
@@ -18,6 +19,7 @@ PLUGIN = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(PLUGIN / "skills" / "orchestrator" / "scripts"))
 sys.path.insert(0, str(PLUGIN / "hooks"))
 import state_seed  # noqa: E402
+import ask_prompt  # noqa: E402
 import prompt_list  # noqa: E402
 import tempo_asks  # noqa: E402
 import tempo_campaign  # noqa: E402
@@ -353,6 +355,88 @@ class Asks(unittest.TestCase):
     def test_the_session_is_told_what_it_asked(self):
         self.run_asks("add", "--kind", "scope", "--text", "Leave B out?", "--repo", str(self.root))
         self.assertIn("you asked A-1: Leave B out?", self.prompt("yes")[1])
+
+    # ---------- permission prompts ----------
+
+    def session(self, waiting=None, sid="p-1"):
+        return {sid: {"sessionId": sid, "name": "demo", "status": "waiting" if waiting else "busy", **({"waitingFor": waiting} if waiting else {})}}
+
+    def transcript(self, *ended, calls=(("c-1", "Bash", {"command": "npm test --token=abc123def"}),)):
+        lines = [{"type": "assistant", "message": {"id": "m-1", "content": [{"type": "tool_use", "id": i, "name": n, "input": g}]}} for i, n, g in calls]
+        lines += [{"type": "user", "message": {"content": [{"type": "tool_result", "tool_use_id": i}]}} for i in ended]
+        path = self.tmp / "t.jsonl"
+        path.write_text("".join(json.dumps(x) + "\n" for x in lines), encoding="utf-8")
+        return path
+
+    def notified(self, *looks, cwd=None, **data):
+        """Run the notification hook on a clock of its own: `looks` is what Claude Code says at each look, the last one from
+        then on. Returns the seconds it took."""
+        now, looks = [time.time()], list(looks)
+        start = now[0]
+        clock = mock.Mock(time=lambda: now[0], sleep=lambda s: now.__setitem__(0, now[0] + s))
+        payload = {"session_id": "p-1", "cwd": str(cwd or self.root), "transcript_path": str(self.tmp / "t.jsonl"), "hook_event_name": "Notification",
+                   "message": "Claude needs your permission", "notification_type": "permission_prompt", **data}
+        out = io.StringIO()
+        with mock.patch.object(ask_prompt, "time", clock), mock.patch.object(sys, "stdin", io.StringIO(json.dumps(payload))), \
+                mock.patch.object(tempo_asks, "claude_sessions", lambda *a: looks.pop(0) if len(looks) > 1 else looks[0]), \
+                contextlib.redirect_stdout(out):
+            ask_prompt.main()
+        self.assertEqual(out.getvalue(), "")  # it says and decides nothing
+        return now[0] - start
+
+    def test_a_prompt_open_for_two_minutes_is_listed_alerted_once_and_gone_when_answered(self):
+        (self.root / ".tempo").mkdir()
+        tempo_state.person_here()  # a store is there
+        self.transcript()
+        shown = self.session("permission prompt")
+        self.assertAlmostEqual(self.notified(shown), 114, delta=1)  # with the 6 s before the notification
+        self.notified(shown)  # another prompt of the same answer: the session shows one at a time
+        with mock.patch.object(tempo_asks, "claude_sessions", lambda *a: shown):
+            [line] = self.lines()
+            self.assertIn("WAITS: A-1 root session demo", line)
+            self.assertIn("a permission prompt is open: Bash: npm test --token=<redacted>  answer: allow or refuse it in that session", line)
+            self.due()
+            self.due(60)
+            self.assertEqual(len(self.sent), 1)
+        for gone in (self.session(), {}):  # allowed, its command still runs; or the session is gone
+            with mock.patch.object(tempo_asks, "claude_sessions", lambda *a: gone):
+                self.assertEqual(tempo_asks.rows(), [])
+                self.assertIn("nothing waits on you", self.lines()[0])
+        self.assertEqual(tempo_state.asks(), [])
+        self.due(3600)
+        self.assertEqual(len(self.sent), 1)
+
+    def test_a_prompt_that_is_answered_or_not_tempos_is_never_written(self):
+        shown = self.session("permission prompt")
+        self.transcript()
+        tempo_state.person_here()
+        self.assertEqual(self.notified(shown), 0)  # no .tempo here
+        (self.root / ".tempo").mkdir()
+        self.assertLess(self.notified(shown, self.session(), shown), 25)
+        self.assertEqual(self.notified(shown, notification_type="idle_prompt"), 0)
+        for name, value in (("TEMPO_FLEET", "K"), ("CLAUDE_CODE_ENTRYPOINT", "sdk-cli")):
+            with mock.patch.dict(os.environ, {name: value}):
+                self.assertEqual(self.notified(shown), 0)
+        self.assertEqual(tempo_state.asks(closed=True), [])
+
+    def test_without_claude_codes_answer_the_transcript_tells(self):
+        (self.root / ".tempo").mkdir()
+        tempo_state.person_here()
+        self.notified(None)  # neither says that a prompt is open
+        self.assertEqual(tempo_state.asks(), [])
+        self.transcript()
+        self.notified(None)
+        with mock.patch.object(tempo_asks, "claude_sessions", lambda *a: None):
+            self.assertIn("A-1 root session", self.lines()[0])
+            self.transcript("c-1")
+            self.assertIn("nothing waits on you", self.lines()[0])
+
+    def test_the_prompt_hook_runs_in_the_background_and_on_no_other_event(self):
+        hooks = json.loads((PLUGIN / "hooks" / "hooks.json").read_text(encoding="utf-8"))["hooks"]
+        found = {event: h for event, entries in hooks.items() for e in entries for h in e["hooks"] if "ask_prompt.py" in h["command"]}
+        self.assertEqual(list(found), ["Notification"])
+        self.assertIs(found["Notification"]["async"], True)
+        self.assertEqual([e["matcher"] for e in hooks["Notification"]], ["permission_prompt"])
 
 
 if __name__ == "__main__":

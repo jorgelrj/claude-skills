@@ -1470,6 +1470,16 @@ class Admission(Base):
                 mock.patch.object(tc.subprocess, "run", fake_run):
             self.assertIsNone(tc.machine()["free_pct"])
 
+    def test_low_memory_holds_new_starts_on_windows_too(self):
+        env = {k: v for k, v in os.environ.items() if k != "TEMPO_CAMPAIGN_MACHINE"}
+        with mock.patch.dict(os.environ, env, clear=True), mock.patch.object(tc.sys, "platform", "win32"), \
+                mock.patch.object(tc.tempo_os, "memory", lambda: (32000, 1600)):
+            m = tc.machine()
+            self.assertEqual((m["ram_mb"], m["free_pct"], m["swap_mb"]), (32000, 5, None))
+            self.assertEqual(tc.machine_hold(m, tc.merge_settings({"max_load": 0}), [], 1000), "memory: 5% free (min 10)")
+            with mock.patch.object(tc.tempo_os, "memory", lambda: None):
+                self.assertIsNone(tc.machine()["free_pct"])
+
     def test_an_oversized_node_runs_alone(self):
         self.campaign(self.plan([node("A", lane="S"), node("BIG", weight=9)]))
         self.tick()

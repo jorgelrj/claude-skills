@@ -198,7 +198,7 @@ waiting at an older version's GATE-PR or merge wait, or at CI-WAIT, holds neithe
 `max_sessions`, also counts other repos' workers and hand-started TEMPO sessions) (a node whose fleet supervisor died,
 shown ORPHANED, keeps the weight and slot its record's stored status held; a node at work frees them only when its
 worker is known to have ended, one at a usage limit, queued or relaunching keeps them until repair or its end), and
-the machine is not short of memory, swapping or overloaded. With only usage readings older than
+the machine is not short of memory, swapping or overloaded (Windows: memory only). With only usage readings older than
 campaign.usage_stale_minutes (15), the usage is
 unknown: one node at a time until a fresh reading comes, for at most hold_max_minutes (then it goes on without
 one), and never with campaign.usage_max_pct null. Heavy nodes also wait while
@@ -1414,6 +1414,10 @@ def machine():
             m = re.search(r"used\s*=\s*([\d.]+)([MG])", sh(["sysctl", "vm.swapusage"]))
             if m:
                 out["swap_mb"] = int(float(m.group(1)) * (1024 if m.group(2) == "G" else 1))
+        elif sys.platform == "win32":  # no swap and no load average there: their holds stay off
+            total, free = tempo_os.memory() or (0, 0)
+            if total:
+                out["ram_mb"], out["free_pct"] = total, int(100 * free / total)
         elif Path("/proc/meminfo").exists():
             info = {}
             for line in Path("/proc/meminfo").read_text().splitlines():

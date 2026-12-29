@@ -79,7 +79,7 @@ Ready nodes start by priority, then the critical path first, then the longest wo
 
 New starts wait (a hold) while:
 
-- free memory is under `min_free_pct` (on macOS the share of free + inactive + speculative pages, from `vm_stat`; on Linux `MemAvailable`), swap grew by `swap_growth_mb` in the last 5 minutes, used swap is at or above `max_swap_pct` percent of installed memory, or the load per CPU is over `max_load`;
+- free memory is under `min_free_pct` (on macOS the share of free + inactive + speculative pages, from `vm_stat`; on Linux `MemAvailable`; on Windows the available physical memory), swap grew by `swap_growth_mb` in the last 5 minutes, used swap is at or above `max_swap_pct` percent of installed memory, or the load per CPU is over `max_load`. On Windows only free memory is read: the swap and load checks stay off there;
 - the usage readings are older than `usage_stale_minutes`: then one node at a time, for `hold_max_minutes` at most (see [Stops, resumes and usage limits](#stops-resumes-and-usage-limits));
 - for a heavy node, `max_emulators` emulators or simulators are in use. The count is the emulators running on the machine (yours too), or the campaign's heavy nodes at work at BUILD, INTEGRATE, QA or JOINT-QA (or before their stage is known) when there are more (one may still be booting its emulator), plus the heavy nodes started in the same poll. A heavy node parked at CI-WAIT, waiting on you or in review frees its emulator slot unless an emulator is running (waiting on a question, it still keeps its weight and fleet slot). When this alone keeps every ready node waiting, it shows as the hold `emulators: 1 in use (max 1)`.
 

@@ -745,11 +745,13 @@ def waiting_body(found, unread=(), check=False):
 
     def questions():
         """What a session asked itself, and every other open ask that no part above finds anew."""
+        looked = {}
         for a in tempo_state.asks():
             i = a["item"]
             if a["source"] not in tempo_asks.DERIVED and i.get("where"):
                 items.append({"file": None, "answer": None, "in": None, "from": "you", "who": "person", "pr": None, **i, "id": a["id"],
-                              "kind": a["kind"], "source": a["source"], "key": a["key"], "since": i.get("since") or a["asked"]})
+                              "kind": a["kind"], "source": a["source"], "key": a["key"], "since": i.get("since") or a["asked"],
+                              **({"settled": "answered"} if a["source"] == "prompt" and tempo_asks.prompt_open(i, looked) is False else {})})
 
     def prs():
         """Drop what a merge settled, and list the PRs of finished tasks that no campaign lists."""
