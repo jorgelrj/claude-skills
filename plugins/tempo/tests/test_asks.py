@@ -321,6 +321,10 @@ class Asks(unittest.TestCase):
         for a, want in (("one extension round", None), ("re-spec that area", None), ("Go on with F-1 left open and listed in the PR", "HIGH"),
                         ("Stop fixing, continue to QA with F-1 noted", "HIGH"), ("Go on to QA and open pull request with F-1 listed", "HIGH")):
             self.assertEqual(code(1, "LOOP-LIMIT", critical="NO", a=a, context="F-1 HIGH: token leak; round 3 failed"), want, a)
+        # the reason for another round may name what is wrong now
+        self.assertIsNone(code(1, "LOOP-LIMIT", critical="NO", a="one extension round", context="F-1 HIGH: token leak",
+                               recommend="(a), because F-1 leaves AC-1 unmet and a HIGH finding must not ship."))
+        self.assertEqual(code(1, "LOOP-LIMIT", critical="NO", a="one extension round", context="F-1 HIGH: token leak", recommend="(a), and leave F-1 open."), "HIGH")
         esc(1, "CI-STUCK")
         self.assertEqual(code(2, "CI-STUCK", critical="NO"), "NO-RECOMMENDATION")  # its recommendation was taken once
         # what the recommended choice does, whatever the file claims
@@ -354,6 +358,14 @@ class Asks(unittest.TestCase):
         gate = esc(1, "GATE-SPEC", critical="NO", a="approve")  # the options of the esc file are not those of D-2
         for words, question, fits in (("(b)", "D-2: Which side?", True), ("(b)", "", False), ("(a), D-2: a", "", False), ("(a), D-2: b", "", True)):
             self.assertEqual(tempo_asks.not_recommended(gate, words, question) is None, fits, (words, question))
+        # one escalation with several questions: each is read and held to its own recommendation
+        several = Path(esc(1, "COSTLY", critical="NO", recommend="D-1: a, because it is shorter.\nD-2: b, because D-1 needs it."))
+        several.write_text(several.read_text().replace("- (a) keep it\n- (b) leave it", "- D-1: Which name?\n  - (a) total\n  - (b) sum\n- D-2: Which side?\n  - (a) left\n  - (b) right"))
+        self.assertIsNone(tempo_asks.critical(several))
+        for words, question, fits in (("D-1: a, D-2: b", "", True), ("D-1: b, D-2: a", "", False), ("yes", "", True), ("(b)", "D-2: Which side?", True), ("(b)", "D-1: Which name?", False)):
+            self.assertEqual(tempo_asks.not_recommended(several, words, question) is None, fits, (words, question))
+        several.write_text(several.read_text().replace("D-2: b, because D-1 needs it.", "D-2: NIL"))
+        self.assertEqual((tempo_asks.critical(several) or (None,))[0], "NO-RECOMMENDATION")
         (self.tmp / "plan.md").write_text("# Plan\n\n## 7 Open decisions\n- D-1: Which name? Options: (a) x (b) y. Recommended: a.\n")
         self.assertEqual(tempo_asks.audience(str(self.tmp / "plan.md")), "session")
         (self.tmp / "plan.md").write_text("# Plan\n\n## 7 Open decisions\n- D-1: Which name? Recommended: NIL\n")

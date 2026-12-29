@@ -156,8 +156,19 @@ def _named(said, options):
     return {letter for letter, head in heads.items() if len(head) > 1 and f" {head} " in f" {flat(said)} "}
 
 
+def _tagged(said):
+    """{tag: its words} of an answer to several questions, `D-1: a, D-2: b`; {} when it does not start with a tag."""
+    split = re.split(r"\b([DQ]-\d+)\b(?=\s*(?:[:=(\u2192]|->|and\b|&|,)|\s+[a-z]\s*(?:[,.;]|$))", said)  # not "because D-1 needs it"
+    return dict(zip(split[1::2], split[2::2])) if len(split) > 1 and not re.search(r"\w", split[0]) else {}
+
+
 def _pick(said, options):
     """(the letters it recommends, what they do and why), or None: no recommendation that can be read."""
+    parts = [x for x in _tagged(said).values() if re.sub(r"\band\b|\W", "", x)] if options else []  # not "D-1 and D-2: a"
+    if parts:
+        picks = [_pick(x.lstrip(" :=\u2192->"), options) for x in parts]
+        names = set().union(*(x[0] for x in picks)) if all(picks) else set()
+        return (names, "\n".join([said, *(options[x] for x in sorted(names))])) if names else None
     m = LEAD.match(said)
     led = m and m.group(m.lastindex).lower() in options
     if not said.strip() or not led and NO_PICK.search(said) or not options and m:
@@ -273,9 +284,11 @@ def critical(file, refused=None):
     retry = lambda t: bool(re.search(r"\bqa\b|integrat", t.split("\n## ", 1)[0], re.I))  # noqa: E731
     if kind in RETRIES and earlier or kind == "LOOP-LIMIT" and retry(text) and any(map(retry, earlier)):
         return "NO-RECOMMENDATION", f"the second {kind}: the first recommendation did not settle it"
-    ships, loop = SHIPS.search(pick), kind in ("FIX-CHAIN", "LOOP-LIMIT")
+    loop = kind in ("FIX-CHAIN", "LOOP-LIMIT")
+    act = re.sub(r"\bbecause\b.*?(?=\.\s|\n|\Z)", " ", pick, flags=re.I) if loop else pick  # "another round, because F-1 leaves AC-1 unmet"
+    ships = SHIPS.search(act)
     does = "\n".join(options[x] for x in names) if (options := _options(_plain(_section(text, 4)))[1]) else pick  # not its reason
-    leaves = ships or loop and (LEAVES.search(pick) or not FIXES.search(does))
+    leaves = ships or loop and (LEAVES.search(act) or not FIXES.search(does))
     if leaves or loop and earlier and not retry(text):
         if HIGH.search(NO_HIGH.sub(" ", everything)):
             return "HIGH", "a HIGH finding is open"
@@ -294,13 +307,16 @@ def not_recommended(file, words, question=""):
         name, section = GATES[_kind_in(text)]
         gate = path.with_name(name), section
     known = {name: (asked, options, pick) for name, _, asked, options, pick in (_decisions(*gate) or [] if gate else [])}
-    said = re.split(r"\b(D-\d+)\b", words)  # "D-1: a, D-2: b"
+    options, pick = (None, None) if gate else (_options(_plain(_section(text, 4)))[1], _recommended(text))
+    if pick and options:  # one escalation with several questions
+        known = {x: ("", options, (_named(part.lstrip(" :=\u2192->"), options) or pick[0], "")) for x, part in _tagged(_plain(_section(text, 5))).items()}
+    said = re.split(r"\b([DQ]-\d+)\b", words)  # "D-1: a, D-2: b"
     parts = [(said[k], said[k + 1].lstrip(" :=\u2192->")) for k in range(1, len(said), 2) if said[k] in known]
     if not parts:
         flat = lambda t: " ".join(re.findall(r"\w+", t.lower()))  # noqa: E731
-        on = [x for x in re.findall(r"\bD-\d+\b", question) if x in known] or [
+        on = [x for x in re.findall(r"\b[DQ]-\d+\b", question) if x in known] or [
             x for x, (asked, *_) in known.items() if flat(question) and flat(question) in flat(asked)]
-        parts = [(x, words) for x in on or (known if path.name in GATES else ())]
+        parts = [(x, words) for x in on or (known if path.name in GATES or not gate else ())]
     judged = [(x, part, known[x][1], known[x][2]) for x, part in parts]
     if path.name not in GATES and (len(said) > 1 or not judged):
         judged = [*judged, ("it", said[0] if judged else words, _options(_plain(_section(text, 4)))[1], _recommended(text))]
