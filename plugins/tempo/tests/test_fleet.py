@@ -3866,6 +3866,17 @@ class Watch(Base):
                 self.assertEqual(self.run_watch([], max_s=0.000001)[0][:6], "FLEET:")  # started again: not twice
                 self.assertTrue(self.fleet("status", "--wait", "A-1").startswith("A-1  PAUSED"))
 
+    def test_a_watcher_started_again_shows_the_worker_that_still_waits(self):
+        d = self.worker("A-1", "T-001")
+        (d / "esc-1.md").write_text("## 1 Question\nWhich?\n\n## 2 Kind\nBEHAVIOUR-CHANGE\n\n## 5 Recommendation\n(a)\n")
+        self.state("wait", d, "esc-1.md")
+        self.set("A-1", status="WAITING")
+        first = self.run_watch([], once=True)
+        self.assertIn("NEEDS SESSION: A-1", first)
+        self.assertNotIn("OPEN:", "\n".join(first))
+        again = self.run_watch([], max_s=0.000001)
+        self.assertRegex(again[0], r"^OPEN: 1 still open: A-1 WAITING T-001 \S+ \S+/esc-1\.md \(session\)$")
+
     def test_a_worker_started_while_the_watcher_is_about_to_end_keeps_it_running(self):
         """Review of #200: a start or resume during the watcher's last poll printed that the watcher runs, then the
         watcher ended on records read before it. It now looks again under the lock NOTIFY reads, and clears its pid

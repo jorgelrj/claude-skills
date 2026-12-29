@@ -490,6 +490,8 @@ test('waitLine: quiet when nothing waits, one item and a count when several do, 
   expect(waitLine(toWaits({}), 0)).toBeUndefined() // an older dashboard server
   expect(line([])).toBeUndefined()
   expect(line([item])).toBe('waits on you: campaign c-1/A (2h 5m): question at SPEC: Which way? · /tempo:campaign answer c-1 A <answer>')
+  expect(line([{ ...item, id: 'A-7', who: 'person' }])).toContain('waits on you: A-7 campaign c-1/A (2h 5m)')
+  expect(line([{ ...item, who: 'session' }])).toBeUndefined() // the campaign's session answers it
   expect(line([item, item, item])).toContain(' · +2 more: /tempo:waiting')
   expect(line([], [{ where: 'fleet', why: 'x' }])).toBe('1 record could not be read: /tempo:waiting')
 })

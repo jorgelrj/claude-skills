@@ -177,6 +177,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 if __name__ == "__main__":  # on a fixed Python, before anything else
     import tempo_python  # noqa: E402
     tempo_python.switch(required=not tempo_python.helps())
+import tempo_asks  # noqa: E402
 import tempo_ci  # noqa: E402
 import tempo_notify  # noqa: E402
 import tempo_os  # noqa: E402
@@ -215,7 +216,7 @@ RESET_RE = re.compile(r"(?i)resets?\s+(?:at\s+)?(?:(?:[A-Z][a-z]{2,8})\s+(\d{1,2
                       r"(?:\s*\(([^)]+)\))?")
 WORKING_RE = re.compile(r"(?i)esc to interrupt")
 PARK_GRACE = 120.0  # idle seconds before the session of a worker whose PR is stuck (CI-STUCK) is closed
-ANSWER_GRACE = 120.0  # idle seconds after an answer before a question that is still open is reported again
+ANSWER_GRACE = 75.0  # idle seconds after an answer before a question that is still open is reported again
 LEDGER_MAX = 600  # how long a supervisor repeats a ledger row the store refuses
 SENDING_MAX = 300.0  # seconds a `sending` mark holds: longer than wake's probe and send can take
 LAUNCH_WAIT_S = 15.0  # how long `stop` lets the live supervisor record the session it is starting
@@ -2134,6 +2135,8 @@ def finish(rec, st, claimed=False):
         rec = update(rec["key"], status=status, reason=why if status != "DONE" else None, ended=now()) or rec
     pr = pr_of(st)
     tell(rec, status, f"{rec.get('task')} {status}" + (f": {pr}" if pr else (f": {st.get('next')}" if st.get("next") else "")))
+    if pr:
+        tempo_asks.spawn_sync()  # the PR waits on a merge now
     log(rec["key"], f"task {status}")
     ledger(rec, status)  # last: a supervisor may have to repeat it
     return None
@@ -3676,11 +3679,43 @@ def watch_sig(rec, st, status):
             f"{(asked(st) or '') if status == 'WAITING' else ''}")
 
 
+def needs_who(rec, st, status):
+    """JORGE or SESSION, whose move a worker's stop is, None when nobody's: the kind of its questions says it, a dialog
+    needs a person, and a stalled or lost worker is looked at by the session first."""
+    if status == "WAITING":
+        own = st and st.get("status") == "WAITING-ON-JORGE"
+        found = [(rec.get("task_dir"), st)] if own else child_waits(st) if st else []
+        files = [Path(folder) / cs["waiting"] for folder, cs in found if folder and cs.get("waiting")]
+        refused = any(cs.get("refused") for _, cs in found) or str(rec.get("not_taken") or "").startswith("answer not taken")
+        return "SESSION" if files and all(tempo_asks.audience(f, refused) == "session" for f in files) else "JORGE"
+    return {"BLOCKED": "JORGE", "STALLED": "SESSION", "ORPHANED": "SESSION"}.get(status)
+
+
+def open_line(told):
+    """`OPEN:` the workers in scope that still wait or are stuck and that the lines `told` do not name; "" when none."""
+    out = []
+    for rec in records([]):
+        try:
+            status = shown_status(rec)
+            if status not in NEEDS_YOU | {"ORPHANED"} or not allowed(rec) or any(x.split(" ", 1)[0] == rec["key"] for x in told):
+                continue
+            st = task_state(rec) if rec.get("cwd") else None
+            asks = (waiting_line(rec, st) or "").replace("TEMPO WAITING: ", "").replace("\n", ", ") if status == "WAITING" else ""
+            out.append(f"{rec['key']} {status} {asks}".rstrip() + f" ({'session' if needs_who(rec, st, status) == 'SESSION' else 'Jorge'})")
+        except tempo_state.StoreError:  # watch_step names it
+            continue
+    return f"OPEN: {len(out)} still open: " + "; ".join(out) if out else ""
+
+
 def worker_lines(rec, st, status=None):
     """The worker's line, its `TEMPO WAITING:` line when it waits on a question, and one line per PR."""
+    status = status or rec["status"]
     out = [line_of(rec, st)]
-    if (status or rec["status"]) == "WAITING" and waiting_line(rec, st):
+    if status == "WAITING" and waiting_line(rec, st):
         out.append(waiting_line(rec, st))
+    who = needs_who(rec, st, status)
+    if who:
+        out.append(f"NEEDS {who}: {rec['key']}")
     out += pr_lines(pr_status(st, rec.get("task_dir")))
     return out
 
@@ -3826,7 +3861,7 @@ def watch(once=False, max_s=None):
                 print(f"FLEET: the watcher ends after {max_s:g} s; start it again to keep watching", flush=True)
                 return 0
             time.sleep(min(15.0, poll_seconds()))
-    printed = False
+    printed, first = False, True
     while True:
         w = watch_file()
         if w.get("pid") != me:
@@ -3851,9 +3886,11 @@ def watch(once=False, max_s=None):
                 print(f"tempo_fleet: {e}", file=sys.stderr, flush=True)
                 own, moved, memory = [], True, None
             lines, live = lines + own, live or moved
-            if lines:
-                print("\n".join(lines), flush=True)
-                printed = True
+            if lines or first:
+                still, first = open_line(lines), False  # what was told before and still stands: it wakes nobody by itself
+                if lines or still:
+                    print("\n".join([*lines, *([still] if still else [])]), flush=True)
+                printed = printed or bool(lines)
             if memory is not None:
                 _save_session(memory)  # only now: these lines reached the reader
             w.update(seen=seen, beat=now())

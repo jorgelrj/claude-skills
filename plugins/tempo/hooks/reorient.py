@@ -8,13 +8,17 @@ gates and escalations), the command that shows its state and its next action.
 
 Which tasks: the open ones this session registered (tempo_procs.py's session registry); when it has none, the open
 ones under the .tempo/ folders of the working directory and the folders above it. An ended task (DONE, FAILED,
-ABORTED) gets no note. No open task: prints nothing.
+ABORTED) gets no note.
 
-It reads only task states and the session registry, through tempo_state.py, and writes nothing. On a Python that may not
+It also shows what waits on the person, so that a question asked before the compaction is not lost with it: the waiting
+list as its stored rows have it (tempo_asks.py), at most five, to the person and to the model, and the campaign this
+session watches with its watch command. Not in a fleet worker, which has one task. No open task and nothing that waits:
+prints nothing.
+
+It reads only the store, through tempo_state.py and tempo_asks.py, and writes nothing. On a Python that may not
 open the store it runs again on the recorded one. A folder whose state cannot be read is left out. Any other error, a
 store that cannot be read too, prints nothing, so the session goes on: the guards say that they are off. hooks.json runs it with the matcher `compact`, beside the matcher-less check_update.py entry, which also
-fires on compact: that one prints a top-level systemMessage, this one hookSpecificOutput.additionalContext, so the two
-never set the same key.
+fires on compact: each prints its own JSON, and Claude Code shows both.
 """
 import json
 import os
@@ -113,6 +117,34 @@ def note(d, s):
     return line
 
 
+def waiting(session, raw):
+    """(the block of the waiting list or "", the notes for the model) of a session that is no fleet worker."""
+    if os.environ.get("TEMPO_FLEET"):
+        return "", []
+    tempo_state = access()
+    import tempo_asks
+    with tempo_state.short_waits():
+        if tempo_state.hook_dirs(0, raw) is None:
+            return "", []
+        found, notes = tempo_state.asks(), []
+        block = tempo_asks.block(tempo_asks.rows(found), MAX_TASKS)
+        if block:
+            notes.append("TEMPO: this waits on the person, over every session of this machine. Keep it in mind, and name what this session "
+                         "asked and has no answer for:\n" + block)
+        mine = [a["id"] for a in tempo_asks.asked_by(session, found)]
+        if mine:
+            notes.append(f"This session asked {', '.join(mine)}: close each with `python3 {(SCRIPTS / 'tempo_asks.py').as_posix()} close <id> "
+                         "--answer \"<the words>\"` once it is answered.")
+        for name, w in tempo_state.records("watcher", "campaign:", unreadable=[]).items():
+            cid = name.partition(":")[2]
+            rec = tempo_state.record("campaign", cid) if session and w and w.get("session") == session else None
+            if rec and rec.get("state") not in ("DONE", "PARTIAL", "STOPPED"):
+                notes.append(f"This session runs the campaign {cid}: read commands/campaign.md step 10 of {PLUGIN.as_posix()} again, and "
+                             f"keep `python3 {(SCRIPTS / 'tempo_campaign.py').as_posix()} status {cid} --wait` running in the background. "
+                             "Its first lines say what is still open.")
+    return block, notes
+
+
 def main():
     raw = sys.stdin.read()
     try:
@@ -127,12 +159,17 @@ def main():
         lines = [note(d, s) for d, s in open_tasks(cwd, raw)]
     except tempo_state.Reran:
         return
-    if not lines:
-        return
+    try:
+        block, notes = waiting(data.get("session_id"), raw)
+    except Exception:  # noqa: BLE001 - the notes on the tasks still go out
+        block, notes = "", []
     text = ("TEMPO: the conversation was compacted while these TEMPO tasks are open. The summary does not carry the "
             f"orchestrator's rules: re-read the named sections of {SKILL.as_posix()} (and §0 for the script paths) "
             "before you act on a task you are running here. Ignore a task another session runs.\n" + "\n".join(lines))
-    print(json.dumps({"hookSpecificOutput": {"hookEventName": "SessionStart", "additionalContext": text}}))
+    text = "\n".join([*([text] if lines else []), *notes])
+    if text:
+        print(json.dumps({**({"systemMessage": "TEMPO: " + block} if block else {}),
+                          "hookSpecificOutput": {"hookEventName": "SessionStart", "additionalContext": text}}))
 
 
 if __name__ == "__main__":

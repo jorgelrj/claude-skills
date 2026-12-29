@@ -977,8 +977,8 @@ class DryRun(Case):
             con.execute("UPDATE tasks SET label = 'T-001'")
             con.commit()
             before = (sha(self.store), sha(f"{self.store}-wal"))
-            later = tempo_db.Migration(3, ("ALTER TABLE tasks ADD COLUMN owner TEXT NOT NULL DEFAULT ''",), False)
-            with mock.patch.multiple(tempo_db, MIGRATIONS=[*tempo_db.MIGRATIONS, later], SCHEMA=3):
+            later = tempo_db.Migration(tempo_db.SCHEMA + 1, ("ALTER TABLE tasks ADD COLUMN owner TEXT NOT NULL DEFAULT ''",), False)
+            with mock.patch.multiple(tempo_db, MIGRATIONS=[*tempo_db.MIGRATIONS, later], SCHEMA=tempo_db.SCHEMA + 1):
                 self.assertTrue(any(x.startswith("DELETE: ") for x in self.run_import(dry_run=True)))
             self.assertEqual((sha(self.store), sha(f"{self.store}-wal")), before)
 

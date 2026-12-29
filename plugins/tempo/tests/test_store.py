@@ -1678,10 +1678,10 @@ class Kinds(Case):
         self.assertEqual([k for k, _ in unread], [str(self.task)])
 
     def test_a_new_kind_needs_only_a_table_and_an_entry(self):
-        table = tempo_db.Migration(3, (tempo_db._table("notes", "uid TEXT PRIMARY KEY", "name TEXT NOT NULL",
+        table = tempo_db.Migration(tempo_db.SCHEMA + 1, (tempo_db._table("notes", "uid TEXT PRIMARY KEY", "name TEXT NOT NULL",
                                                        "value TEXT NOT NULL", "UNIQUE (machine_id, name)"),), True)
         kind = tempo_state.Kind("notes", ("name",), True, "fleet", "make")
-        with mock.patch.multiple(tempo_db, MIGRATIONS=[*tempo_db.MIGRATIONS, table], SCHEMA=3), \
+        with mock.patch.multiple(tempo_db, MIGRATIONS=[*tempo_db.MIGRATIONS, table], SCHEMA=tempo_db.SCHEMA + 1), \
                 mock.patch.dict(tempo_state.KINDS, {"note": kind}):
             tempo_state.change_record("note", "b", lambda rec: rec.update(text="two"))
             tempo_state.change_record("note", "a", lambda rec: rec.update(text="one"))
