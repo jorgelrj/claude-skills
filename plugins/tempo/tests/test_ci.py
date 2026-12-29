@@ -610,6 +610,14 @@ class MergeAndReview(StubBase):
         self.assertTrue(out.startswith("GREEN:"), out)
         self.assertIn("2 of 2 in GitHub stack 4", out)
         self.assertNotIn("NOT in line", out)
+        head, cache = {**PR, "url": "https://github.com/o/r/pull/7", "baseRefName": "feat/a", "headRefOid": "7" * 40}, {}
+        stack = lambda sha: {"number": 4, "open": True, "base": {"ref": "main"}, "pull_requests": [  # noqa: E731
+            {**member(6, "feat/a"), "head": {"ref": "feat/a", "sha": sha}}, member(7, "feat/b")]}
+        import tempo_stack
+        with mock.patch.object(tempo_stack, "Ctx"), mock.patch.object(tempo_stack, "stack_of", side_effect=[stack("6" * 40), stack("8" * 40)]), \
+                mock.patch.object(tempo_ci, "gh", lambda cwd, *a: json.dumps({"status": "diverged" if "8" * 40 in a[-1] else "ahead"})):
+            tempo_ci.stack_of(self.tmp, head, cache)
+            self.assertIn("NOT in line with #6", " ".join(tempo_ci.stack_notes(self.tmp, head, cache)))  # pushed during the watch
         self.put("compare.json", {"status": "diverged"})  # GitHub still says CLEAN
         self.assertIn("NOT in line with #6 below it: update feat/b before the stack is merged", watch())
 

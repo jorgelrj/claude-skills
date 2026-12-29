@@ -681,22 +681,26 @@ def pr_state(st):
     return (main or {}).get("state") or ("OPEN" if st.get("pr") else None)
 
 
-def lacks(repo, st, among):
-    """The branch of `among` below the task whose last push the task's own pushed branch does not hold, else None. Reads
-    only what this checkout last saw of the remote; what git cannot say is no answer. For a PR in a GitHub stack: GitHub
-    keeps calling one CLEAN that fell behind the one below it."""
+def holds(repo, st, branch):
+    """Whether the task's own pushed branch holds the last push of `branch`; None when git cannot say. Reads only what this
+    checkout last saw of the remote."""
     mine = st.get("task_branch")
-    if not mine or not st.get("linked"):
+    if not mine or not branch:
         return None
     try:
-        for x in st.get("below") or []:
-            if x["branch"] in among:
-                remote = pick_remote(str(repo), mine, None) or "origin"
-                if git(str(repo), "merge-base", "--is-ancestor", *(f"refs/remotes/{remote}/{b}" for b in (x["branch"], mine)), check=False).returncode == 1:
-                    return x["branch"]
+        remote = pick_remote(str(repo), mine, None) or "origin"
+        code = git(str(repo), "merge-base", "--is-ancestor", *(f"refs/remotes/{remote}/{b}" for b in (branch, mine)), check=False).returncode
     except (OSError, RuntimeError, subprocess.TimeoutExpired):
-        pass
-    return None
+        return None
+    return {0: True, 1: False}.get(code)
+
+
+def lacks(repo, st, among):
+    """The branch of `among` below the task whose last push the task's own pushed branch does not hold, else None. For a PR in
+    a GitHub stack: GitHub keeps calling one CLEAN that fell behind the one below it."""
+    if not st.get("linked"):
+        return None
+    return next((x["branch"] for x in st.get("below") or [] if x["branch"] in among and holds(repo, st, x["branch"]) is False), None)
 
 
 def out_of_line(tasks):
@@ -720,11 +724,12 @@ def rebased(below, st, onto):
         return None
     base = git(repo, "merge-base", tip, below.tip(onto), check=False).stdout.strip()
 
-    def patch(a, b):
-        text = git(repo, "diff", "--no-ext-diff", "--no-textconv", "--no-color", "--full-index", "--binary", a, b).stdout
-        r = subprocess.run(["git", "-C", str(repo), "patch-id", "--stable"], input=text, capture_output=True, text=True, encoding="utf-8",
-                           errors="replace", timeout=60)
-        return r.stdout.split()[:1]
+    def patch(a, b):  # byte for byte, without the blob names and line numbers: `git patch-id` takes a change of indentation for none
+        r = subprocess.run(["git", "-C", str(repo), "diff", "--no-ext-diff", "--no-textconv", "--no-color", "--no-renames", "--full-index",
+                            "--binary", a, b], capture_output=True, timeout=60)
+        if r.returncode:
+            raise RuntimeError(f"git diff {a[:10]} {b[:10]}: {r.stderr.decode('utf-8', 'replace').strip()}")
+        return [b"@@" if x.startswith(b"@@ ") else x for x in r.stdout.split(b"\n") if not x.startswith(b"index ")]
     return (tip, base) if base and base != tip and patch(st["base_commit"], mine) == patch(base, tip) else None
 
 

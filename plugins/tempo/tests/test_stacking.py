@@ -340,6 +340,16 @@ class Moves(Bench):
         self.github_rebases(other="x\n")
         self.assertIn("ONTO", self.base("below", "--task", self.d))
 
+    def test_an_unpushed_change_of_indentation_is_not_lost_to_a_rebase_by_github(self):
+        self.stacked()
+        self.commit("feat/me", "m3", push=False, me="  1\n")
+        self.git("checkout", "-q", "--detach")
+        self.git("checkout", "-q", "-B", "gh", "feat/me~1")
+        self.git("rebase", "-q", "--onto", "origin/main", self.state()["base_commit"], "gh")
+        self.git("push", "-q", "-f", "origin", "gh:feat/me")
+        self.git("checkout", "-q", "--detach")
+        self.assertIn("ONTO", self.base("below", "--task", self.d))
+
     def test_a_later_push_to_the_lower_pr_puts_the_ended_stack_out_of_line(self):
         self.upper()
         self.git("push", "-q", "origin", "feat/me")

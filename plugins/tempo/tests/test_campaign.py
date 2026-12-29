@@ -690,6 +690,82 @@ class Edges(Base):
         for part in ("the top of A > B, one GitHub stack: it merges those below it too", "mark as ready first, a draft does not merge: B https://github.com/o/r/pull/2", "no checks ran on B"):
             self.assertIn(part, need["text"])
 
+    def test_a_pr_left_over_from_a_skipped_or_failed_node_stops_the_merge_of_the_one_above(self):
+        with mock.patch.object(tc, "contains", lambda *a: (True, "")):
+            tc.look_at_stacks(self.stack())
+        for status, state, base, words in (("SKIPPED", "OPEN", "feat/A", "(open; A is SKIPPED), which a merge would take along"),
+                                           ("FAILED", "CLOSED", "feat/A", "(closed; A is FAILED): reopen that PR"),
+                                           ("ABORTED", None, "feat/A", "the PR of feat/A (A is ABORTED)")):  # a retry forgot the PR
+            r = self.rec()
+            r["nodes"]["A"].update(status=status, retries=9, prs=[{**self.pr(state, "red", 1), "base": "main"}] if state else [])
+            r["nodes"]["B"]["prs"][0]["base"] = base
+            tc._save(r)
+            needs = [x for x in tc.status_body()["campaigns"][0]["needs_you"] if x["node"] == "B"]
+            self.assertEqual([x["kind"] for x in needs], ["blocked-pr"], status)
+            self.assertIn(words, needs[0]["text"])
+            self.assertIn("decide on that PR first", tc.write_summary(r).read_text())
+        # the PR of a node nothing more is done for is still read, so the request comes back
+        self.fleet_set(self.rec()["plan"]["nodes"][0]["key"], status="ABORTED", pr_status=[self.pr("MERGED", "-", 1)])
+        r = self.rec()
+        r["nodes"]["A"].update(fleet_created=self.clock, prs_at=None)
+        r["nodes"]["B"]["prs_at"] = self.clock
+        r["nodes"]["B"]["prs"][0]["base"] = "main"
+        tc._save(r)
+        tc.read_prs(self.rec(), self.clock)
+        self.assertEqual([x["kind"] for x in tc.status_body()["campaigns"][0]["needs_you"] if x["node"] == "B"], ["merge"])
+
+    def test_the_summary_merges_a_stack_from_the_highest_done_node(self):
+        r = self.stack()
+        r["nodes"]["B"]["status"] = "SKIPPED"
+        self.assertIn("1. A https://github.com/o/r/pull/1 (B's PR https://github.com/o/r/pull/2 above it stays open: B is SKIPPED)",
+                      tc.write_summary(r).read_text())
+
+    def test_one_stack_asks_once_also_when_another_node_waits_on_its_lower_pr(self):
+        r = self.stack()
+        next(e for e in r["plan"]["edges"] if e["kind"] == "merged")["from"] = "A"
+        tc._save(r)
+        with mock.patch.object(tc, "contains", lambda *a: (True, "")):
+            tc.look_at_stacks(r)
+        [need] = tc.status_body()["campaigns"][0]["needs_you"]
+        self.assertEqual((need["kind"], need["node"], need["head"]), ("merge", "B", "2" * 40))
+        self.assertIn("; C waits for it", need["text"])
+        self.assertTrue(tc.need_line(need).endswith("  HEAD " + "2" * 40))
+
+    def test_an_ended_campaign_judges_the_line_anew_and_status_reads_the_prs_again(self):
+        import tempo_base
+        with mock.patch.object(tc, "contains", lambda *a: (False, "")):
+            tc.look_at_stacks(self.stack())
+        r = self.rec()
+        r["state"] = "DONE"
+        r["nodes"]["C"].update(status="SKIPPED")
+        for k, n in (("A", 1), ("B", 2)):
+            url, d = f"https://github.com/o/r/pull/{n}", self.repo / ".tempo" / k
+            state_seed.seed_task(d.parent, k, {"status": "DONE", "stage": "DONE", "task_branch": f"feat/{k}", "linked": True, "pr": url})
+            r["nodes"][k].update(task_dir=str(d), fleet_created=self.clock, fleet_moves=0)
+            self.fleet_set(tc.plan_node(r, k)["key"], status="DONE", moves=0, created=self.clock, task_dir=str(d), pr_status=[
+                {**self.pr("OPEN", "green" if k == "A" else "red", n), "head": str(n) * 40}])
+        tc._save(r)
+        self.assertEqual(self.needs(), [("blocked-pr", "B")])  # git cannot say: the last answer stands
+        with mock.patch.object(tempo_base, "holds", return_value=True):
+            self.assertEqual(self.needs(), [("merge", "B")])  # updated since
+            self.assertIn("green at the last look, ", tc.status_body()["campaigns"][0]["needs_you"][0]["text"])
+            out = self.run_main("status", "camp-1")  # B went red after the end
+        self.assertNotIn("the top of A > B", out)
+        self.assertIn("A: its green PR waits on your merge; B above it is not ready", out)
+
+    def test_a_replan_learns_that_the_repo_has_no_stacks(self):
+        import tempo_stack
+        self.campaign(self.plan([node("A"), node("B")]))
+        tc.git(self.repo, "remote", "add", "origin", str(self.repo))
+        f = self.write_plan(self.plan([node("A"), node("B")], [edge("A", "B", "code")]), "next.json")
+        with mock.patch.object(tempo_stack, "offered", lambda cwd: ("OFF", "not offered")):
+            self.assertIn("WARN: this repo cannot use GitHub stacks (not offered)", self.run_main("replan", "camp-1", f))
+        self.assertEqual(self.rec()["settings"]["stacks_off"], "not offered")
+        self.assertIn("they stay ordinary chained PRs", f.with_name("plan.md").read_text())
+        with mock.patch.object(tempo_stack, "offered", lambda cwd: ("UNKNOWN", "no network")):
+            self.run_main("replan", "camp-1", f)
+        self.assertEqual(self.rec()["settings"]["stacks_off"], "not offered")  # no answer changes nothing
+
     def test_contains_asks_git(self):
         def commit(name):
             tc.git(self.repo, "-c", "user.name=t", "-c", "user.email=t@example.com", "commit", "-q", "--allow-empty", "-m", name)

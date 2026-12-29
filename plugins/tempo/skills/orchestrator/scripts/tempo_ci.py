@@ -392,8 +392,13 @@ def stack_of(cwd, head, cache):
 
 
 def stack_notes(cwd, head, cache):
-    """What a GREEN line says of the PR's place in a GitHub stack, and whether it holds the open PR below it."""
-    stack = stack_of(cwd, head, cache)
+    """What a GREEN line says of the PR's place in a GitHub stack, and whether it holds the open PR below it. The stack is read
+    anew: a push to a lower PR moves neither the head nor the base of this one."""
+    fresh = {}
+    stack = stack_of(cwd, head, fresh)
+    if not fresh and stack_of(cwd, head, cache):
+        return ["its place in its GitHub stack could not be read, nor whether it is in line with the PR below it"]
+    cache.update(fresh)
     if not stack:
         return []
     prs, number = stack["pull_requests"], int(pr_label(head.get("url")))
