@@ -4558,11 +4558,17 @@ def _merge_places(db, rows):
             for old, new in moved:
                 row["value"] = row["value"].replace(old, new)
     _take_stored(db, rows, "asks", ("machine_id", "source_key"))  # the store's own row says what was asked and sent since
+    used = {(r["machine_id"], r["number"]) for r in db.all("SELECT machine_id, number FROM asks")}
+    last = max([n for _, n in used] + [row["number"] for row in rows["asks"]], default=0)
+    for row in rows["asks"]:  # a name, A-n, is that of one ask
+        if (row["machine_id"], row["number"]) in used:
+            last += 1
+            row["number"] = last
     # an old file's stored row is the newer truth, and so are its attributes
     files = _take_stored(db, rows, "imported_files", ("machine_id", "path"))
     owners = {**repos, **checkouts}
     rows["attrs"] = [{**row, "owner_uid": owners.get(row["owner_uid"], row["owner_uid"])}
-                     for row in rows["attrs"] if row["owner_uid"] not in files]
+                     for row in rows["attrs"] if row["owner_uid"] not in files and row["name"] != "person_at"]
 
 
 _PLACE = re.compile(r'\{"\$place": \["[^"]*", "(?:[^"\\]|\\.)*"\]\}')

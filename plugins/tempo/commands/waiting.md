@@ -1,5 +1,5 @@
 ---
-description: List everything that waits on you now, over every TEMPO session, fleet and campaign on this machine, with the command that answers each. Read only.
+description: List everything that waits on you now, over every TEMPO session, fleet and campaign on this machine, with the command that answers each.
 ---
 
 TEMPO waiting list

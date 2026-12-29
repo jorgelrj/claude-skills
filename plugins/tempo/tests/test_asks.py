@@ -213,6 +213,15 @@ class Asks(unittest.TestCase):
         self.assertEqual(tempo_asks.audience(str(self.tmp / "plan.md")), "session")
         self.assertEqual(tempo_asks.audience(str(self.tmp / "esc-9.md")), "person")  # it cannot be read
 
+    def test_an_export_loads_again_after_the_person_wrote_and_more_was_asked(self):
+        self.run_asks("add", "--kind", "scope", "--text", "one?", "--repo", str(self.root))
+        self.prompt("hi")
+        out = str(self.tmp / "e.jsonl")
+        with contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(tempo_state.main(["db", "export", out]), 0)
+            self.prompt("hi", away=7200)
+            self.assertEqual(tempo_state.main(["db", "load", out]), 0)
+
     # ---------- the hook ----------
 
     def prompt(self, text, away=None):
