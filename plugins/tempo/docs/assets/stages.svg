@@ -45,7 +45,7 @@
 <text class="sub" x="260.0" y="157" text-anchor="middle">M, L lanes</text>
 <rect class="box" x="314" y="120" width="84" height="50" rx="6"/>
 <text class="name" x="356.0" y="141" text-anchor="middle">Work Orders</text>
-<text class="sub" x="356.0" y="157" text-anchor="middle">handoff</text>
+<text class="sub" x="356.0" y="157" text-anchor="middle">M, L: in Spec</text>
 <rect class="box" x="416" y="114" width="84" height="50" rx="6"/>
 <rect class="box" x="413" y="117" width="84" height="50" rx="6"/>
 <rect class="box" x="410" y="120" width="84" height="50" rx="6"/>

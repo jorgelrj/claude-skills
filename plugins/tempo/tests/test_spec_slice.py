@@ -8,6 +8,9 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "skills" / "orchestrator" / "scripts"))
 import tempo_spec_slice  # noqa: E402
+import tempo_state  # noqa: E402
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import state_seed  # noqa: E402
 
 SPEC = """# Spec: T-1
 
@@ -30,6 +33,7 @@ class Slice(unittest.TestCase):
     def setUp(self):
         t = tempfile.TemporaryDirectory()
         self.addCleanup(t.cleanup)
+        state_seed.use(self, Path(t.name).resolve() / "cache")
         self.d = Path(t.name).resolve() / "T-1"
         self.d.mkdir()
         (self.d / "spec.md").write_text(SPEC)
@@ -102,6 +106,39 @@ class Slice(unittest.TestCase):
         self.assertEqual(self.run_it()[0], 0)
         (self.d / "wo-02.md").unlink()
         self.scoped(2, "`src/a.py`", folder=self.d.parent / "T-1-s2")
+        self.assertEqual(self.run_it()[0], 0)
+
+    def task(self, **more):
+        state = tempo_state.new_state("T-1", "FEATURE", "T", "main", "a" * 40)
+        state_seed.seed_task(self.d.parent, self.d.name, {**state, "flow_rules": 2, **more})
+
+    def test_a_file_of_a_built_order_may_go_to_one_that_builds_on_it(self):
+        self.scoped(1, "`tests/fake.py`")
+        self.scoped(2, "`tests/fake.py`", "WO-01 (start)")
+        self.task(work_orders={"WO-01": {"status": "BUILDING"}})
+        self.assertEqual(self.run_it()[0], 1)
+        self.task(work_orders={"WO-01": {"status": "DONE"}})
+        self.assertEqual(self.run_it()[0], 0)
+        self.scoped(2, "`tests/fake.py`", "WO-01 (order)")
+        self.assertEqual(self.run_it()[0], 1)
+        self.task(work_orders={"WO-01": {"status": "DONE"}, "WO-02": {"status": "DONE"}})
+        self.assertEqual(self.run_it()[0], 0)
+
+    def test_an_older_plan_keeps_the_rule_it_was_made_under(self):
+        self.scoped(1, "`src/a.py`")
+        self.scoped(2, "`src/a.py`", "WO-01 (order)")
+        self.task(flow_rules=1)
+        self.assertEqual(self.run_it()[0], 0)
+        self.scoped(2, "`src/a.py`")
+        self.assertEqual(self.run_it()[0], 1)
+
+    def test_a_dot_file_and_a_name_with_no_extension_are_paths(self):
+        for paths, file in (("`.env.example`", ".env.example"), ("`src/b.py`, `gradlew`", "gradlew"), (".eslintrc.json", ".eslintrc.json"), ("`.env`", ".env")):
+            self.scoped(1, paths)
+            self.scoped(2, paths)
+            self.assertIn(f"SLICE: FAIL | {file} is in WO-01 and WO-02", self.run_it()[1])
+        for n in (1, 2):  # a symbol named beside its file is no path
+            self.scoped(n, f"`src/{n}.py`: `refund_total` (`Order`), its caller `total`")
         self.assertEqual(self.run_it()[0], 0)
 
     def test_no_spec_is_nil(self):

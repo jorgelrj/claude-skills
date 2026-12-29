@@ -75,6 +75,18 @@ class Command(unittest.TestCase):
                                "SENSITIVE: DELETE app.py ... and 2 more", "SENSITIVE: YES (DELETE, ACCESS)"])
         self.assertEqual(self.run_it(head, "--paths", "README.md")[:2], (0, ["SENSITIVE: NO"]))
 
+    def test_context_lines_the_config_adds_do_not_hide_a_later_file(self):
+        self.base = self.commit({"a.md": "1\n2\n3\n4\n5\n", "b.py": "x = 1\n"})
+        head = self.commit({"a.md": "one\n2\n3\n4\nfive\n", "b.py": "os.remove(p)\n"})
+        self.git("config", "diff.interHunkContext", "5")
+        self.assertIn("SENSITIVE: DELETE b.py:1 | os.remove", self.run_it(head)[1])
+
+    def test_a_changed_file_mode_is_access(self):
+        self.base = self.commit({"s.sh": "echo\n"})
+        self.git("update-index", "--chmod=+x", "s.sh")
+        self.git("commit", "-q", "-m", "mode")
+        self.assertEqual(self.run_it("HEAD")[:2], (3, ["SENSITIVE: ACCESS s.sh:1 | file mode 100644 to 100755", "SENSITIVE: YES (ACCESS)"]))
+
     def test_a_secret_is_never_printed(self):
         head = self.commit({"app.py": "a = 1\nrequire_admin(user)\napi_key = 'hunter2'\n"})
         self.assertNotIn("hunter2", "\n".join(self.run_it(head)[1]))

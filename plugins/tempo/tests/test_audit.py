@@ -174,6 +174,16 @@ class Audit(unittest.TestCase):
         self.decided(superseded={"at": "2026-12-02 10:00", "gate": "ok"})
         self.assertEqual(self.audit()["AUDIT"], "AUDIT: PASS")
 
+    def test_a_gate_decision_may_name_the_document_the_gate_approves(self):
+        self.reviewed()
+        (self.d / "spec.md").write_text("# Spec: T-001\n\n## 1 Assumptions and open decisions\n- D-1: Which list order? Options: (a) newest first (b) oldest first. "
+                                        "Recommended: a, users look for new ones. Critical: NO\n")
+        self.esc("Autopilot: accepted (a), 2026-12-01", kind="GATE-SPEC")
+        self.decided(kind="GATE-SPEC", **{"from": "spec.md §1"})
+        self.assertIn("CHECK 2: PASS", self.audit()["2"])
+        self.decided(kind="ASK", **{"from": "spec.md §1"})
+        self.assertIn("no decision records that", self.audit()["2"])
+
     def test_a_decision_written_by_hand_is_a_mismatch(self):
         self.reviewed()
         (self.d / "decisions.md").write_text("# Autopilot decisions: T-001\n\n## 1 Decisions\n- D-1 | now | ASK | x | Chose: y | Why: z\n")

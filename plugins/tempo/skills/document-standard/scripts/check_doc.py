@@ -311,8 +311,30 @@ def body_lines(sec):
     return [(sec["line"] + k, x) for k, x in enumerate(sec["body"], start=1)]
 
 
+def loose(body):
+    """[(index, line)] of a §2 Candidate findings that would be lost: text before the first `### C-n` heading that is not
+    NIL, and a candidate written as a bullet or another heading. Fenced quotes after a heading are left out."""
+    out, fence, started = [], False, False
+    for i, line in enumerate(body):
+        if line.lstrip().startswith("```"):
+            fence = not fence
+        elif fence and started or not line.strip():
+            continue
+        elif re.match(r"###\s+C-\d+\b", line):
+            started = True
+            continue
+        elif not re.match(r"\s*(?:[-*+]|\d+\.|#+)?\s*[*`\[]*C-\d+\b[*`\]]*\s*[:\u00b7(]", line) and (started or NIL_RE.match(re.sub(r"^\s*[-*]\s+", "", line).strip())):
+            continue
+        if not started or not line.lstrip().startswith("```"):
+            out.append((i, line.strip()))
+    return out
+
+
 def check_raw(found, add):
-    """Raw Findings: the READING line (review-rules §3.6) and the Set aside lines (§4)."""
+    """Raw Findings: the candidates' headings, the READING line (review-rules §3.6) and the Set aside lines (§4)."""
+    second = next((f for f in found if f["num"] == 2), None)
+    for i, line in loose(second["body"]) if second else []:
+        add(second["line"] + 1 + i, "CANDIDATE", f"`{line[:80]}`: §2 holds only candidates under a heading '### C-n: HIGH|MEDIUM|LOW · `path:line`', or NIL")
     scope = next((f for f in found if f["num"] == 1), None)
     aside = next((f for f in found if f["num"] == 4 and norm(f["title"]) == "set aside"), None)
     text = "\n".join(scope["body"]) if scope else ""

@@ -325,7 +325,7 @@ UNFILLED = re.compile(r"<[A-Za-z_-]+>|\{[A-Za-z_]+\}|[-_/]$|(^|/)\.md$|[-_]\.md$
 # LOOP-LIMIT while the last log is a QA FAIL at the limit and a second FIX-CHAIN. It always refuses a NEEDS-JORGE question, a blank choice or reason, and a question
 # that reads like a source the ticket names could not be opened: a stand-in for it is not a decision.
 # The small asks autopilot answers without an esc file (orchestrator 4.5.2): kind SMALL-ASK, --from the section.
-SMALL_ASKS = ("1.2.1", "1.2.2", "1.4", "3.8 step 2")
+SMALL_ASKS = ("0.11.2", "1.2.1", "1.2.2", "1.4", "3.8 step 2")
 # The one AUDIT mismatch autopilot accepts (#198): check 6 at a head whose unreviewed files are all ADDS-ONLY or
 # BOOKKEEPING. Kind SMALL-ASK --from this, always with --accept-audit 6 --hash <head>: decide re-runs the review audit.
 AUTO_ACCEPT_FROM = "3.12 check 6"
@@ -1171,9 +1171,22 @@ def note_runs(d):
 
 
 def section(text, n):
-    """The body of the `## <n> ...` section of a document, or ''."""
-    m = re.search(rf"^##\s+{n}\s+.*?$(.*?)(?=^##\s|\Z)", text, re.M | re.S)
-    return m.group(1) if m else ""
+    """The body of the `## <n> ...` section of a document, or ''. A heading inside a ``` fence is quoted text, unless a
+    fence of the document is left open."""
+    fences = len(re.findall(r"^[ \t]*```", text, re.M)) % 2 == 0
+    out, quoted = None, False
+    for line in text.split("\n"):
+        if fences and line.lstrip().startswith("```"):
+            quoted = not quoted
+        elif not quoted and re.match(r"##\s", line):
+            if out is not None:
+                break
+            if re.match(rf"##\s+{n}(?:\s|$)", line):
+                out = [""]
+                continue
+        if out is not None:
+            out.append(line)
+    return "" if out is None else "\n".join(out) + "\n"
 
 
 def depth_of(d, st):
@@ -1585,9 +1598,9 @@ def review_audit(d, st, head, repo, order_check, accepts_from=()):
     depth, owed = owed_full(d, st)
     full = [i for i, r in enumerate(rounds) if r[2] == "FULL"]
 
-    def range_of(text):
-        """What a round reviewed: its fix diff, else its diff."""
-        m = FIX_LINE.search(section(text, 1)) or DIFF_LINE.search(section(text, 1))
+    def range_of(kind, text):
+        """What a round reviewed: a FULL one its whole diff, whatever fix came before it; a NARROW one its fix diff."""
+        m = (kind != "FULL" and FIX_LINE.search(section(text, 1))) or DIFF_LINE.search(section(text, 1))
         return m.groups() if m else ("", "")
 
     # Sensitive code owes the security lens (review-rules 2.2), in a task that started with the rule. One look at the whole
@@ -1598,7 +1611,7 @@ def review_audit(d, st, head, repo, order_check, accepts_from=()):
         base = commit_of(repo, base) if base not in (None, "", "NIL") else ""
         whole = sensitive_in(repo, (git(repo, "merge-base", base, full_head) or "").strip() or base, full_head)
         if whole:
-            asks = {i: sensitive_in(repo, *range_of(rounds[i][4])) for i in range(full[-1] if full else 0, len(rounds))}
+            asks = {i: sensitive_in(repo, *range_of(rounds[i][2], rounds[i][4])) for i in range(full[-1] if full else 0, len(rounds))}
             if not full or not any(asks.values()):  # no round's diff shows it: the FULL round owes it
                 asks[full[-1] if full else -1] = whole
     if not full:

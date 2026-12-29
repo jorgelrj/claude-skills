@@ -141,7 +141,8 @@ The criteria are one interpretation of what Jorge asked. When that interpretatio
     3. A DOCS MEDIUM is `Blocking: no` (the docs sweep fixes it), except (b), a Spec §10 item or DOCS line not done: `Blocking: yes`, `Breaks: Spec §10 <the item>`, `Can't wait:` the planned doc change ships missing.
     4. Otherwise `Blocking: no`, with `Breaks: NIL` and `Can't wait: NIL`. It starts no fix round: the PR text names it.
     5. When unsure whether a MEDIUM breaks a criterion, read it as breaking it: a wrong `no` lets the finding ship.
-  - 4.7.7 Evidence: the code quote or the command output that shows it.
+  - 4.7.7 Evidence: the code quote or the command output that shows it. A quote of several lines, or one that holds a `#` heading, stands in a ``` fence on lines of its own.
+  - 4.7.8 §2 holds only candidates, each under its own `### C-n:` heading, or NIL. The merge refuses any other text there.
 4.8 What is no candidate, and what silence does not excuse:
   - 4.8.1 DOCS (3.3) is judged doc against code, not by a wrong runtime result: (a) and (e) by reading the cited doc line against the cited code line at the head; (b) by checking the Spec §10 item or DOCS line at the head (LOCAL home: in the staged copies), an `- ADR:` item by its slug, whatever its number; (c) by reading the docs skill §7.2 decision in the diff and checking that no ADR records it, only with the home ACTIVE. An (a) on an ADR is judged as (c). With UPDATE off there is no DOCS candidate. The failure scenario is what a reader who follows the doc does, and what the code does instead.
   - 4.8.2 A CONVENTION candidate that rests on a base rule the task's Spec §10 or an order's DOCS line replaces is none (1.6.0).

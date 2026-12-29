@@ -138,6 +138,30 @@ class Merge(unittest.TestCase):
         self.assertIn("INCOMPLETE:", self.merge(code=2)[0])
         self.assertFalse((self.d / "findings-r1.md").exists())
 
+    def test_a_heading_in_quoted_evidence_does_not_end_the_candidates(self):
+        quoted = candidate(1, "LOW").replace("- Evidence: `x = 1`", "- Evidence:\n```\n## Usage\nrun it\n```")
+        self.raw("CORRECTNESS", quoted, candidate(20, where="src/other/x.py:1", problem="The list is lost"))
+        self.assertEqual(self.merge()[-1], "NEXT: FIX")
+        self.assertIn("The list is lost", self.text())
+
+    def test_text_the_merge_would_lose_is_refused(self):
+        bullet = "- C-1: HIGH · `a.py:3`: deletes everything"
+        for found in ([bullet], [candidate(2), bullet], ["It deletes everything"], [candidate(1, "LOW") + "\n```\nopen"],
+                      [candidate(1, "LOW") + "\n## Usage", candidate(2)]):
+            f = self.raw("CORRECTNESS", *found)
+            if found[-1] == bullet or found[0].startswith("It "):  # its reviewer's own check says so already
+                self.assertIn("CANDIDATE: `", "\n".join(check_doc.check_file(str(f), check_doc.load_templates())[0]))
+            out = self.merge(code=2)
+            self.assertTrue(out[0].startswith(f"INCOMPLETE: {f}: "), out)
+            self.assertFalse((self.d / "findings-r1.md").exists())
+
+    def test_a_merged_file_that_fails_its_checker_gives_no_result(self):
+        self.raw("CORRECTNESS", candidate(1, "LOW", problem="The hole {{name}} is left"))
+        out = self.merge(code=2)
+        self.assertIn("PLACEHOLDER", out[0])
+        self.assertNotIn("NEXT:", "\n".join(out))
+        self.assertFalse((self.d / "findings-r1.md").exists())
+
     def test_a_docs_finding_goes_to_the_order_that_owns_the_code(self):
         self.raw("SPEC", candidate(1, where="README.md:4", problem="DOCS (a): the flag at `src/other/x.py:2` is gone", blocking="no. Breaks: NIL. Can't wait: NIL"))
         self.assertEqual(self.merge()[-1], "NEXT: PASS")

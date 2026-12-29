@@ -9,8 +9,10 @@ The architect writes a line `- {{AC-n}}` in an order's §2 Criteria where the cr
 order already holds is replaced by the Spec's text of today. --check writes nothing.
 Orders are wo-*.md in the task folder, and in its slices <task>-s<n>/ when the task was split.
 It also reads the paths of every order's §3 IN; a folder or a glob counts for each file it covers. Two orders of one task
-folder never share a file, whatever they depend on, except a doc when one of them depends `(start)` on the other. Slices
-build one after the other, so two slices may.
+folder never share a file, except a doc when one of them depends `(start)` on the other, and once one is built (its
+status in the task state) any file when the other depends `(start)` on it, or when both are built. A task from before this
+rule (no `flow_rules` in its state) may share a file between two orders when one depends on the other. Slices build one
+after the other, so two slices may.
 Prints FILLED <order>: <tags> and UPDATED <order>: <tags>, then
   SLICE: OK <n> criteria in <n> orders       exit 0
   SLICE: FAIL and before it, one per line    exit 1
@@ -26,6 +28,11 @@ import argparse
 import re
 import sys
 from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+if __name__ == "__main__":  # on a fixed Python, before anything else; without one the check still answers
+    import tempo_python  # noqa: E402
+    tempo_python.switch(required=False)
 
 if sys.platform == "win32":  # the console code page cannot carry every character a task or a hook holds
     for _s in (sys.stdin, sys.stdout, sys.stderr):
@@ -65,7 +72,8 @@ def blocks(lines, first, end):
 DOC = re.compile(r"\.(?:md|mdx|rst|adoc|txt)$", re.I)
 NAMES = re.compile(r"(?:Make|Docker|Gem|Pod|Proc|Jenkins|Brew|Rake|Just)file|LICENSE|CODEOWNERS")  # files with no extension
 BARE = re.compile(r"[^\s,;`]*(?:\{[^{}\s]*\}[^\s,;`]*)+|[^\s,;`]+")
-FILE = re.compile(r"(?!(?:e\.g|i\.e)$)[\w@()\[\]{},*?+~-][^\s]*\.[A-Za-z][\w]{0,9}$|[\w.-]*\*[^\s]*$")
+ENTRY = re.compile(r"(?:^\s*(?:[-*]\s+)?|[,;]\s*|\b(?:and|new)\s+)$")  # what stands before an item of the list
+FILE = re.compile(r"(?!(?:e\.g|i\.e)$)[.\w@()\[\]{},*?+~-][^\s]*\.[A-Za-z][\w]{0,9}$|[\w.-]*\*[^\s]*$")
 
 
 def expand(path):
@@ -103,7 +111,8 @@ def scope(text):
                 continue
             whole = "/" in word and (quoted or word.endswith("/") or "*" in word or word.count("/") > 1
                                          or FILE.search(word))
-            if whole or (not aside and (NAMES.fullmatch(word) or FILE.fullmatch(word))):
+            named = quoted and ENTRY.search(before) and re.fullmatch(r"\.?[\w@+-][\w.@+-]*", word)  # `gradlew`, `.env`
+            if whole or (not aside and (named or NAMES.fullmatch(word) or FILE.fullmatch(word))):
                 out.append(re.sub(r"^(?:\./)+", "", word))
     return list(dict.fromkeys(out))
 
@@ -147,17 +156,42 @@ def covers(path):
     return out
 
 
-def shared(orders):
-    """The FAIL line of each path that two orders of one folder would change."""
+def standing(folder):
+    """(the orders of a task folder that are built, whether the task is older than the rule of one file, one order). A
+    slice is as old as the task it was cut from. A store that cannot be read says neither."""
+    import tempo_state  # only here: the rest needs no store
+
+    def state(d):
+        try:
+            return tempo_state.read(d)
+        except (tempo_state.StoreError, tempo_state.NotImported, OSError):
+            return None
+
+    mine, parent = state(folder), re.sub(r"-s\d+$", "", folder.name)
+    tasks = [mine, state(folder.with_name(parent)) if parent != folder.name else None]
+    built = {k for k, v in ((mine or {}).get("work_orders") or {}).items() if v.get("status") == "DONE" or v.get("runs")}
+    return built, any(st is not None and int(st.get("flow_rules") or 1) < 2 for st in tasks)
+
+
+def shared(orders, built=(), old=False):
+    """The FAIL line of each path that two orders of one folder would change. `built`, `old`: see standing."""
     name = lambda p: re.sub(r"(?i)^wo-", "WO-", p.stem)
     texts = {p: p.read_text(encoding="utf-8") for p in orders}
-    starts = {}
+    starts, needs = {}, {}
     for p, text in texts.items():
         m = re.search(r"Depends on:([^\u00b7\n]*)", text)
         starts[name(p)] = {f"WO-{n}" for n in re.findall(r"WO-(\d+)\s*\(start\)", m.group(1) if m else "")}
+        needs[name(p)] = {f"WO-{n}" for n in re.findall(r"WO-(\d+)", m.group(1) if m else "")}
 
-    def after(a, b, seen=()):
-        return b in starts.get(a, ()) or any(after(x, b, (*seen, a)) for x in starts.get(a, ()) if x not in seen)
+    def after(a, b, on, seen=()):
+        return b in on.get(a, ()) or any(after(x, b, on, (*seen, a)) for x in on.get(a, ()) if x not in seen)
+
+    def may(a, b, file):
+        """Whether two orders may both change the file, now that they stand where they stand."""
+        if a in built and b in built:
+            return True
+        pairs = ((a, b), (b, a))
+        return any(after(x, y, starts) and (y in built or DOC.search(file)) or old and after(x, y, needs) for x, y in pairs)
 
     ins, out = {p: [(x, covers(x)) for x in scope(text)] for p, text in texts.items()}, []
     for k, p in enumerate(orders):
@@ -167,16 +201,22 @@ def shared(orders):
                     if not any(meet(s, t) for s in xs for t in ys):
                         continue
                     one = y if ys == [y] and "*" not in y else x  # the one that names the file
-                    if DOC.search(one) and (after(name(p), name(q)) or after(name(q), name(p))):
+                    if may(name(p), name(q), one):
                         continue
                     line = f"SLICE: FAIL | {one} is in {name(p)} and {name(q)}"
                     out += [] if line in out else [line]
     return out
 
 
+def overlaps(folder):
+    """The FAIL lines of one folder. The task state is read only when there is something to excuse."""
+    orders = sorted(folder.glob("wo-*.md"))
+    return shared(orders) and shared(orders, *standing(folder))
+
+
 def run(d, check):
     folders = [d] + [s for s in sorted(d.parent.glob(f"{d.name}-s*")) if re.fullmatch(re.escape(d.name) + r"-s\d+", s.name)]
-    twice = [f"{line} ({f.name})" if f != d else line for f in folders for line in shared(sorted(f.glob("wo-*.md")))]
+    twice = [f"{line} ({f.name})" if f != d else line for f in folders for line in overlaps(f)]
     spec = d / "spec.md"
     if not spec.is_file():
         print("\n".join(twice) or "SLICE: NIL (no spec.md)")

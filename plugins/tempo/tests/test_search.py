@@ -17,7 +17,7 @@ import tempo_search  # noqa: E402
 FILES = {
     "shop/__init__.py": "", "shop/refund.py": "from shop import money\n\n\ndef refund_total(order):\n    return order.total\n",
     "shop/invoice.py": "def invoice(order):\n    pass\n", "shop/money.py": "CENTS = 100\n",
-    "shop/desk.py": "from shop.refund import refund_total as total\n",
+    "shop/desk.py": "from shop.refund import refund_total as total  # see ./refund.py\n",
     "tests/test_refund.py": "from shop.refund import refund_total\n", "docs/refunds.md": "Uses `refund_total`.\n",
 }
 CARD = """# Task Card: T-1
@@ -100,6 +100,12 @@ class Search(unittest.TestCase):
             code, _, text = self.run_it("`total` and `CENTS`")
         self.assertEqual(code, 0)
         self.assertIn("- `shop/money.py:1` | READ | defines `CENTS`", text)
+
+    def test_a_missing_path_is_not_found_by_its_file_name(self):
+        code, out, text = self.run_it("`billing/refund.py`")
+        self.assertEqual((code, out), (3, "SEARCH: THIN | billing/refund.py\n"))
+        self.assertIn("- Nothing in the commit matches `billing/refund.py`", text)
+        self.assertIn("- `shop/desk.py:1` | READ | names `refund.py`", text)
 
     def test_an_unknown_target_is_thin(self):
         code, out, _ = self.run_it("the `zorblax_sync` job")

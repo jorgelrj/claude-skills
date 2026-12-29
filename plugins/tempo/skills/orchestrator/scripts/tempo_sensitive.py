@@ -125,11 +125,12 @@ def in_line(path, text):
     return out
 
 
-def lines(repo, base, head, paths=None):
-    """[(path, line, "+" or "-", text)] of the change, test files and docs left out."""
+def lines(repo, base, head, paths=None, modes=None):
+    """[(path, line, "+" or "-", text)] of the change, test files and docs left out. A file whose mode changed, or that is
+    new and executable, has no line that says so: `modes`, a list, gets its (path, what)."""
     if str(base).startswith("-") or str(head).startswith("-"):
         raise Fail("a commit does not start with '-'")
-    cmd = ["git", "-C", str(repo), "-c", "core.quotePath=false", "diff", "--no-color", "--no-ext-diff", "--no-textconv", "--no-renames", "--no-relative", "-U0",
+    cmd = ["git", "-C", str(repo), "-c", "core.quotePath=false", "diff", "--no-color", "--no-ext-diff", "--no-textconv", "--no-renames", "--no-relative", "-U0", "--inter-hunk-context=0",
            "--src-prefix=a/", "--dst-prefix=b/", str(base), str(head), "--", *(f":(top,literal){p}" for p in paths or ())]
     try:
         r = subprocess.run(cmd, capture_output=True)
@@ -138,17 +139,26 @@ def lines(repo, base, head, paths=None):
     if r.returncode:
         raise Fail((r.stderr.decode("utf-8", "replace").strip() or "git diff failed").splitlines()[0])
     out, old, new, left = [], "", "", [0, 0]
-    at = [0, 0]
+    at, whole, was = [0, 0], "", ""
     for line in r.stdout.decode("utf-8", "replace").split("\n"):
         if left[0] or left[1]:  # inside a hunk: its header says how many lines it has, whatever they start with
             side = {"-": 0, "+": 1}.get(line[:1])
             if side is None:
-                continue  # "\ No newline at end of file"
+                if not line.startswith("\\"):  # a context line stands on both sides; "\ No newline ..." on none
+                    at, left = [n + 1 for n in at], [n - 1 for n in left]
+                continue
             path = new if new != "/dev/null" else old
             if not NEVER.search(path):
                 out.append((path, at[side], line[0], line[1:]))
             at[side] += 1
             left[side] -= 1
+        elif line.startswith("diff --git "):
+            pair = line[11:]  # `a/<path> b/<path>`, both in quotes when the name needs it
+            whole, was = pair[:len(pair) // 2].strip('"')[2:], ""
+        elif line.startswith("old mode "):
+            was = line[9:].strip()
+        elif modes is not None and (line.startswith("new mode ") or line == "new file mode 100755") and not NEVER.search(whole):
+            modes.append((whole, f"file mode {was} to {line[9:].strip()}" if was else "a new executable file"))
         elif line.startswith(("--- ", "+++ ")):
             name = line[4:].rstrip("\t")
             name = name[1:-1] if name.startswith('"') else name
@@ -160,9 +170,11 @@ def lines(repo, base, head, paths=None):
 
 
 def find(repo, base, head, paths=None):
-    """[(code, path, line, what)] of the change base..head, in the order of the diff. Raises Fail on a git error."""
-    out, seen = [], set()
-    for path, n, sign, text in lines(repo, base, head, paths):
+    """[(code, path, line, what)] of the change base..head: file modes, then the lines in the order of the diff. Raises Fail on a git error."""
+    out, seen, modes = [], set(), []
+    changed = lines(repo, base, head, paths, modes)
+    out += [("ACCESS", path, 1, what) for path, what in modes]
+    for path, n, sign, text in changed:
         hits = in_line(path, text)
         for code, rule in PATHS.items():
             if (code, path) not in seen and rule.search(path):

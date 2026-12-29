@@ -123,7 +123,7 @@ All are Python, standard library only, except `tempo_config.py` (PyYAML, jsonsch
 | `orchestrator/scripts/tempo_stale.py` | finds tasks nobody will resume, drops them with their children, archives and revives them |
 | `orchestrator/scripts/tempo_branches.py` | `prune`, `shipped` and `finish`: ends a task's worktrees and branches, remote ones too; `pushed` lists `tempo/` branches on a remote |
 | `orchestrator/scripts/tempo_prompt.py` | writes an agent's prompt file from the task's shared facts, and refuses one that lacks something the role needs |
-| `orchestrator/scripts/tempo_spec_slice.py` | copies the Spec's criteria into the Work Orders word for word, each in exactly one order; refuses a file that two orders would change |
+| `orchestrator/scripts/tempo_spec_slice.py` | copies the Spec's criteria into the Work Orders word for word, each in exactly one order; refuses a file that two orders would change, unless one is built and the other builds on it |
 | `orchestrator/scripts/tempo_search.py` | looks up the Task Card's words in the base commit and writes `context.md`: files, tests, importers, siblings, docs, last commits |
 | `orchestrator/scripts/tempo_cost.py` | what a plan's expensive criteria cost QA, from this machine's past QA runs or a marked default |
 | `orchestrator/scripts/tempo_integrate.py` | the integrate: merges the orders, runs the affected tests, typecheck and lint, compares a failure with the base, writes the report; hands over a conflict or a failure it cannot place; `--kind REBASE` moves the task onto a newer base |

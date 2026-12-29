@@ -31,10 +31,11 @@ The main session runs the stages. Each agent starts with a fresh context and rea
 
 ```mermaid
 flowchart LR
-  T[Triage] --> E[Explore] --> S[Spec] --> H[Handoff] --> B[Build] --> I[Integrate] --> R[Review] --> Q[QA] --> P[PR]
+  T[Triage] --> E["Search (L: plus scouts)"] --> S["Spec and Work Orders"] --> B[Build] --> I[Integrate] --> R[Review] --> Q[QA] --> P[PR]
   R -- findings --> B
   Q -- a criterion fails --> B
-  T -- bug --> V[Investigate] --> X[Reproduce] --> C[Root cause] --> H
+  T -- bug --> V[Investigate] --> X[Reproduce] --> C[Root cause] --> H[Handoff] --> B
+  T -- lane S --> H
   T -- known bug --> X
 ```
 

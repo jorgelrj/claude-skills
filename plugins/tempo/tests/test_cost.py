@@ -52,6 +52,19 @@ class Cost(unittest.TestCase):
         self.assertIn("WRONG SUM: AC-3 says 40 min, 2 x 25 is 50", out)
         self.assertEqual(out[-1], "COST: 131 min for QA, 4 expensive criteria")  # 60 + 50 + 15 + 6
 
+    def test_a_cost_line_that_cannot_be_read_is_named(self):
+        for said in ("30 runs x 5 min = 150 min, the emulator", "300 x 4 = 1,200 min", "10 x 15 = 2.5 h"):
+            (self.d / "spec.md").write_text(f"## 3 Acceptance criteria\n- [AC-1] WHEN a, b. Test: t. Live: ANDROID /a. Cost: {said}\n", encoding="utf-8")
+            code, out = self.run_it()
+            self.assertEqual(code, 1, said)
+            self.assertIn(f"BAD COST LINE: AC-1 says {said}", out)
+
+    def test_product_text_is_no_cost_line(self):
+        (self.d / "spec.md").write_text('## 3 Acceptance criteria\n- [AC-1] WHEN a, show "Cost: 12 EUR". Test: t. Live: WEB /a · Expect: "Cost: 12 EUR"\n'
+                                        "- [AC-2] WHEN a, show Cost: 12 EUR. Test: t. Live: IOS /a\n", encoding="utf-8")
+        code, out = self.run_it()
+        self.assertEqual((code, out[-2:]), (1, ["NO COST LINE: AC-2", "COST: 15 min for QA, 1 expensive criteria"]))
+
     def test_past_qa_runs_replace_the_default(self):
         for n, minutes in enumerate((40, 60, 50)):  # two criteria each: 20, 30 and 25 minutes
             d = state_seed.seed_task(self.root / "repo" / ".tempo", f"T-{n}", {"task": f"T-{n}"})

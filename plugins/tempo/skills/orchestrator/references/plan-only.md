@@ -8,7 +8,7 @@ Part of the TEMPO orchestrator skill, read only when its case comes up. The numb
 - Write `plan.md` from the template, SCOPE: REPO. One slice per Work Order. Each Work Order's DEPENDS ON becomes a blocks-start edge. Open decisions come from Spec §1 (or Repro §6). Check it.
 - Split. IF the architect replied `SPLIT` (9.1), THEN keep its `plan.md` (9.2) and do not write one: the orders sit in the slice folders. Register no slice and init none. The next action is "Run slices S-1 to S-<n> (resume with build)".
 - While `Explain: PENDING` (1.0.4), write `explain.md` (3.6.1) before the stop and open the GATE-PLAN message with its §1 to §3; GATE-PLAN is the one stop, so there is no GATE-EXPLAIN.
-- `<state> log <dir> HANDOFF plan.md PASS --to PLANNED --next "Run BUILD wave 1 (resume with build)"` (or the split's next action), then raise GATE-PLAN. Its message opens with what QA costs, as GATE-SPEC does (3.6).
+- `<state> log <dir> HANDOFF plan.md PASS --to PLANNED --next "Run BUILD wave 1 (resume with build)"` (or the split's next action), then raise GATE-PLAN. Its message opens with what QA costs, as GATE-SPEC does, after the same `<cost>` check (3.6).
 
 ### 3.14 Resume from PLANNED
 - `/tempo:resume <task-id> build` starts here.

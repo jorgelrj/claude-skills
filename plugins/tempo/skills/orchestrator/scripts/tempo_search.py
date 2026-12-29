@@ -71,6 +71,7 @@ class Term:
             (r"(?<!\w)" if text[0].isalnum() or text[0] == "_" else "") + re.escape(text) + (r"(?!\w)" if text[-1].isalnum() or text[-1] == "_" else ""))
         self.defines = re.compile(DEFINES.format(t=(r"[-_ ]?".join(words) if kind == "phrase" else re.escape(text))), re.I)
         self.files = {}  # path: [(line number, text, defines)]
+        self.there = kind != "path"  # a path: whether the commit holds it. A line that has only its file name is a hint
 
 
 def section(text, number):
@@ -186,6 +187,7 @@ def look_up(repo, ref, terms, files):
                 hits = [f for f in files if f.startswith(want + "/")]
             for f in hits[:FILES]:
                 t.files[f] = [(1, "", True)]
+            t.there = bool(hits)
     exact, phrase = [t for t in terms if t.kind != "phrase"], [t for t in terms if t.kind == "phrase"]
     plain = lambda t: posixpath.basename(t.text.rstrip("/")) if t.kind == "path" else t.text
     wide = ["[-_ ]?".join(re.findall(r"\w+", t.text)) for t in phrase]
@@ -229,7 +231,8 @@ def rank(terms, globs=None):
             n = (defined or hits[0])[0]
             score = (60 if named else 50 if defined else 0) + 4 * min(len(hits), 5) + 10
             score *= (2 if t.target else 1) / rare
-            why = f"{'is' if named else 'defines' if defined else 'uses'} `{t.text}`"
+            hint = t.kind == "path" and not defined and not any(t.text in h[1] for h in hits)
+            why = f"names `{posixpath.basename(t.text.rstrip('/'))}`" if hint else f"{'is' if named else 'defines' if defined else 'uses'} `{t.text}`"
             kind = docs if DOC.search(path) else tests if ta.is_test(path, globs) else code
             old = kind.get(path)
             kind[path] = (score + old[0], old[1] if old[3] >= score else n, [*old[2], why], max(old[3], score)) if old else (score, n, [why], score)
@@ -287,7 +290,7 @@ def search(repo, ref, card):
     return {"ref": ref, "terms": terms, "cut": cut, "code": {p: code[p] for p in top}, "left": len(code) - len(top), "first": first,
             "tests": why_test, "importers": users, "docs": docs, "siblings": {p: s for p in first[:2] if (s := siblings(p, files))},
             "commits": commits(repo, ref, first[:3] or top[:3]),
-            "found": any(t.kind == "path" or not DOC.search(f) for t in (aimed or terms) for f in t.files), "aimed": aimed or terms}
+            "found": any(t.there and (t.kind == "path" or not DOC.search(f)) for t in (aimed or terms) for f in t.files), "aimed": aimed or terms}
 
 
 def render(task_id, card, r):
@@ -312,7 +315,7 @@ def render(task_id, card, r):
           "- Build or typecheck command: the `typecheck` line of your prompt", "", "## 6 Risks"]
     L += [f"- Changed lately in the top files: {h} {at} {what}" for h, at, what in r["commits"]] or ["NIL"]
     L += ["", "## 7 Open questions"]
-    ask = [f"- Nothing in the commit matches `{t.text}`" for t in r["terms"] if not t.files]
+    ask = [f"- Nothing in the commit matches `{t.text}`" for t in r["terms"] if not t.files or not t.there]
     ask += [f"- `{t.text}` is in {len(t.files)} files: only those that define it are listed" for t in r["terms"] if len(t.files) > COMMON]
     ask += ["- The search was cut short: some files that name a term are missing here"] if r["cut"] else []
     L += ask or ["NIL"]

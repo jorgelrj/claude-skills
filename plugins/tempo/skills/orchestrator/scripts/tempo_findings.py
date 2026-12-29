@@ -18,7 +18,8 @@ Prints, last, one of
   NEXT: FIX                      a finding blocks; exit 0
   NEXT: PLAN | F-n, <area>; ...  a blocking finding was introduced by the last fix: no second patch; exit 0
   CHECK: <n> HIGH <the candidates> | write <file>     no findings file was written: run the check, then merge again; exit 3
-`INCOMPLETE: <file>: <what>` lines and exit 2: a raw file lacks what the merge needs; nothing was written.
+`INCOMPLETE: <file>: <what>` lines and exit 2: a raw file lacks what the merge needs, or holds text the merge cannot
+read; or the merged file fails the document checker (it stays beside as `<name>.tmp`). No findings file was written.
 Standard library only.
 """
 import argparse
@@ -27,6 +28,9 @@ import sys
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
+sys.path.insert(0, str(HERE.parents[1] / "document-standard" / "scripts"))
+import check_doc  # noqa: E402
+
 sys.path.insert(0, str(HERE))
 if __name__ == "__main__":  # on a fixed Python, before anything else
     import tempo_python  # noqa: E402
@@ -64,9 +68,23 @@ def place(where):
 
 
 def candidates(path, lens):
-    """The §2 candidates of one raw findings file: dicts with id, severity, where and their fields in lower case."""
+    """The §2 candidates of one raw findings file: dicts with id, severity, where and their fields in lower case. Fail when
+    some of its text would be lost."""
+    text, quoted = path.read_text(encoding="utf-8", errors="replace"), False
+    for line in text.splitlines():
+        if line.lstrip().startswith("```"):
+            quoted = not quoted
+        elif not quoted and re.match(r"##\s+(?!\s|\d+\s|Changes\b)", line):
+            raise Fail(f"`{line.strip()[:80]}` is no section of the template: quote text that holds a heading in a ``` fence")
+    if quoted:
+        raise Fail("a ``` fence is not closed")
+    body = tempo_state.section(text, 2)
+    if not body.strip():
+        raise Fail("§2 is missing or empty: write the candidates, or NIL")
+    if lost := check_doc.loose(body.splitlines()):
+        raise Fail(f"`{lost[0][1][:80]}` does not stand under a `### C-n: HIGH|MEDIUM|LOW · `path:line`` heading")
     out, field, fence = [], None, False
-    for line in tempo_state.section(path.read_text(encoding="utf-8", errors="replace"), 2).splitlines():
+    for line in body.splitlines():
         if line.lstrip().startswith("```"):
             fence = not fence
         head, m = (None, None) if fence else (HEAD.match(line), FIELD.match(line))
@@ -75,7 +93,7 @@ def candidates(path, lens):
             out.append({"id": f"{lens} C-{head[1]}", "lens": lens, "severity": head[2].upper(), "where": head[3], "file": file, "lines": (a, b)})
             field = None
         elif not fence and re.match(r"^###\s", line):
-            raise Fail(f"{path.name}: `{line.strip()[:80]}` does not read `### C-n: HIGH|MEDIUM|LOW · `path:line``")
+            raise Fail(f"`{line.strip()[:80]}` does not read `### C-n: HIGH|MEDIUM|LOW · `path:line``")
         elif out and m:
             field = m[1].lower()
             out[-1][field] = m[2].strip()
@@ -230,7 +248,12 @@ def merge(d, a):
 
     found, bad = [], []
     for lens, p in raw.items():
-        for c in candidates(p, lens):
+        try:
+            mine = candidates(p, lens)
+        except Fail as e:
+            bad.append(f"INCOMPLETE: {p}: {e}")
+            continue
+        for c in mine:
             found.append(c)
             if what := lacking(c, first=not prev):
                 bad.append(f"INCOMPLETE: {p}: {c['id'].split()[-1]} has no {what}")
@@ -288,13 +311,13 @@ def merge(d, a):
     out = d / name
     tmp = out.with_name(out.name + ".tmp")
     tmp.write_text(text, encoding="utf-8")
+    faults, _ = check_doc.check_file(str(tmp), check_doc.load_templates())
+    if faults:
+        print("\n".join(f"INCOMPLETE: {x}" for x in faults))
+        return 2
     tempo_os.replace(tmp, out)
-    sys.path.insert(0, str(HERE.parents[1] / "document-standard" / "scripts"))
-    import check_doc  # only here: it reads the templates
-    faults, _ = check_doc.check_file(str(out), check_doc.load_templates())
-    print("\n".join(faults), end="\n" if faults else "")
     count = {s: sum(f["severity"] == s for f in findings) for s in SEVERITIES}
-    print(f"FINDINGS: {out}  CHECK: {'FAIL' if faults else 'PASS'}")
+    print(f"FINDINGS: {out}  CHECK: PASS")
     print(f"RESULT: {'FAIL' if blocks else 'PASS'}  CONFIRMED: {len(findings)} ({', '.join(f'{s} {n}' for s, n in count.items())})  "
           f"BLOCKING: {len(blocks)}  DROPPED: {len(dropped)}  SET-ASIDE: {len(aside)}")
     print(f"NEXT: PLAN | {'; '.join(again)}" if again else "NEXT: FIX" if blocks else "NEXT: PASS")

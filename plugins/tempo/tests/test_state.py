@@ -442,6 +442,7 @@ class Critical(Base):
             self.assertIn("SMALL-ASK needs --from naming its section", r.stderr)
         self.assertEqual(decide("--from", "1.4").returncode, 0)
         self.assertEqual(decide("--from", "3.8 step 2").returncode, 0)
+        self.assertEqual(decide("--from", "0.11.2").returncode, 0)
         self.assertIn("| SMALL-ASK | q | Chose: c | Why: w | From: 1.4", (self.d / "decisions.md").read_text())
 
     def test_decide_supersedes_a_decision_only_with_jorges_answer(self):
@@ -1856,7 +1857,7 @@ Inputs: review files · Issued by: {by}
         self.git("commit", "-q", "-m", "mode")
         self.head = self.git("rev-parse", "HEAD")
         self.git("reset", "-q", "--hard")
-        self.full_round(1)
+        self.full_round(1, lenses=("correctness", "security", "spec"))  # a file mode is sensitive
         self.git("checkout", "-q", "-b", "task")
         self.git("branch", "-f", "main", self.base)
         self.git("checkout", "-q", "main")
@@ -2024,6 +2025,24 @@ Inputs: review files · Issued by: {by}
         self.assertNotIn("r1 security", out)
         self.reviewer("r2", "security")
         self.assertIn("REVIEWS: OK", self.audit())
+
+    def test_a_full_round_owes_security_for_its_whole_diff_whatever_a_later_fix_had(self):
+        self.sensitive_task()
+        self.full_round(1)
+        before = self.head
+        (self.repo / "other.py").write_text("y = 2\n")
+        self.head = self.commit("harmless fix")
+        self.full_round(2)
+        f = self.d / "findings-r2.md"  # as tempo_findings.py writes it: every round after the first names its fix diff
+        f.write_text(f.read_text().replace("- Fix diff: NIL", f"- Fix diff: {before[:9]}..{self.head[:9]}"))
+        self.tick(f)
+        last = self.head
+        (self.repo / "other.py").write_text("import os\nos.unlink(path)\n")
+        self.head = self.commit("sensitive fix")
+        for lens in ("correctness", "security", "spec"):
+            self.reviewer("r3", lens)
+        self.findings("findings-r3", kind="NARROW", lenses="CORRECTNESS, SECURITY", base=last)
+        self.assertIn("MISSING: r2 security (no review file; sensitive: DELETE app.py", self.audit(code=1))
 
     def test_a_high_check_needs_a_known_reviewer(self):
         self.full_round(1)

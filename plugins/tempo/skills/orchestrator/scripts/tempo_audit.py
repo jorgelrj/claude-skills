@@ -90,8 +90,7 @@ def git(repo, *args):
 
 
 def section(text, n):
-    m = re.search(rf"^##\s+{n}\s+.*?$(.*?)(?=^##\s|\Z)", text, re.M | re.S)
-    return m.group(1).strip() if m else ""
+    return tempo_state.section(text, n).strip()
 
 
 def newest(d, pattern):
@@ -229,6 +228,17 @@ def without_words(d, file, kind):
     return None
 
 
+def recorded(file, kind, made):
+    """Whether a decision records TEMPO's answer to an escalation: its `from` names the esc file, or for a gate of that
+    kind the document the gate approves (`spec.md §1`, orchestrator 4.5.3); an old one names nothing."""
+    gate = tempo_state.GATE_FILES.get(kind)
+    for e in made:
+        source, same = str(e.get("from") or ""), str(e.get("kind")).upper() == kind
+        if re.search(rf"\b{re.escape(file.name)}", source) or same and (not source or gate and re.search(rf"\b{re.escape(gate)}", source)):
+            return True
+    return False
+
+
 def check_escalations(t):
     count, bad = 0, []
     for d in folders(t.d):
@@ -243,8 +253,7 @@ def check_escalations(t):
                 bad.append(Wrong("its §6 Answer is empty", file))
             elif re.search(r"\bresumed without words\b", said, re.I):
                 bad += filter(None, [without_words(d, file, kind)])
-            elif re.search(r"Autopilot: accepted|\bsession pick\b", said, re.I) and not any(
-                    re.search(rf"\b{re.escape(file.name)}", str(e.get("from") or "")) or not e.get("from") and str(e.get("kind")).upper() == kind for e in made):
+            elif re.search(r"Autopilot: accepted|\bsession pick\b", said, re.I) and not recorded(file, kind, made):
                 bad.append(Wrong("TEMPO answered it, and no decision records that", file))
     if bad:
         raise Several(bad)
