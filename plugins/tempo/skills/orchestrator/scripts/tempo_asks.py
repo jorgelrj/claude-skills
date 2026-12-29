@@ -60,7 +60,8 @@ CRITICAL = {
     "HIGH": "a HIGH finding shipped",
     "SCOPE": "scope added, or a ticket line dropped (a deploy, a force-push or a deleted remote branch is added scope)",
     "SOURCE": "a missing source: only a person has it",
-    "NO-RECOMMENDATION": "a question with no recommendation, or whose recommendation was taken once and did not settle it",
+    "NO-RECOMMENDATION": "a question with no recommendation, or a second CI-STUCK, CHILD-STOPPED, AUDIT, REPRO-TEST, or LOOP-LIMIT of QA or an integrate: "
+                         "the first recommendation did not settle it (a FIX-CHAIN or a LOOP-LIMIT of reviews is not one, however often it comes)",
 }
 KIND_CRITICAL = {"GATE-PR": "HIGH", "MISSING-SOURCE": "SOURCE", "NO-REPRO": "SOURCE"}  # whatever the file says
 RETRIES = {"CI-STUCK", "CHILD-STOPPED", "AUDIT", "REPRO-TEST"}  # and a LOOP-LIMIT from QA or an integrate: a second one says that trying again did not help

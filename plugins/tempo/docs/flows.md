@@ -102,7 +102,7 @@ It stops only for the critical list, the same one a campaign or a fleet batch st
 - a HIGH finding shipped;
 - scope added, or a ticket line dropped (a deploy, a force-push or a deleted remote branch counts);
 - a missing source. A stand-in TEMPO could pick (an older version, another brand's file) is never a recommendation;
-- a question with no recommendation, or whose recommendation was taken once and did not settle it.
+- a question with no recommendation, or the second stop of one kind whose first recommendation did not settle it (stuck checks, a stopped child, the audit, the bug's test, failed QA or a failed integrate). Repeated review rounds with only medium or low findings are not on the list.
 
 The list lives in one script. `tempo_asks.py critical` prints it, and `tempo_asks.py critical <esc-N.md>` judges one question by what its recommended choice does. Every other question takes its recommendation, a COSTLY decision and a third fix round with only MEDIUM or LOW findings included. When the script cannot tell, or the question has no `Critical:` mark it can read, the question is yours. An escalation has one such mark, and so does each open decision of a Spec or plan; a `NO` that the recommended choice plainly contradicts is not believed.
 
