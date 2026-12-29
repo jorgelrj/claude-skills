@@ -1732,6 +1732,20 @@ def print_audit(result, missing, unreviewed, notes, classes=None):
 LOCAL_ID = re.compile(r"^T-(\d+)")
 
 
+def ticket_title(task, title):
+    """The title with the task's own ticket key first when another key, or none, leads it: the tracker moves the ticket that a
+    title names first, and "using the helper of AV-1" in the title of AV-2 is not its ticket."""
+    title = title or ""
+    m = re.match(r"([A-Z][A-Z0-9_]*-\d+|\d+)(?:-\d+)?$", task or "")
+    if not m or LOCAL_ID.match(task):
+        return title
+    key = m.group(1)
+    named = re.search(r"(?:#|/issues/)(\d+)" if key.isdigit() else r"(?<![A-Za-z0-9_-])([A-Z][A-Z0-9_]*-\d+)(?!\w)", title)
+    if named and named.group(1) == key:
+        return title
+    return f"{'#' if key.isdigit() else ''}{key} {title}".rstrip()
+
+
 # what a start itself leaves in its claimed folder before `init`, beside the Marker (orchestrator 1.3, 1.7.0)
 START_FILES = ("docs.txt", "bases.txt", "dupes-ok.txt")
 
@@ -5780,7 +5794,7 @@ def _run(argv, importing):
     if a.cmd == "init":
         if is_task(d):
             sys.exit(f"tempo_state: {d} holds a task already; resume the task instead")
-        st = new_state(a.task, a.flow, a.title, a.base_branch, a.base_commit, a.task_branch, a.mode,
+        st = new_state(a.task, a.flow, a.title if a.parent else ticket_title(a.task, a.title), a.base_branch, a.base_commit, a.task_branch, a.mode,
                        a.parent, a.review_limit, a.qa_limit, a.review_extensions, a.autopilot, a.ci_limit)
         st["next"] = f"Run {st['stage']}"
         if a.flow in REPORT_FLOWS and (a.parent or a.mode != "FULL" or a.explain or a.draft or a.pr_base or a.from_task):

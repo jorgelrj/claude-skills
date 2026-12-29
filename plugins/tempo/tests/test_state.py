@@ -147,6 +147,15 @@ class Lock(Base):
         self.assertEqual(r.stdout.split(), [], r.stderr)  # the state is in the store: no file of it is in the folder
 
 
+class TicketTitle(unittest.TestCase):
+    def test_a_title_names_its_own_ticket_before_any_other(self):
+        for task, title, want in (("AB-2", "Add x with the helper of AB-1", "AB-2 Add x with the helper of AB-1"),
+                                  ("AB-3", "AB-3 Add y of AB-2", "AB-3 Add y of AB-2"), ("AB-1-2", "the rest", "AB-1 the rest"),
+                                  ("215", "Fix what #214 left", "#215 Fix what #214 left"), ("215", "#215 fix", "#215 fix"),
+                                  ("T-004", "like AB-1", "like AB-1"), ("add-csv", "Add it", "Add it")):
+            self.assertEqual(tempo_state.ticket_title(task, title), want)
+
+
 class Counters(Base):
     def test_a_qa_report_raises_the_counter_and_prints_the_limit_line(self):
         self.init("--qa-limit", "2")
@@ -1393,8 +1402,8 @@ class TicketSync(Base):
         (self.repo / ".tempo" / "config.yaml").write_text(SYNC_CONFIG)
         self.env["CLAUDE_CONFIG_DIR"] = str(self.tmp / "claude")  # no atlassian-multi: the sync writes nowhere
 
-    def init(self, *extra, title="POD-7: Tidy up"):
-        self.state("init", "--task", "POD-7", "--flow", "FEATURE", "--title", title, "--base-branch", "main",
+    def init(self, *extra, title="POD-7: Tidy up", task="POD-7"):
+        self.state("init", "--task", task, "--flow", "FEATURE", "--title", title, "--base-branch", "main",
                    "--base-commit", "abc", *extra)
 
     def sync(self, *extra):
@@ -1429,11 +1438,11 @@ class TicketSync(Base):
 
     def test_tasks_that_never_sync_are_not_stopped(self):
         cases = {"a child": dict(extra=("--parent", "/x/.tempo/POD-7"), title="POD-7: Tidy up"),
-                 "no ticket in the request": dict(extra=(), title="Tidy up the scan")}
+                 "no ticket in the request": dict(extra=(), title="Tidy up the scan", task="T-004")}
         for name, case in cases.items():
             with self.subTest(name):
                 shutil.rmtree(self.d, ignore_errors=True)
-                self.init(*case["extra"], title=case["title"])
+                self.init(*case["extra"], title=case["title"], task=case.get("task", "POD-7"))
                 self.state("log", "HANDOFF", "wo-01.md", "PASS", "--to", "BUILD")
         with self.subTest("no sync in the config"):
             shutil.rmtree(self.d)

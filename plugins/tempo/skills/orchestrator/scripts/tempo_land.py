@@ -533,6 +533,9 @@ class Landing:
             self.out("TICKET", line)
         return lines, not any(x.startswith("WARN:") for x in lines)
 
+    def title(self):
+        return tempo_state.ticket_title(self.st.get("task"), self.st.get("title"))
+
     def ticket(self):
         """Move the ticket once, and with a ledger each card whose items are all done."""
         if self.st.get("parent") or "merged" in (self.st.get("synced") or {}):
@@ -540,7 +543,7 @@ class Landing:
         repo = root_of(self.d)
         tried = int((self.st.get("landing") or {}).get("ticket_tries") or 0)
         try:
-            m = re.search(r"^TICKET: (\S+)", cfg(repo, "ticket", "--text", self.st.get("title") or ""), re.M)
+            m = re.search(r"^TICKET: (\S+)", cfg(repo, "ticket", "--text", self.title()), re.M)
             key = m.group(1) if m else "NONE"
             if key == "NONE":
                 return
@@ -566,7 +569,7 @@ class Landing:
                         with contextlib.redirect_stdout(io.StringIO()):
                             tempo_ticket.main(["moved", str(repo / ".tempo"), key, "--card", card, "--event", "merged"])
             else:
-                lines, ok = self.sync(repo, self.st["title"])
+                lines, ok = self.sync(repo, self.title())
                 result = "; ".join(lines)
             why = None if ok else "the ticket was not moved"
         except Unread as e:
@@ -886,7 +889,7 @@ def probe():
         found = []
     for d, st in reversed(found):
         if not st.get("parent"):
-            seen.setdefault(root_of(d), []).append(st.get("title") or "")
+            seen.setdefault(root_of(d), []).append(tempo_state.ticket_title(st.get("task"), st.get("title")))
     for root, titles in seen.items():
         for title in titles[:20]:  # one ticket that syncs at the merge is enough to try the tool
             try:

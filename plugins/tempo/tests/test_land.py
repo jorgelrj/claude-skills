@@ -148,6 +148,7 @@ class Land(unittest.TestCase):
         self.assertIn("new", (self.home / "arch.md").read_text())
         self.assertEqual((self.branches(), self.branches(self.origin)), (["main"], ["main"]))
         self.assertEqual(len(self.synced), 1)
+        self.assertEqual(L.Landing(d, {**tempo_state.read(d), "task": "AB-2", "title": "Use AB-1"}, [], None, print).title(), "AB-2 Use AB-1")
         state = tempo_state.read(d)
         self.assertTrue(state["landing"]["done"] and state["synced"]["merged"])
         again = self.run_land()
