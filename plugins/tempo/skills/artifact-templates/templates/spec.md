@@ -4,21 +4,21 @@ Lane: {{M|L}} · Inputs: task.md, context.md · Issued by: architect
 ## 1 Assumptions and open decisions
 - Assumption: {{copied from the Task Card, plus any the architect added: "<the reading chosen> — instead of <the other reading> — if wrong: <what changes>"}}
 - Derived: {{the criteria the architect drafted (Task Card Check: ARCHITECT WILL DRAFT), each tag marked (derived) for Jorge to confirm, or NIL}}
-- Done-when map: {{each Task Card DW-n and the criteria that prove it (DW-1 → AC-2, AC-3), or the later stage that does it (DW-2 → Ship: PR body `Closes #93`), or, only for a step Jorge chose not to build, `DW-3 → NOT BUILT: <why> (Jorge, Q-n or D-n)`; never criteria held per an assumption (architect SPEC 5.4)}}
-- D-1: {{question}} Options: (a) {{option}} (b) {{option}}. Recommended: {{a}}, because {{reason}}. {{COSTLY: DATA | ACCESS | CONTRACT: <why all three conditions hold>, only as architect SPEC 3.3 allows}}
+- Done-when map: {{each Task Card DW-n and the criteria that prove it (DW-1 → AC-2, AC-3), or the later stage that does it (DW-2 → Ship: PR body `Closes #93`), or, only for a step Jorge chose not to build, `DW-3 → NOT BUILT: <why> (Jorge, Q-n, D-n or esc-N.md)`; never criteria held per an assumption (architect SPEC 5.4)}}
+- D-1: {{question}} Options: (a) {{option}} (b) {{option}}. Recommended: {{a}}, because {{reason}}. Critical: {{NO | DATA | SECRETS | ACCESS | HIGH | SCOPE | SOURCE | NO-RECOMMENDATION, as architect SPEC 3.4 says}}. {{COSTLY: DATA | ACCESS | CONTRACT: <why all three conditions hold>, only as architect SPEC 3.3 allows}}
 
 ## 2 Terms
 The task's only glossary. Work Orders and reviewers cite it by term name.
 - {{Term}}: {{bound to a file, symbol, field, screen or value}}
 
 ## 3 Acceptance criteria
-- [AC-1] WHEN {{trigger}}, the system shall {{response}}. Test: {{test name or command}}. Live: {{API | WEB | ANDROID | IOS | CLI}} {{url | screen/route}} · Setup: {{seed, account, flag}} · Do: {{request or steps}} · Expect: {{status and body keys | on-screen state}} · Evidence: qa/AC-{{n}}.{{http.txt | png | txt}}, or Live: NONE ({{cosmetic | additive | refactor | config | guard | docs | bar | race | external | fault}}: {{why}}). {{Design: F-n[ → F-m ...] (flow <name>), only when the criterion changes what a screen shows}}
+- [AC-1] WHEN {{trigger}}, the system shall {{response}}. Test: {{test name or command}}. Live: {{API | WEB | ANDROID | IOS | CLI}} {{url | screen/route}} · Setup: {{seed, account, flag}} · Do: {{request or steps}} · Expect: {{status and body keys | on-screen state}} · Evidence: qa/AC-{{n}}.{{http.txt | png | txt}}, or Live: NONE ({{cosmetic | additive | refactor | config | guard | docs | bar | race | external | fault}}: {{why}}). {{Cost: <runs> x <minutes> = <total> min, <what it blocks>, or Cost: unknown, <why>; only when the proof needs a device or emulator, a whole suite, repeated runs or more than about 30 minutes}} {{Design: F-n[ → F-m ...] (flow <name>), only when the criterion changes what a screen shows}}
 
 ## 4 Design
 - {{One design decision per bullet, with the file it lands in}}
 
 ## 5 Tasks
-- TASK-1: {{what}}. Files: {{paths}}. Criteria: {{AC tags}}. Depends on: {{NIL | TASK-n}}.
+- TASK-1: {{what}}. Order: WO-{{nn}}. Files: {{paths; no file in two tasks}}. Criteria: {{AC tags}}. Contracts: {{what it shares with another task, or NIL}}. Depends on: {{NIL | TASK-n}}. Commands: {{the runnable lines that prove it}}
 
 ## 6 Rules check
 - Rules files read: {{CLAUDE.md, REVIEW.md, other paths, or NIL}}

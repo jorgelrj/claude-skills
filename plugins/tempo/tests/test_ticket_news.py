@@ -160,7 +160,7 @@ class TicketNews(unittest.TestCase):
         out = self.task / "ci" / "rules.json"
         self.assertIn("reviewers 1  ignored 2", self.cfg("ci-rules", "--out", out))
         self.assertEqual(json.loads(out.read_text()), {"ignored_checks": ["web (chrome)", "a"], "reviewer_wait_minutes": 30,
-                                                       "reviewers": [{"login": "bot[bot]", "blocked": ["Blocked"]}], "open_findings": "block"})
+                                                       "required_checks": ["a"], "reviewers": [{"login": "bot[bot]", "blocked": ["Blocked"]}], "open_findings": "block"})
         self.assertIn("both name a", self.cfg("check"))
         self.write(tc.OLD.replace("  draft: false", "  draft: false\n  reviewers: [{login: bot, blocks: [x]}]"))
         self.assertIn("pr.reviewers.0", self.cfg("check", code=1))

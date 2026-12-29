@@ -595,6 +595,33 @@ class Adr(Repo):
         text = (self.repo / "docs/adr/index.md").read_text(encoding="utf-8")
         self.assertTrue(text.startswith("# Our ADRs\n\n<!-- tempo-docs:adr-index -->"))
 
+    def test_settle_gives_way_to_the_base_and_keeps_the_first_of_two_new_ones(self):
+        self.write("docs/adr/0001-a.md", "# ADR-0001: A\nStatus: Accepted\n")
+        self.lines("adr", "index")
+        self.git("add", "-A"), self.git("commit", "-qm", "start")
+        self.git("checkout", "-qb", "base2")
+        self.write("docs/adr/0002-taken.md", "# ADR-0002: Taken\nStatus: Accepted\n")
+        self.git("add", "-A"), self.git("commit", "-qm", "the base's 2")
+        self.git("checkout", "-qb", "wo-1")
+        self.write("docs/adr/0002-mine.md", "# ADR-0002: Mine\nStatus: Accepted\n")
+        self.write("docs/adr/0003-first.md", "# ADR-0003: First\nStatus: Accepted\n")
+        self.write("src/a.py", "# ADR-0002, see 0002-mine.md; ADR-0003\n")
+        self.git("add", "-A"), self.git("commit", "-qm", "one")
+        self.git("checkout", "-qb", "wo-2")
+        self.write("docs/adr/0003-second.md", "# ADR-0003: Second\nStatus: Accepted\n")
+        self.write("src/b.py", "# ADR-0003\n")
+        self.git("add", "-A"), self.git("commit", "-qm", "two")
+        out = self.lines("adr", "settle", "--base", "base2", "--order", "wo-1", "--order", "wo-2")
+        self.assertEqual(out[:4], ["RENUMBERED docs/adr/0002-mine.md -> docs/adr/0004-mine.md: the base took 0002",
+                                   "RENUMBERED docs/adr/0003-second.md -> docs/adr/0005-second.md: both new in this task, kept the one added first",
+                                   "INDEX docs/adr/index.md", "ADR-REF src/a.py:1 ADR-0003"])
+        self.assertEqual(self.read("src/a.py"), "# ADR-0004, see 0004-mine.md; ADR-0003\n")
+        self.assertEqual(self.read("src/b.py"), "# ADR-0005\n")
+        self.assertTrue(self.read("docs/adr/0005-second.md").startswith("# ADR-0005: Second"))
+        self.assertIn("(0005-second.md)", self.read("docs/adr/index.md"))
+        self.assertEqual(self.git("status", "--porcelain"), "")
+        self.assertEqual(self.lines("adr", "settle", "--base", "base2")[-1], "ADR-SETTLE: 0 COMMIT NIL")  # twice is once
+
     def test_index_check_writes_nothing(self):
         self.write("docs/adr/0001-a.md", "# ADR-0001: A\nStatus: Accepted\n")
         idx = (self.repo / "docs/adr/index.md").resolve()
@@ -1112,7 +1139,6 @@ class StampConflictText(unittest.TestCase):
         reply = self.text("agents/integrator.md", "## Reply", "Refused write")
         for words in ("stale on the base", "stale on the task's tip", "cited paths differ"):
             self.assertIn(words, reply)
-        self.assertIn(".acks.json", self.text("agents/integrator.md", "5.0.0 NONE", "5.0 FULL"))
 
     def test_the_docs_skill_no_longer_takes_the_union(self):
         rule = self.text("skills/docs/SKILL.md", "- 7.5.6 Integrator", "- 7.5.7")
@@ -1121,18 +1147,12 @@ class StampConflictText(unittest.TestCase):
             self.assertIn(words, rule)
         self.assertNotIn("take the union", rule)
 
-    def test_a_stamp_only_update_is_not_retested(self):
-        step = self.text("skills/orchestrator/SKILL.md", "- 2.5 `CONFLICT:`", "- 2.6 `CLOSED:`")
-        for words in ("stamp-moves.txt", ".acks.json", "resolved paths", "ACK-SKIPPED", "no QA"):
-            self.assertIn(words, step)
-        audit = self.text("agents/verifier.md", "## Mode AUDIT", "4. Repro guard")
-        self.assertEqual(audit.count("stamp-moves.txt") >= 2, True, audit)
-
-    def test_a_stamp_only_skip_needs_no_other_unchecked_change(self):
-        step = self.text("skills/orchestrator/SKILL.md", "- 2.5 `CONFLICT:`", "- 2.6 `CLOSED:`")
-        for words in ("sole change since the last QA-checked head", "doc-only move", "append `<R> <FROM>`",
+    def test_a_base_update_that_touches_no_criterion_is_not_retested(self):
+        step = self.text("skills/orchestrator/references/ci-rounds.md", "- 2.5 `CONFLICT:`", "- 2.7 `RED:`")
+        for words in ("stamp-moves.txt", ".acks.json", "resolved paths", "ACK-SKIPPED", "`BOTH: NIL`", "no QA", "<base> carry",
                       "a CI round that also changes code still runs its QA before its push"):
             self.assertIn(words, step)
+        self.assertNotIn("smoke pass of every LIVE", step)
 
 
 class OfferText(unittest.TestCase):

@@ -8,6 +8,7 @@ import http.client
 import io
 import json
 import os
+import re
 import shutil
 import signal
 import socket
@@ -833,10 +834,12 @@ class PagePrs(unittest.TestCase):
                      "liveChips({state: 'MERGED'}, ''), String(openPrs({prs: [{url: 'a', state: 'CLOSED'}, {url: 'b'}]}).length), "
                      "String(openPrs({pr: 'u'}).length), "
                      "liveChips({state: 'OPEN', checks: {pass: 1}, mergeStateStatus: 'UNKNOWN', mergeable: 'CONFLICTING'}, 'PR #7'), "
-                     "liveChips({state: 'OPEN', checks: {pass: 1}, mergeStateStatus: 'BEHIND', mergeable: 'MERGEABLE'}, 'PR #7')])")
+                     "liveChips({state: 'OPEN', checks: {pass: 1}, mergeStateStatus: 'BEHIND', mergeable: 'MERGEABLE'}, 'PR #7'), "
+                     "liveChips({state: 'OPEN', checks: {pass: 1}, reviewDecision: 'REVIEW_REQUIRED'}, 'PR #7')])")
         if out is None:
             self.skipTest("no JavaScript engine (node or osascript)")
-        strip, empty, crit, done, running, red, merged, n1, n2, conflicting, behind = json.loads(out)
+        strip, empty, crit, done, running, red, merged, n1, n2, conflicting, behind, unapproved = json.loads(out)
+        self.assertIn("needs approval", unapproved)
         self.assertIn("1/2 answered by GitHub", strip)
         self.assertLess(strip.index("pull/7"), strip.index("pull/8"))
         self.assertIn('padding-left:18px"><span class="dim">↳</span>', strip)  # depth 1: under its base
@@ -1005,11 +1008,30 @@ class Waiting(Base):
         self.assertEqual((code, len(lines)), (0, 4), lines)
         for part, answer in (("campaign camp-1/A", "/tempo:campaign answer camp-1 A <answer>"), ("fleet DEMO-2", "/tempo:fleet answer DEMO-2 <answer>"),
                              ("fleet DEMO-3", "/tempo:fleet resume DEMO-3"), ("root/T-4", "/tempo:resume T-4 <answer>")):
-            [line] = [x for x in lines if x.startswith(f"WAITS: {part}  ")]
+            [line] = [x for x in lines if re.match(rf"WAITS: A-\d+ {part}  ", x)]
             self.assertIn(f"answer: {answer}  (in {self.root})", line)
         self.assertIn("Which export format?", "\n".join(lines))
         self.assertIn("(answer not taken: it names no colour)", "\n".join(lines))
         self.assertIn("STALLED: its process ended", lines[-1])  # questions come first
+
+    def test_an_ended_stack_that_is_out_of_line_names_the_branch_to_update(self):
+        import tempo_base
+        url = "https://github.com/o/r/pull/"
+        ends = {"status": "DONE", "stage": "DONE"}
+        make_task(self.root / ".tempo" / "T-1", task_branch="feat/a", pr=f"{url}1", **ends)
+        make_task(self.root / ".tempo" / "T-2", task_branch="feat/b", pr=f"{url}2", linked=True,
+                  below=[{"branch": "feat/a", "head": "1" * 40, "url": f"{url}1"}], **ends)
+        with mock.patch.object(tempo_base, "pick_remote", return_value="origin"), \
+                mock.patch.object(tempo_base, "git", return_value=mock.Mock(returncode=1)):
+            [line] = self.lines()[1]
+        self.assertIn(f"feat/b (PR {url}2) lacks the last change of the PR below it, {url}1 (feat/a)", line)
+        self.assertIn("answer: /tempo:feature --onto T-2 move the PR onto its new base", line)
+
+    def test_a_stuck_check_is_one_line(self):
+        self.ask("DEMO-5", "No check of PR 7 moved for 60 min: wait again, or end the task as it is?", stage="CI-WAIT")
+        [line] = self.lines()[1]
+        self.assertIn("question at CI-WAIT: No check of PR 7 moved for 60 min", line)
+        self.assertIn("answer: /tempo:resume DEMO-5 <answer>", line)
 
     def test_what_the_campaign_moves_on_by_itself_or_you_stopped_does_not_wait(self):
         import tempo_campaign as c
@@ -1101,7 +1123,7 @@ class PageCampaigns(unittest.TestCase):
         far["campaigns"][0]["eta"] = at + 21 * 3600
         near = campaign_body()
         near["at"] = at
-        near["campaigns"][0]["eta"] = at + 3600
+        near["campaigns"][0].update(eta=at + 3600, eta_low=at + 1800, eta_high=at + 7200)
         out = run_js(js + "\nvar RESULT = JSON.stringify([renderCampaigns(" + json.dumps(limited) + ", []), renderCampaigns("
                      + json.dumps(paused) + ", []), renderCampaigns(" + json.dumps(campaign_body()) + ", []), hhmm("
                      + str(at + 4320) + "), whenAt(" + str(at + 4320) + ", " + str(at) + "), renderCampaigns("
@@ -1113,7 +1135,7 @@ class PageCampaigns(unittest.TestCase):
         self.assertIn("usage 7d 59% · read 22 min ago: unknown now, one node at a time</span>", slow)
         self.assertIn("usage 7d 59% · read 22 min ago: unknown now</span>", free)
         self.assertRegex(far_html, r"ETA (Sun|Mon|Tue|Wed|Thu|Fri|Sat) \d\d [A-Z][a-z]{2} \d\d:\d\d ·")  # 20 h or more ahead
-        self.assertRegex(near_html, r"ETA \d\d:\d\d ·")
+        self.assertRegex(near_html, r"ETA \d\d:\d\d-\d\d:\d\d ·")
         self.assertEqual(when, reset)  # within 20 hours: the time of day only
         self.assertIn('<span class="chip warn"', lim)
         self.assertIn(f"5h window 96% · resets {reset} (in 1h 12m)", lim)

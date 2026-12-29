@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """TEMPO guard: never push a tempo/ branch.
 
-PreToolUse hook for Bash. Branches under tempo/ are TEMPO's local work branches
+PreToolUse hook for Bash and PowerShell. Branches under tempo/ are TEMPO's local work branches
 (work orders, repro). Up to 0.13.0 the task branch was tempo/<ticket> too and was
 pushed, so remotes filled with tempo/... branches. The task branch now follows the
 repo's convention (feat/..., fix/...), and this hook denies any `git push` whose
@@ -37,6 +37,8 @@ directory literally. It also denies a tempo/ source pushed under another name (`
 on a tempo/ branch). Long options are read as git reads them: a unique prefix (`--dele`) is the
 option. The session lookup runs only once a push is found, and a failed lookup reads as no
 session, so the tempo/ rule still holds. `gh api` calls and `remote.<name>.push` mappings are not read.
+
+A command of the PowerShell tool is first turned into such shell lines by read_powershell.py; the rules are the same.
 
 Fail-open, by choice: any other error inside the hook (a crash while reading the command) lets the command through,
 so a broken hook never blocks every Bash command. Forge branch protection is the backstop (docs/safety.md). When the
@@ -545,11 +547,18 @@ def check(raw, broke=None, limit=None):
     try:
         data = json.loads(raw)
         command = (data.get("tool_input") or {}).get("command") or ""
-        if not re.search(r"\b(push|merge)\b", command):
+        powershell = data.get("tool_name") == "PowerShell"
+        if not powershell and not re.search(r"\b(push|merge)\b", command):
             return None
     except Exception:
         return None
     try:
+        if powershell:  # its pushes, as the shell lines read below; an escape or -EncodedCommand can hide the word
+            sys.path.insert(0, HERE)
+            import read_powershell
+            command = read_powershell.Reading(command).shell
+            if not PUSH.search(command):
+                return None
         cwd = os.path.realpath(data.get("cwd") or os.getcwd())
         bad = bad_pushes(command, cwd, bases=functools.cache(functools.partial(session_bases, raw, off, broke, limit)))
     except Exception as e:

@@ -48,20 +48,20 @@ Set up TEMPO config here: $ARGUMENTS
      - accounts and data: seed scripts and fixtures (`tools/seed`, `db/seed*`, `prisma/seed`) → `qa.seed`. Credentials go in `.tempo/config.local.yaml` as `qa.accounts` (or `${env:NAME}`), never in `config.yaml`.
      - Start each surface once with `<procs> start --task <repo>/.tempo/init --label <name> --ready <regex> -- '<start>'` (`<procs>` is the process script, orchestrator skill 0.12), stop it with `<procs> teardown --task <repo>/.tempo/init`, and run its `health` before writing it; mark what you could not start as a guess. IF the repo has no entry point a user runs (a library), THEN write `qa: {live: false}` and say so. A surface that failed to start is kept as a guess with the error, never turned into `live: false`.
    - 5.10 CI. Read `.github/workflows/*`, `.gitlab-ci.yml`, `bitbucket-pipelines.yml`, `.circleci/config.yml`, `azure-pipelines.yml` and `Jenkinsfile`:
-     - which jobs run on a pull request, and whether one of them runs the whole test command (compare with `commands.test`) → the recommended `gates.full_bars`: `ci` when it does, else `on_demand`;
+     - which jobs run on a pull request, and whether one of them runs the whole test command (compare with `commands.test`) → 9.3 and `limits.ci_rounds`;
      - jobs for a platform no local command covers (web, android, ios, e2e, a device farm) → candidate `targets` with `run: ci`;
      - a test job that skips a slow tier locally (`--exclude-tags`, `-m "not slow"`, a separate widget or browser job) → candidate `commands.test_local`;
      - the required checks of the base branch (`gh api repos/{owner}/{repo}/branches/<base>/protection/required_status_checks`, when gh can read it) and checks posted as commit statuses at the end of a run → `pr.required_checks`;
      - checks that failed on the last 5 commits of the base branch too (`gh api repos/{owner}/{repo}/commits/<sha>/check-runs`) → `pr.ignored_checks`, marked as a guess;
      - a login that is not a person's and left a review or a summary comment on most of the last 10 merged PRs (`gh pr view <n> --json reviews,comments`) → `pr.reviewers`, with the exact words its comments use for blocked, approved with suggestions and approved, copied from what you read; leave out a text you did not see;
-     - CI that runs the whole suite on a PR → recommend `limits.ci_rounds: 2` and `pr.draft: false`; none → `ci_rounds: 0`.
+     - CI that runs the whole suite on a PR → keep `limits.ci_rounds` at its default 3; no CI at all needs no change either: such a PR ends its task after 2 minutes.
    - 5.11 Tracker. Ticket keys in the branch names, commit subjects and PR titles of 5.4 and 5.5 (`AV-123`, `#45`, `ENG-12`), links in the docs and the PR template (`atlassian.net/browse/`, `linear.app/`, `/issues/`), and whether `gh issue list --limit 1` answers → `task.tracker` (or `task.trackers` when two appear), `task.ticket_pattern` and `task.id` (`ticket` when a tracker appears, else `sequence`). Jira tickets are read with `tempo_config.py ticket <KEY>` (atlassian-multi's `atl.py`, no PATH needed), GitHub issues through `gh`; say which one this machine has.
    - 5.12 PRs. `gh pr list --state merged --limit 20 --json title,isDraft,body` (when `pr.tool` can be `gh`): the title shape → `pr.title`, its language (→ `pr.language` only when it differs from `language`, 5.5.1), the draft habit → `pr.draft`. `pr.body_template` only when the template sits somewhere other than `.github/pull_request_template.md`. `pr.tool: gh` when the remote is GitHub and `gh auth status` passes, else `none`. `pr.base` only when PRs target another branch than `git.base_branch`.
    - 5.13 This machine. Run `<cfg> machine`. It prints the CPUs, memory, free memory and load, then `SUGGEST: limits.<key>: <value>` lines and `TEST_WORKERS: N`. A machine where the user also runs emulators, a local cluster or other heavy work wants a lower load cap (`limits.heavy_max_load: 1.0`). The test runner from 5.1 tells the worker flag: `-j N` (flutter, make), `--maxWorkers=N` (jest, vitest), `-n N` (pytest-xdist), `-Dsurefire.forkCount=N` (maven), `--max-workers=N` (gradle).
 6. Ask about the keys §11 marks `ask` that §5 did not settle and §3 does not skip, in rounds by topic, in this order. Each round is one AskUserQuestion call of at most 4 questions. Skip a round with nothing to ask. Each question names its key, puts the inferred value first marked `(Recommended)`, and says in its description what the inference rests on (`3 of 3 PR workflows run melos test`, `no ticket key in 30 branches`). My notes from the arguments answer a question before it is asked.
-   - 6.1 CI: does the PR's CI run the whole suite (`gates.full_bars`: `ci`, `on_demand`, `integrate`, `verify`)? Should a task wait for the PR's checks and fix them (`limits.ci_rounds`: 2, 0, 3)? Which platforms run only in CI (multiSelect, from 5.10 → `targets[].run: ci`)? Under `ci`, which command runs the local tier (`commands.test_local`)?
+   - 6.1 CI: how many times may a task fix a red check or a review comment on its PR before it asks (`limits.ci_rounds`: 3, 2, 0 for no watch)? Which platforms run only in CI (multiSelect, from 5.10 → `targets[].run: ci`)? IF some tests can run only in CI, THEN which command runs one test here without them (`commands.test_local`)?
    - 6.2 Task management: which tracker (`task.tracker`: Jira, Linear, GitHub Issues, none; two of them → `task.trackers`)? Its ticket key format (`task.ticket_pattern`, the detected shape first)? For Jira or GitHub, should TEMPO assign the ticket and move it on start and on PR (`sync:`, config skill 2.5.3), and to which statuses? Any standing answer TEMPO should apply instead of asking (`task.standing_decisions`: none first; my free text through Other, one decision per line)?
-   - 6.3 PRs: open as draft or ready (`pr.draft`; ready when `ci_rounds` is above 0)? The title format (`pr.title`)? The project's language for handoffs, PRs, comments and tickets (`language`: the 5.5.1 language first, then `en`), and whether commits or PRs differ from it (`git.commit.language`, `pr.language`)? The body layout (`pr.body_template`: the detected template, none)? TEMPO has no key for reviewers or labels: IF I name some, THEN say so and leave them out.
+   - 6.3 PRs: open as draft or ready (`pr.draft`)? The title format (`pr.title`)? The project's language for handoffs, PRs, comments and tickets (`language`: the 5.5.1 language first, then `en`), and whether commits or PRs differ from it (`git.commit.language`, `pr.language`)? The body layout (`pr.body_template`: the detected template, none)? TEMPO has no key for reviewers or labels: IF I name some, THEN say so and leave them out.
    - 6.4 Working style: run on autopilot (`task.autopilot`), and stop once before each build to explain it in plain words (`task.explain`), in one question: neither, explain only, autopilot only, both? How many review and QA rounds (`limits.review_rounds` and `limits.qa_rounds` in one question: 3 and 3, 2 and 2 for speed, 5 and 5 for care)? A quick review of each Work Order before it integrates (`limits.order_check`)? When to suggest `/tempo:distill` (`distill.suggest_after`: 10, 5, 0 never)?
    - 6.5 This machine, from 5.13: how many builders, workspace children and heavy runs at once (`limits.max_parallel_builders`, `limits.max_parallel_children` and `limits.heavy_slots` in one question, the suggestion first, then one less and the defaults)? Add the worker flag with `TEST_WORKERS` to `commands.test_one` (and `commands.test_local` when set) in `config.local.yaml` (yes first when the runner takes one)? A free-memory floor for heavy runs (`limits.heavy_min_free_mb`, the suggestion first, then 0 off)? Does this machine run emulators or other heavy work beside TEMPO (`limits.heavy_max_load`: 1.5, 1.0)?
    - 6.6 An answer I give through Other is taken as written and recorded as `answered`. A question I dismiss keeps the recommended value, recorded as `guess` with the note `not answered`.
@@ -75,7 +75,7 @@ Set up TEMPO config here: $ARGUMENTS
 9. Check.
    - 9.1 For every repo in scope run `<cfg> --repo <repo> exclude`: it keeps `.tempo/` in that repo's `info/exclude` once.
    - 9.2 Run `<cfg> check` (and `<cfg> check --repo <path>` for each workspace repo). Fix every finding before you finish.
-   - 9.3 Full bars. IF `gates.full_bars` is not `ci` and the repo has no PR CI that runs the full suite, THEN tell me that a routine task will ship without it, and that `/tempo:verify` runs it. A target that is slow or red on the base gets `run: critical`.
+   - 9.3 The whole suite. A task runs only the tests its change affects. IF the repo has no PR CI that runs the full suite, THEN tell me that nothing runs it unless I run `/tempo:verify`. A target that is slow or red on the base gets `run: critical`.
    - 9.4 Run `<cfg> qa`. IF it prints NIL, THEN tell me QA will block every LIVE criterion until `qa.surfaces` is set; `Live: NONE` criteria still pass on their tests.
 10. Report.
    - 10.1 The files written and each change made this run. On a rerun with nothing changed: `No change`, and no question was asked.
@@ -94,8 +94,8 @@ How: `infer` comes from §5 alone; `ask` is inferred first and asked in §6 when
 | `env` | commands | infer | toolchain paths (5.2) |
 | `commands.test` | commands | infer | 5.1 |
 | `commands.test_one` | commands | infer | 5.1; the worker flag goes in config.local.yaml (6.5) |
-| `commands.test_local` | ci | ask | 5.10, 6.1; only under `gates.full_bars: ci` |
-| `commands.test_related` | commands | default | for the next version of TEMPO; not used yet |
+| `commands.test_local` | ci | ask | 5.10, 6.1; only when some tests can run only in CI |
+| `commands.test_related` | commands | default | set when the runner finds related tests itself (jest, vitest) |
 | `commands.build` | commands | infer | 5.1 |
 | `commands.build_scoped` | commands | infer | 5.1, monorepos only |
 | `commands.typecheck` | commands | infer | 5.1 |
@@ -120,6 +120,8 @@ How: `infer` comes from §5 alone; `ask` is inferred first and asked in §6 when
 | `pr.title` | pr | ask | 5.5, 5.12, 6.3 |
 | `pr.language` | pr | infer | 5.5.1, 5.12; unset follows `language`; asked when it differs (6.3) |
 | `pr.body_template` | pr | ask | 5.12, 6.3 |
+| `pr.review_max_lines` | pr | default | 2000 changed lines; 0 turns the size warning off |
+| `pr.review_max_files` | pr | default | 100 changed files; 0 turns it off |
 | `pr.required_checks` | ci | infer | 5.10 |
 | `pr.ignored_checks` | ci | infer | 5.10 |
 | `pr.reviewers` | ci | infer | 5.10 |
@@ -133,13 +135,12 @@ How: `infer` comes from §5 alone; `ask` is inferred first and asked in §6 when
 | `worktree.teardown` | worktree | infer | per-task resources `worktree.setup` creates (a database named with `{worktree}`) |
 | `worktree.before_run` | worktree | default | set after a run shows a leftover that breaks the next |
 | `worktree.env` | worktree | infer | 5.7 |
-| `gates.full_bars` | ci | ask | 5.10, 6.1 |
-| `gates.full_paths` | ci | default | lockfiles and toolchain pins; add a lockfile the default lacks (5.1) |
+| `gates.full_paths` | ci | default | files whose change also runs the build: lockfiles and toolchain pins; add a lockfile the default lacks (5.1) |
 | `gates.no_code_paths` | ci | default | |
-| `gates.fast_lane` | ci | default | for the next version of TEMPO; not used yet |
+| `gates.fast_lane` | ci | default | false; true sends small, clear requests through the fast lane |
 | `tests.always` | ci | default | set when a run shows a test every change must run |
 | `tests.slow` | ci | default | set when a run shows a slow test file |
-| `tests.when` | ci | default | for the next version of TEMPO; not used yet |
+| `tests.when` | ci | default | set when a run misses a test no import leads to |
 | `limits.max_parallel_builders` | machine | ask | 5.13, 6.5 |
 | `limits.max_parallel_children` | machine | ask | 5.13, 6.5 |
 | `limits.max_parallel_tasks` | machine | default | fleet workers at once (`/tempo:fleet`); set in `config.local.yaml` when the machine runs a fleet |
@@ -157,7 +158,6 @@ How: `infer` comes from §5 alone; `ask` is inferred first and asked in §6 when
 | `limits.heavy_load_wait_minutes` | machine | default | |
 | `limits.heavy_slots` | machine | ask | 5.13, 6.5 |
 | `limits.ci_rounds` | ci | ask | 5.10, 6.1 |
-| `limits.merge_wait_minutes` | ci | default | minutes a green, approved workspace PR waits on a merge before its parent parks (6.8.1); 0 = off |
 | `limits.order_check` | style | ask | 6.4 |
 | `fleet.backend` | machine | default | `auto` picks hc, else tmux, else headless; set only to force one |
 | `fleet.permission_mode` | style | default | `bypassPermissions`; the guard hooks still apply (config 2.11) |
@@ -175,7 +175,7 @@ How: `infer` comes from §5 alone; `ask` is inferred first and asked in §6 when
 | `fleet.poll_seconds` | machine | default |  |
 | `fleet.notify` | machine | default |  |
 | `fleet.preflight` | machine | default |  |
-| `campaign.delivery` | machine | default | one stacked PR per repo at a campaign's end, or per-node PRs |
+| `campaign.delivery` | machine | default | link PRs that build on each other into one GitHub stack, or leave each on its own |
 | `campaign.max_weight` | machine | default | weights of a campaign's nodes started at once (config 2.12) |
 | `campaign.lane_weight` | machine | default |  |
 | `campaign.heavy_weight` | machine | default |  |

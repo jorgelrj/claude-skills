@@ -19,7 +19,9 @@ SCRIPTS = Path(__file__).resolve().parents[1] / "skills" / "orchestrator" / "scr
 sys.path.insert(0, str(SCRIPTS))
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import _inproc  # noqa: E402
+import state_seed  # noqa: E402
 import tempo_ci  # noqa: E402
+import tempo_state  # noqa: E402
 
 # The stub answers from files in $STUB: pr.json, checks.json (+ checks.exit), log.txt, runs.json (runs on the head),
 # log.fail (the next `run view` fails once), joblog.fail and job.fail (the next N reads of a whole job log, or of a
@@ -73,6 +75,8 @@ if a[:2] == ["run", "view"] and (d / "log.fail").exists():  # one failed read (a
 if a[:2] == ["run", "view"] and "--log" in a: blip("joblog.fail")
 if a[:1] == ["api"] and "/actions/jobs/" in a[1]: blip("job.fail")
 if a[:2] == ["run", "view"]: out("log.txt" if "--log-failed" in a else "joblog.txt")
+if a[:1] == ["api"] and any("/stacks?" in x for x in a) and (d / "stacks.json").exists(): out("stacks.json")
+if a[:1] == ["api"] and any("/compare/" in x for x in a): out("compare.json")
 if a[:1] == ["api"] and "/rules/branches/" in a[1]:
     if (d / "rules.err").exists():
         sys.stderr.write((d / "rules.err").read_text()); sys.exit(1)
@@ -121,7 +125,7 @@ class Verdict(unittest.TestCase):
         self.assertEqual(tempo_ci.verdict({**PR, "state": "MERGED"}, []), ("MERGED", PR["url"]))
         self.assertEqual(tempo_ci.verdict({**PR, "state": "CLOSED"}, green), ("CLOSED", PR["url"]))
         self.assertEqual(tempo_ci.verdict({**PR, "mergeStateStatus": "DIRTY"}, green), ("CONFLICT", PR["url"]))
-        self.assertEqual(tempo_ci.verdict({**PR, "isDraft": True}, green), ("DRAFT", PR["url"]))
+        self.assertIsNone(tempo_ci.verdict({**PR, "isDraft": True}, green))  # a draft is watched as any other PR
         self.assertEqual(tempo_ci.verdict(PR, green + [{"name": "ai-review", "bucket": "fail"}, {"name": "web", "bucket": "cancel"}]),
                          ("RED", "ai-review, web"))
         self.assertEqual(tempo_ci.waiting([]), "pending (no checks reported yet)")
@@ -163,16 +167,17 @@ class StubBase(unittest.TestCase):
         (self.tmp / name).write_text(data if isinstance(data, str) else json.dumps(data))
 
     def ci(self, *args, code=0):
+        if args[0] == "watch" and "--settle" not in args:
+            args = (*args, "--settle", "0")
         r = _inproc.run_main(tempo_ci.main, [*map(str, args), "--pr", "7", "--repo", str(self.tmp)], env=self.env)
         self.assertEqual(r.returncode, code, r.stdout + r.stderr)
         return r.stdout
 
 
 class Stub(StubBase):
-    def test_watch_waits_on_green_and_stops_on_merge_or_red(self):
+    def test_watch_ends_on_green_red_and_merge(self):
         self.put("checks.json", [{"name": "ci-gate", "bucket": "pass", "state": "SUCCESS"}])
-        self.assertEqual(self.ci("watch", "--poll", "0.1", "--max", "0.3"),
-                         "TIMEOUT: green (every check passed; the PR is not merged yet)\n")
+        self.assertEqual(self.ci("watch", "--poll", "0.1", "--max", "5"), f"GREEN: {PR['url']}\n")
         self.put("checks.json", [{"name": "ci-gate", "bucket": "pending"}]); self.put("checks.exit", "8")
         self.assertEqual(self.ci("watch", "--poll", "0.1", "--max", "0.1"), "TIMEOUT: pending ci-gate\n")
         self.put("checks.json", [{"name": "ci-gate", "bucket": "fail"}]); self.put("checks.exit", "1")
@@ -222,15 +227,15 @@ class Stub(StubBase):
         self.put("checks.json", [{"name": "ci-gate", "bucket": "fail"}]); self.put("checks.exit", "1")
         self.assertEqual(self.ci("watch", "--poll", "5", "--max", "60"), "RED: ci-gate\n")
 
-    def test_ack_hides_what_was_read_and_a_standing_request_is_not_green(self):
+    def test_ack_hides_what_was_read_and_a_standing_request_is_named(self):
         self.put_pr824()
         ack = self.tmp / "ci" / "reviews-read.txt"
         r = subprocess.run([sys.executable, str(SCRIPTS / "tempo_ci.py"), "ack", "--file", str(ack), "--until", "2026-12-14T21:25:02Z"],
                            capture_output=True, text=True, env=self.env, timeout=60)
         self.assertEqual(r.stdout, "ACK: 2026-12-14T21:25:02Z\n")
-        self.assertEqual(self.ci("watch", "--poll", "0.1", "--max", "0.1", "--ack", ack),
-                         "TIMEOUT: changes-requested by github-actions[bot], sonarqubecloud[bot] (before 2026-12-14T21:25:02Z); "
-                         "green (every check passed; the PR is not merged yet)\n")
+        self.assertEqual(self.ci("watch", "--poll", "0.1", "--max", "5", "--ack", ack),
+                         f"GREEN: {PR['url']}; changes still requested by github-actions[bot], sonarqubecloud[bot] "
+                         "(read before 2026-12-14T21:25:02Z)\n")
         # an earlier ack never moves the cutoff back
         subprocess.run([sys.executable, str(SCRIPTS / "tempo_ci.py"), "ack", "--file", str(ack), "--until", "2026-12-01T00:00:00Z"],
                        capture_output=True, text=True, env=self.env, timeout=60)
@@ -240,8 +245,7 @@ class Stub(StubBase):
             {"user": {"login": "github-actions[bot]"}, "state": "CHANGES_REQUESTED", "submitted_at": "2026-12-14T21:20:00Z", "body": ""},
             {"user": {"login": "github-actions[bot]"}, "state": "APPROVED", "submitted_at": "2026-12-15T08:30:00Z", "body": "ok"}])
         self.put("pr.json", PR)
-        self.assertEqual(self.ci("watch", "--poll", "0.1", "--max", "0.1", "--ack", ack),
-                         "TIMEOUT: green (every check passed; the PR is not merged yet)\n")
+        self.assertEqual(self.ci("watch", "--poll", "0.1", "--max", "5", "--ack", ack), f"GREEN: {PR['url']}\n")
 
     def test_a_new_commit_never_hides_a_comment_that_was_not_acked(self):
         # review of PR 160: RED at 10:05, the round's collect read nothing, a bot commented at 10:08 while TEMPO fixed
@@ -264,9 +268,8 @@ class Stub(StubBase):
         # once acked, the request that still stands is stale, and only then
         subprocess.run([sys.executable, str(SCRIPTS / "tempo_ci.py"), "ack", "--file", str(ack), "--until", "2026-12-15T10:08:00Z"],
                        capture_output=True, text=True, env=self.env, timeout=60, check=True)
-        self.assertEqual(self.ci("watch", "--poll", "0.1", "--max", "0.1", "--ack", ack),
-                         "TIMEOUT: changes-requested by coderabbit[bot] (before 2026-12-15T10:08:00Z); "
-                         "green (every check passed; the PR is not merged yet)\n")
+        self.assertEqual(self.ci("watch", "--poll", "0.1", "--max", "5", "--ack", ack),
+                         f"GREEN: {PR['url']}; changes still requested by coderabbit[bot] (read before 2026-12-15T10:08:00Z)\n")
 
     def test_merged_names_what_was_still_open(self):
         self.put_pr824()
@@ -309,8 +312,8 @@ class Stub(StubBase):
         self.put("checks.exit", "1")
         self.assertEqual(self.ci("watch", "--poll", "5", "--max", "60", "--known-red", self.tmp / "none.txt"), "RED: SonarCloud\n")
         self.put("known-red.txt", "SonarCloud\n\n")
-        self.assertEqual(self.ci("watch", "--poll", "0.1", "--max", "0.1", "--known-red", self.tmp / "known-red.txt"),
-                         "TIMEOUT: green (every check passed; the PR is not merged yet); red on the base too: SonarCloud\n")
+        self.assertEqual(self.ci("watch", "--poll", "0.1", "--max", "5", "--known-red", self.tmp / "known-red.txt"),
+                         f"GREEN: {PR['url']}; red on its base too: SonarCloud\n")
         self.put("checks.json", [{"name": "ci-gate", "bucket": "fail"}, {"name": "SonarCloud", "bucket": "fail"}])
         self.assertEqual(self.ci("watch", "--poll", "5", "--max", "60", "--known-red", self.tmp / "known-red.txt"), "RED: ci-gate\n")
 
@@ -577,8 +580,7 @@ class Stub(StubBase):
 
 
 class MergeAndReview(StubBase):
-    """#239, #221: a watch on a PR with green checks never ends `TIMEOUT: green` (green, waiting on merge) while the PR
-    has a conflict, is behind its base, or has a changes request standing."""
+    """#239, #221: a watch on a PR with green checks never calls a PR with a conflict green."""
 
     def setUp(self):
         super().setUp()
@@ -594,75 +596,116 @@ class MergeAndReview(StubBase):
             out = self.ci("watch", "--poll", "0.1", "--max", "0.3")
             self.assertTrue(out.startswith("CONFLICT:"), f"{status}: {out}")
 
-    def test_watch_on_a_green_pr_behind_its_base_is_not_green(self):
-        self.put("pr.json", {**PR, "mergeable": "MERGEABLE", "mergeStateStatus": "BEHIND"})
-        out = self.ci("watch", "--poll", "0.1", "--max", "0.3")
-        self.assertFalse(out.startswith("TIMEOUT"), out)  # a verdict, so TEMPO starts an UPDATE
-        self.assertIn("BEHIND", out)
+    def test_a_pr_in_a_stack_meets_the_rules_of_the_stacks_base_and_is_compared_with_the_one_below(self):
+        member = lambda n, ref: {"number": n, "state": "open", "draft": False, "merged_at": None, "head": {"ref": ref, "sha": str(n) * 40}}  # noqa: E731
+        self.put("pr.json", {**PR, "url": "https://github.com/o/r/pull/7", "baseRefName": "feat/a", "mergeable": "MERGEABLE", "headRefOid": "7" * 40})
+        self.put("stacks.json", [{"number": 4, "open": True, "base": {"ref": "main"}, "pull_requests": [member(6, "feat/a"), member(7, "feat/b")]}])
+        self.put("compare.json", {"status": "ahead"})
+        self.put("rules-feat-a.json", [])
+        self.put("rules-main.json", [required_rule("late")])
+        watch = lambda: self.ci("watch", "--poll", "0.1", "--max", "0.3")  # noqa: E731
+        self.assertNotIn("GREEN", watch())  # `late` is required on main and has not reported
+        self.put("checks.json", [{"name": "late", "bucket": "pass"}])
+        out = watch()
+        self.assertTrue(out.startswith("GREEN:"), out)
+        self.assertIn("2 of 2 in GitHub stack 4", out)
+        self.assertNotIn("NOT in line", out)
+        head, cache = {**PR, "url": "https://github.com/o/r/pull/7", "baseRefName": "feat/a", "headRefOid": "7" * 40}, {}
+        stack = lambda sha: {"number": 4, "open": True, "base": {"ref": "main"}, "pull_requests": [  # noqa: E731
+            {**member(6, "feat/a"), "head": {"ref": "feat/a", "sha": sha}}, member(7, "feat/b")]}
+        import tempo_stack
+        with mock.patch.object(tempo_stack, "Ctx"), mock.patch.object(tempo_stack, "stack_of", side_effect=[stack("6" * 40), stack("8" * 40)]), \
+                mock.patch.object(tempo_ci, "gh", lambda cwd, *a: json.dumps({"status": "diverged" if "8" * 40 in a[-1] else "ahead"})):
+            tempo_ci.stack_of(self.tmp, head, cache)
+            self.assertIn("NOT in line with #6", " ".join(tempo_ci.stack_notes(self.tmp, head, cache)))  # pushed during the watch
+        self.put("compare.json", {"status": "diverged"})  # GitHub still says CLEAN
+        self.assertIn("NOT in line with #6 below it: update feat/b before the stack is merged", watch())
 
-    def test_watch_on_a_green_pr_with_a_handled_changes_request_is_not_green(self):
-        # #221: the request was acked (a round handled it), the reviewer has not approved since: not "green, waiting on merge"
-        ack = self.tmp / "ci" / "reviews-read.txt"
-        subprocess.run([sys.executable, str(SCRIPTS / "tempo_ci.py"), "ack", "--file", str(ack), "--until", "2026-12-15T10:08:00Z"],
-                       capture_output=True, text=True, env=self.env, timeout=60, check=True)
-        self.put("reviews.json", [{"user": {"login": "reviewer"}, "state": "CHANGES_REQUESTED",
-                                   "submitted_at": "2026-12-15T10:07:00Z", "body": "please fix foo"}])
-        self.put("pr.json", {**PR, "mergeable": "MERGEABLE", "reviewDecision": "CHANGES_REQUESTED"})
-        out = self.ci("watch", "--poll", "0.1", "--max", "0.3", "--ack", ack)
-        self.assertFalse(out.startswith("TIMEOUT: green"), out)
+    def test_a_draft_behind_its_base_that_needs_an_approval_is_green_and_says_so(self):
+        # none of the three is TEMPO's to wait for: the task ends, the final message names them
+        self.put("pr.json", {**PR, "baseRefName": "main", "mergeable": "MERGEABLE", "mergeStateStatus": "BEHIND", "isDraft": True,
+                             "reviewDecision": "REVIEW_REQUIRED"})
+        self.assertEqual(self.ci("watch", "--poll", "0.1", "--max", "5"),
+                         f"GREEN: {PR['url']}; needs an approving review; behind main; a draft\n")
 
-class GreenMax(StubBase):
-    """`watch --green-max S` ends `TIMEOUT: green` once the PR has only waited on a merge for S seconds (6.8.1 parks a
-    workspace parent then), not at --max."""
-    GREEN = "TIMEOUT: green (every check passed; the PR is not merged yet)\n"
+
+class Clocks(unittest.TestCase):
+    """How long a watch lasts, on a clock of its own: no real wait."""
+    HEAD = {"state": "OPEN", "url": "https://github.com/o/r/pull/7", "headRefOid": "abc", "mergeable": "MERGEABLE",
+            "mergeStateStatus": "CLEAN"}
+    PASS, WAIT = [{"name": "a", "bucket": "pass"}], [{"name": "a", "bucket": "pending"}]
 
     def setUp(self):
-        super().setUp()
-        self.put("view.strict", "")
-        self.put("checks.json", [{"name": "ci-gate", "bucket": "pass"}])
-        for f in ("reviews.json", "review-comments.json", "issue-comments.json"):
-            self.put(f, [])
+        self.now = 1_000_000.0
 
-    def approved(self, **kw):
-        self.put("pr.json", {**PR, "mergeable": "MERGEABLE", "mergeStateStatus": "CLEAN", "reviewDecision": "APPROVED", **kw})
-
-    def test_a_green_approved_mergeable_pr_ends_the_watch_after_the_green_window(self):
-        self.approved()
-        t = time.time()
-        self.assertEqual(self.ci("watch", "--poll", "0.2", "--max", "60", "--green-max", "0.5"), self.GREEN)
-        self.assertLess(time.time() - t, 30)  # not the 60 s window
-
-    def test_review_required_never_ends_the_window(self):
-        self.approved(reviewDecision="REVIEW_REQUIRED")
-        t = time.time()
-        self.assertEqual(self.ci("watch", "--poll", "0.2", "--max", "1.5", "--green-max", "0.3"), self.GREEN)
-        self.assertGreaterEqual(time.time() - t, 1.0)  # it ran to --max
-
-    def test_a_conflict_and_a_behind_base_end_in_their_own_verdicts(self):
-        self.approved(mergeable="CONFLICTING", mergeStateStatus="DIRTY")
-        self.assertTrue(self.ci("watch", "--poll", "0.2", "--max", "5", "--green-max", "0.3").startswith("CONFLICT:"))
-        self.approved(mergeStateStatus="BEHIND")
-        self.assertTrue(self.ci("watch", "--poll", "0.2", "--max", "5", "--green-max", "0.3").startswith("BEHIND:"))
-
-    def test_a_pending_check_restarts_the_window(self):
-        clock = [1000.0]
-        head = {"state": "OPEN", "mergeable": "MERGEABLE", "mergeStateStatus": "CLEAN", "reviewDecision": "APPROVED", "url": "u"}
-        passed, pending = [{"name": "a", "bucket": "pass"}], [{"name": "a", "bucket": "pending"}]
-        # polls every 60 s: green at 0 and 60, pending at 120 (the window starts over), green at 180, 240, 300
-        polls = iter([passed, passed, pending, passed, passed, passed])
+    def watch(self, checks, contexts=(), reviewers=(), rules=None, feedback=None, **kw):
+        """(minutes the watch took, its last line). `checks` holds the answer of each poll; the last one stays."""
+        fb = {"cutoff": "x", "changes": [], "stale": [], "items": [], "listed": [], "until": "", "reviewers": list(reviewers)}
+        polls, begin, out = list(checks), self.now, io.StringIO()
 
         def sleep(s):
-            clock[0] += s
-        fb = {"cutoff": "x", "changes": [], "stale": [], "items": [], "listed": [], "until": "", "reviewers": []}
-        out = io.StringIO()
-        with mock.patch.object(tempo_ci.time, "time", lambda: clock[0]), mock.patch.object(tempo_ci.time, "sleep", sleep), \
-                mock.patch.object(tempo_ci, "pr_checks", lambda *a, **k: next(polls)), \
-                mock.patch.object(tempo_ci, "pr_view", lambda *a, **k: head), \
-                mock.patch.object(tempo_ci, "pr_feedback", lambda *a, **k: fb), contextlib.redirect_stdout(out):
-            tempo_ci.watch(".", "7", 60, 3600, green_max=100)
-        # without the restart it ends at 120 s; with it, 120 s after the green at 180 s
-        self.assertTrue(out.getvalue().startswith("TIMEOUT: green"), out.getvalue())
-        self.assertEqual(clock[0], 1000.0 + 300)
+            self.now += s
+
+        def answer(*a, **k):
+            one = polls.pop(0) if len(polls) > 1 else polls[0]
+            if isinstance(one, Exception):
+                raise one
+            return one
+
+        def said(*a, **k):
+            if feedback:
+                raise feedback
+            return fb
+        stamp = tempo_ci.utc(time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(begin)))
+        with mock.patch.object(tempo_ci.time, "time", lambda: self.now), mock.patch.object(tempo_ci.time, "sleep", sleep), \
+                mock.patch.object(tempo_ci, "pr_checks", answer), mock.patch.object(tempo_ci, "pr_view", lambda *a, **k: self.HEAD), \
+                mock.patch.object(tempo_ci, "base_contexts", lambda *a, **k: list(contexts)), \
+                mock.patch.object(tempo_ci, "read_rules", lambda f: {**tempo_ci.RULES, **(rules or {})}), \
+                mock.patch.object(tempo_ci, "pushed_at", lambda *a, **k: stamp), \
+                mock.patch.object(tempo_ci, "waited", lambda since: (self.now - begin) / 60), \
+                mock.patch.object(tempo_ci, "pr_feedback", said), contextlib.redirect_stdout(out):
+            tempo_ci.watch(".", "7", 60, **kw)
+        return (self.now - begin) / 60, out.getvalue().strip().splitlines()[-1]
+
+    def test_a_clean_pr_ends_within_two_minutes_of_its_last_check(self):
+        took, line = self.watch([self.WAIT] * 10 + [self.PASS])
+        self.assertEqual(line, f"GREEN: {self.HEAD['url']}")
+        self.assertLessEqual(took - 10, 2)
+
+    def test_a_check_queued_late_or_a_failed_read_starts_the_two_looks_over(self):
+        for between in (self.WAIT, RuntimeError("HTTP 502")):
+            took, line = self.watch([self.PASS, self.PASS, self.PASS, between, self.PASS])
+            self.assertTrue(line.startswith("GREEN:"), line)
+            self.assertGreater(took, 1.5)
+
+    def test_a_pr_with_no_checks_and_no_reviewer_ends_within_five_minutes(self):
+        took, line = self.watch([[]])
+        self.assertEqual(line, f"GREEN: {self.HEAD['url']}; no checks ran")
+        self.assertTrue(2 <= took <= 5, took)
+
+    def test_no_check_on_a_pr_whose_base_requires_one_is_pending_not_green(self):
+        took, line = self.watch([[]], contexts=["gate"])
+        self.assertEqual((took, line), (60, f"STUCK: {self.HEAD['url']}; no check moved for 60 min: pending gate"))
+
+    def test_a_reviewer_that_stays_silent_ends_the_watch_after_its_wait(self):
+        silent = {"login": "review-bot", "verdict": "", "current": False, "blocked_head": False, "at": ""}
+        took, line = self.watch([self.PASS], reviewers=[silent], rules={"reviewers": [{"login": "review-bot"}]})
+        self.assertIn("review-bot has not answered since the last push (waited 30 min)", line)
+        self.assertTrue(line.startswith("GREEN:") and 30 <= took <= 32, (took, line))
+
+    def test_a_stuck_check_ends_after_an_hour_even_when_the_watch_was_started_again(self):
+        clock = Path(tempfile.mkdtemp(prefix="tempo-ci-clock-")) / "watch.json"
+        self.addCleanup(shutil.rmtree, clock.parent, True)
+        self.assertTrue(self.watch([self.WAIT], clock_file=clock, max_s=1800)[1].startswith("TIMEOUT:"))
+        took, line = self.watch([self.WAIT], clock_file=clock)
+        self.assertTrue(line.startswith("STUCK:"), line)
+        self.assertLess(took, 35)
+        self.assertFalse(clock.exists())  # the next watch, after a push or a re-run, counts anew
+
+    def test_reviews_that_cannot_be_read_end_the_watch(self):
+        for error, limit in (("HTTP 403: Resource not accessible", 5), ("HTTP 403: API rate limit exceeded", 61), ("HTTP 502", 61)):
+            took, line = self.watch([self.PASS], feedback=RuntimeError(error))
+            self.assertTrue(line.startswith("ERROR:") and took <= limit, (took, line))
 
 
 @unittest.skipIf(os.name == "nt", "the gh stub is a script with a shebang")
@@ -692,7 +735,7 @@ class Reviewers(StubBase):
         return {"user": {"login": who}, "body": body, "created_at": self.ago(minutes_ago), "updated_at": self.ago(minutes_ago)}
 
     def look(self, *more):
-        return self.ci("watch", "--poll", "0.05", "--max", "0.2", "--rules", self.tmp / "rules-file.json", *more)
+        return self.ci("watch", "--poll", "0.05", "--max", "0.6", "--rules", self.tmp / "rules-file.json", *more)
 
     def test_an_approval_body_on_the_head_is_not_a_new_comment(self):
         self.on_a_hex_head()
@@ -707,7 +750,7 @@ class Reviewers(StubBase):
                 self.put("reviews.json", [])
                 self.put(file, [item])
                 out = self.look()
-                self.assertTrue(out.startswith("COMMENTS: 1 new" if new else "TIMEOUT: green"), (file, body, out))
+                self.assertTrue(out.startswith("COMMENTS: 1 new" if new else "GREEN:"), (file, body, out))
 
     def test_a_closed_pr_with_a_blocked_verdict_on_the_head_asks_to_reopen(self):
         url = "https://github.com/o/r/pull/7"
@@ -733,7 +776,8 @@ class Reviewers(StubBase):
         self.assertIn("REVIEW: CHANGES_REQUESTED by review-bot", self.look())
         (self.tmp / "ack").write_text(self.ago(1))
         out = self.look("--ack", self.tmp / "ack")
-        self.assertTrue(out.startswith("TIMEOUT: changes-requested by review-bot (before "), out)
+        self.assertTrue(out.startswith("GREEN:"), out)
+        self.assertIn("changes still requested by review-bot (read before ", out)
 
     def test_it_waits_for_the_answer_to_the_last_push_and_holds_other_comments_meanwhile(self):
         self.put("issue-comments.json", [self.comment("Verdict: Approved", 60), self.comment("nit: rename this", 1, "ana")])
@@ -744,7 +788,7 @@ class Reviewers(StubBase):
         self.put("issue-comments.json", [self.comment("Verdict: Approved", 60)])
         (self.tmp / "ack").write_text(self.ago(50))
         out = self.look("--ack", self.tmp / "ack")
-        self.assertTrue(out.startswith("TIMEOUT: green"), out)
+        self.assertTrue(out.startswith("GREEN:"), out)
         self.assertIn("reviewers: review-bot has not answered since the last push (before it: approved)", out)
         self.rules(reviewer_wait_minutes=60)
         self.assertEqual(self.look("--ack", self.tmp / "ack").strip(), "TIMEOUT: pending review by review-bot")
@@ -799,7 +843,7 @@ class Reviewers(StubBase):
         self.rules(reviewers=[], ignored_checks=["web (chrome)", "slow"])
         self.put("checks.json", [{"name": "ci-gate", "bucket": "pass"}, {"name": "web (chrome)", "bucket": "fail"}, {"name": "slow", "bucket": "pending"}])
         out = self.look()
-        self.assertTrue(out.startswith("TIMEOUT: green"), out)
+        self.assertTrue(out.startswith("GREEN:"), out)
         self.assertIn("ignored red checks: web (chrome)", out)
         self.put("checks.json", [{"name": "ci-gate", "bucket": "fail"}, {"name": "web (chrome)", "bucket": "fail"}])
         self.assertEqual(self.look().strip(), "RED: ci-gate")
@@ -808,8 +852,8 @@ class Reviewers(StubBase):
         self.assertIn("ignored here (pr.ignored_checks): web (chrome)", (self.tmp / "e.md").read_text())
 
     def test_no_rules_file_changes_nothing_and_a_broken_one_is_an_error(self):
-        out = self.ci("watch", "--poll", "0.05", "--max", "0.2", "--rules", self.tmp / "none.json")
-        self.assertEqual(out.strip(), "TIMEOUT: green (every check passed; the PR is not merged yet)")
+        out = self.ci("watch", "--poll", "0.05", "--max", "5", "--rules", self.tmp / "none.json")
+        self.assertEqual(out.strip(), "GREEN: https://github.com/o/r/pull/7")
         for bad in ("{", "[]"):
             (self.tmp / "rules-file.json").write_text(bad)
             self.assertIn("ERROR: --rules", self.ci("watch", "--rules", self.tmp / "rules-file.json", code=1))
@@ -946,274 +990,152 @@ class Settle(StubBase):
 
 
 @unittest.skipIf(os.name == "nt", "the gh stub is a script with a shebang")
-class Ready(StubBase):
-    """`watch --ready` says when the PR waits on a merge or an approval, and when it cannot get there."""
+class BaseRed(StubBase):
+    """#362: a check that is red on the base branch too is named, not fixed, and one task's finding serves the next."""
     URL = "https://github.com/o/r/pull/7"
-    MERGE = f"READY: needs-merge {URL}"
-    APPROVAL = f"READY: needs-approval {URL}\n"
-    BOT = Reviewers.BOT
+    LINK = "https://github.com/o/r/actions/runs/9/job/"
 
     def setUp(self):
         super().setUp()
-        self.put("view.strict", "")
-        self.pr()
-        self.checks(("gate", "pass"))
-        for f in ("reviews.json", "review-comments.json", "issue-comments.json"):
-            self.put(f, [])
+        (self.tmp / ".tempo").mkdir()
+        self.put("pr.json", {**PR, "url": self.URL, "baseRefName": "main", "mergeable": "MERGEABLE"})
+        self.put("checks.json", [{"name": "gate", "bucket": "pass"}, {"name": "unit", "bucket": "fail", "link": self.LINK + "1"}])
+        self.put("commit.json", {"sha": "base1"})
+        self.base("failure")
+        self.logs = {"1": "FAILED tests/test_a.py::test_old", "2": "FAILED tests/test_a.py::test_old"}
+        real = tempo_ci.gh_twice
+        p = mock.patch.object(tempo_ci, "gh_twice", lambda cwd, *a: self.logs[a[a.index("--job") + 1]] if "--job" in a else real(cwd, *a))
+        p.start()
+        self.addCleanup(p.stop)
 
-    def data(self, **kw):
-        return {**PR, "url": self.URL, "baseRefName": "main", "headRefName": "feat/x", "mergeable": "MERGEABLE",
-                "reviewDecision": "", "autoMergeRequest": None, **kw}
+    def base(self, conclusion):
+        self.put("base-main-runs.json", {"check_runs": [{"name": "unit", "status": "completed", "conclusion": conclusion,
+                                                          "details_url": self.LINK + "2"}]})
 
-    def pr(self, name="pr.json", **kw):
-        self.put(name, self.data(**kw))
+    def look(self):
+        return self.ci("watch", "--poll", "0.05", "--max", "5").strip()
 
-    def checks(self, *pairs):
-        self.put("checks.json", [{"name": n, "bucket": b} for n, b in pairs])
+    def test_the_same_failure_on_the_base_ends_the_task_with_the_check_named(self):
+        self.assertEqual(self.look(), f"GREEN: {self.URL}; red on main too: unit")
+        # the next task reads the record: the base's job is not read again while the base stands
+        self.logs.pop("2")
+        self.assertEqual(self.look(), f"GREEN: {self.URL}; red on main too: unit")
+        self.assertEqual(self.ci("base-red", "--list").strip(), "BASE-RED: main unit  fails on main  (1 to compare with)")
+        self.put("commit.json", {"sha": "base2"})  # the base moved and the check passes there
+        self.base("success")
+        self.assertEqual(self.look(), "RED: unit")
+        self.assertEqual(self.ci("base-red", "--list").strip(), "BASE-RED: none")
 
-    def calls(self, start=""):
-        p = self.tmp / "calls.txt"
-        return [c for c in (p.read_text().splitlines() if p.exists() else []) if c.startswith(start)]
+    def test_a_new_failure_in_the_same_check_or_an_unread_log_stays_red(self):
+        self.logs["1"] += "\nFAILED tests/test_b.py::test_new"
+        self.assertRegex(self.look(), r"^RED: unit \(fails on main too, but new here: .*test_new\)$")
+        self.logs["1"] = ""
+        self.assertEqual(self.look(), "RED: unit (fails on main too, but the two logs could not be compared)")
 
-    def forget(self):
-        (self.tmp / "calls.txt").unlink(missing_ok=True)
+    def test_a_step_without_test_names_is_compared_by_all_it_printed(self):
+        end = "\n##[error]Process completed with exit code 1."
+        self.logs = {"1": "src/old.py:1:1: F401 unused\nFound 1 error." + end, "2": "src/old.py:9:1: F401 unused\nFound 1 error." + end}
+        self.assertEqual(self.look(), f"GREEN: {self.URL}; red on main too: unit")
+        self.logs["1"] = "src/new.py:7:1: F821 undefined name\n" + self.logs["1"]
+        self.assertRegex(self.look(), r"^RED: unit \(fails on main too, but new here: src/new.py:#:#: F821 undefined name\)$")
+        self.logs["1"] = end
+        self.assertEqual(self.look(), "RED: unit (fails on main too, but the two logs could not be compared)")
 
-    def ready(self, by="person", *more, max_s="30"):
-        self.forget()
-        return self.ci("watch", "--ready", "--merged-by", by, "--poll", "0.1", "--max", max_s, *more)
+    def test_a_second_failed_step_or_one_more_linter_message_is_new(self):
+        old = "job\ttest\tFAILED tests/test_a.py::test_old"
+        self.logs = {"1": old + "\njob\tlint\tsrc/new.py:1:1: F821 undefined", "2": old}
+        self.assertRegex(self.look(), r"^RED: unit \(fails on main too, but new here: src/new.py:#:#: F821 undefined\)$")
+        self.logs["1"] = old + "\njob\tlint\t##[error]Process completed with exit code 1."
+        self.assertRegex(self.look(), "^RED: unit .*could not be compared")
+        self.put("commit.json", {"sha": "base2"})
+        one = "src/old.ts:1:7 lint/noUnused\n  \u00d7 This variable is unused.\n"
+        self.logs = {"1": one, "2": one}
+        self.assertTrue(self.look().startswith("GREEN:"))
+        self.logs["1"] += one.replace("old", "new")
+        self.assertRegex(self.look(), "^RED: unit .*new here: This variable is unused")
 
-    def polls(self):
-        return [c for c in self.calls("pr view") if " state," in c]
+    def test_a_step_without_test_names_checked_by_hand_is_green_for_that_head_only(self):
+        self.logs["1"] = "src/old.py:1:1: F401 unused\nchecked with the new cache"
+        self.assertTrue(self.look().startswith("RED:"))
+        self.ci("base-red", "--check", "unit", "--why", "fails on the base commit", "--failure", "src/old.py: F401 unused")
+        self.assertEqual(self.look(), f"GREEN: {self.URL}; red on main too: unit")
+        self.put("pr.json", {**PR, "url": self.URL, "baseRefName": "main", "mergeable": "MERGEABLE", "headRefOid": "d" * 40})
+        self.assertTrue(self.look().startswith("RED:"))
 
-    def timed(self, *args, **kw):
-        t = time.time()
-        out = self.ready(*args, **kw)
-        return out, time.time() - t
+    def test_a_base_log_that_could_not_be_read_is_asked_for_again(self):
+        log, self.logs["2"] = self.logs["2"], ""
+        self.assertRegex(self.look(), "^RED: unit .*could not be compared")
+        self.logs["2"] = log
+        self.assertTrue(self.look().startswith("GREEN:"))
 
-    def ago(self, minutes):
-        return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(time.time() - minutes * 60))
+    def test_two_checks_of_one_name_are_excused_only_together(self):
+        self.logs["3"] = "FAILED tests/test_b.py::test_new"
+        both = [{"name": "unit", "bucket": "fail", "link": self.LINK + n} for n in ("3", "1")]
+        self.put("checks.json", both)
+        self.assertRegex(self.look(), r"^RED: unit \(fails on main too, but new here: .*test_new\)$")
 
-    def reviewer(self, minutes_ago=5, body=None, **rules):
-        self.put("activity.json", [{"after": "abc123", "timestamp": self.ago(minutes_ago)}])
-        self.put("rules-file.json", {"reviewers": [self.BOT], **rules})
-        if body:
-            self.put("issue-comments.json", [{"user": {"login": "review-bot[bot]"}, "body": body,
-                                              "created_at": self.ago(1), "updated_at": self.ago(1)}])
-        return "--rules", self.tmp / "rules-file.json"
+    def test_a_status_without_a_log_is_named_as_compared_by_its_result(self):
+        self.put("checks.json", [{"name": "unit", "bucket": "fail", "link": "https://ci.example/1"}])
+        self.assertEqual(self.look(), f"GREEN: {self.URL}; red on main too: unit (only its result could be compared)")
 
-    def test_a_green_pr_a_person_merges_is_ready_at_once(self):
-        self.assertEqual(self.ready(), f"{self.MERGE}; merged by a person\n")
-        self.assertLessEqual(len(self.polls()), 2)
+    def test_a_run_still_going_on_the_base_is_waited_for_no_longer_than_the_stuck_limit(self):
+        self.put("base-main-runs.json", {"check_runs": [{"name": "unit", "status": "in_progress", "conclusion": None}]})
+        self.assertEqual(self.ci("watch", "--poll", "0.05", "--max", "0.4").strip(), "TIMEOUT: pending unit (unit still running on main)")
+        self.assertEqual(self.ci("watch", "--poll", "0.05", "--max", "5", "--stuck", "0.2").strip(), "RED: unit (still running on main)")
 
-    def test_suggestions_are_ready_at_once_under_auto(self):
-        rules = self.reviewer(5, "Approved with suggestions\n- a nit", open_findings="list")
-        self.assertEqual(self.ready("auto", "--merge-wait", "10", *rules),
-                         f"{self.MERGE}; review-bot approved with suggestions\n")
-        self.assertEqual(len(self.polls()), 1)
+    def test_a_check_that_never_runs_on_the_base_is_recorded_by_hand(self):
+        self.put("base-main-runs.json", {"check_runs": []})
+        self.assertEqual(self.look(), "RED: unit (main has no check named unit, so it cannot be compared)")
+        self.ci("base-red", "--check", "unit", "--why", "the same test fails on the base commit", "--failure", "tests/test_a.py::test_old")
+        self.assertEqual(self.look(), f"GREEN: {self.URL}; red on main too: unit")
+        self.logs["1"] += "\nFAILED tests/test_b.py::test_new"
+        self.assertTrue(self.look().startswith("RED: unit ("))
 
-    def test_a_commented_verdict_on_the_head_is_not_blocked(self):
-        rules = self.reviewer(5, "looked at it")
-        self.put("rules-file.json", {"reviewers": [{"login": "review-bot"}], "open_findings": "list"})
-        self.assertEqual(self.ready("person", *rules), f"{self.MERGE}; merged by a person\n")
 
-    def test_review_required_needs_an_approval_at_once_for_a_person(self):
-        self.pr(mergeStateStatus="BLOCKED", reviewDecision="REVIEW_REQUIRED")
-        self.assertEqual(self.ready(), self.APPROVAL)
-        self.assertEqual(len(self.polls()), 1)
+@unittest.skipIf(os.name == "nt", "the gh stub is a script with a shebang")
+class TaskForm(StubBase):
+    """`--task DIR` alone is enough: the PR, its checkout, its files and the repo's settings come from the task."""
+    URL = "https://github.com/o/r/pull/7"
 
-    def test_auto_merged_on_the_third_poll_prints_only_merged(self):
-        self.pr("view-1.json")
-        self.pr("view-2.json")
-        self.pr(state="MERGED")
-        self.assertEqual(self.ready("auto"), f"MERGED: {self.URL}\n")
+    def setUp(self):
+        super().setUp()
+        self.d = self.tmp / ".tempo" / "T-1"
+        self.d.mkdir(parents=True)
+        self.put(".tempo/config.yaml", "version: 1\npr:\n  ignored_checks: [web]\n")
+        subprocess.run(["git", "init", "-q", str(self.tmp)], check=True)
+        self.seed([{"url": self.URL, "main": True, "state": "OPEN", "number": 7}])
+        self.put("pr.json", {**PR, "url": self.URL, "baseRefName": "main", "mergeable": "MERGEABLE"})
+        self.put("checks.json", [{"name": "gate", "bucket": "pass"}, {"name": "web", "bucket": "fail"}])
 
-    def test_every_other_verdict_reads_as_without_ready(self):
-        self.put("rules.json", [required_rule("gate", "late")])  # `late` never reports
-        green = [("gate", "pass")]
-        cases = [({"state": "MERGED"}, green, f"MERGED: {self.URL}\n"),
-                 ({"state": "CLOSED"}, green, f"CLOSED: {self.URL}\n"),
-                 ({"mergeStateStatus": "DIRTY"}, green, f"CONFLICT: {self.URL}\n"),
-                 ({"mergeStateStatus": "BEHIND"}, green, f"BEHIND: {self.URL}\n"),
-                 ({"isDraft": True}, green, f"DRAFT: {self.URL}\n"),
-                 ({}, [("gate", "fail")], "RED: gate\n")]
-        for kw, checks, line in cases:
-            with self.subTest(line=line):
-                self.pr(**kw)
-                self.checks(*checks)
-                self.assertEqual(self.ready(), line)
+    def seed(self, prs):
+        state_seed.seed_task(self.d.parent, "T-1", {"task": "T-1", "status": "RUNNING", "stage": "CI-WAIT", "pr": self.URL, "prs": prs})
 
-    def base_runs(self, conclusion, name="server"):
-        self.put("base-main-runs.json", {"check_runs": [{"name": name, "status": "completed", "conclusion": conclusion}]})
+    def task(self, cmd, *args, code=0):
+        r = _inproc.run_main(tempo_ci.main, [cmd, "--task", str(self.d), *map(str, args)], env=self.env)
+        self.assertEqual(r.returncode, code, r.stdout + r.stderr)
+        return r.stdout.strip()
 
-    def test_a_required_check_red_on_the_base_too_is_blocked(self):
-        self.put("rules.json", [required_rule("server")])
-        self.checks(("server", "fail"))
-        self.base_runs("failure")
-        blocked = f"BLOCKED: {self.URL}; required checks fail on the base too: server\n"
-        self.assertEqual(self.ready(), blocked)
-        self.base_runs("success")
-        self.assertEqual(self.ready(), "RED: server\n")
-        self.put("base-main-runs.json", {"check_runs": []})  # unknown on the base
-        self.assertEqual(self.ready(), "RED: server\n")
-        (self.tmp / "known").write_text("server\n")
-        self.assertEqual(self.ready("person", "--known-red", self.tmp / "known"), blocked)
-        # an unreported required check does not hold BLOCKED back
-        self.put("rules.json", [required_rule("server", "late")])
-        self.assertEqual(self.ready("person", "--known-red", self.tmp / "known"), blocked)
+    def test_the_reviewers_of_a_merged_pr_are_still_read(self):
+        self.seed([{"url": self.URL, "main": True, "state": "MERGED", "number": 7}])
+        self.assertNotIn("open PR", self.task("reviewers", "--pr", self.URL))
 
-    def test_a_base_failure_beside_a_new_red_or_not_required_is_not_blocked(self):
-        self.put("rules.json", [required_rule("server")])
-        self.checks(("server", "fail"), ("lint", "fail"))
-        self.base_runs("failure")
-        self.assertEqual(self.ready(), "RED: server, lint\n")
-        self.put("rules.json", [required_rule("gate")])
-        self.checks(("gate", "pass"), ("server", "fail"))
-        self.assertEqual(self.ready(), "RED: server\n")
-        (self.tmp / "known").write_text("server\n")
-        self.assertEqual(self.ready("person", "--known-red", self.tmp / "known"),
-                         f"{self.MERGE}; merged by a person\n")
+    def test_a_watch_of_the_task_ends_green_and_records_it(self):
+        self.assertEqual(self.task("watch", "--poll", "0.05", "--max", "5", "--settle", "0"),
+                         f"GREEN: {self.URL}; ignored red checks: web")
+        quiet = tempo_state.read(self.d)["prs"][0]["quiet"]
+        self.assertEqual((quiet["head"], quiet["notes"]), ("abc123", ["ignored red checks: web"]))
+        self.assertFalse((self.d / "ci" / "watch.json").exists())
 
-    def test_a_behind_pr_red_on_the_base_is_blocked_not_behind(self):
-        # without --ready this reads RED, which only BLOCKED replaces; a known-red one reads BEHIND either way
-        self.put("rules.json", [required_rule("server")])
-        self.checks(("server", "fail"))
-        self.base_runs("failure")
-        self.pr(mergeStateStatus="BEHIND")
-        self.assertEqual(self.ready(), f"BLOCKED: {self.URL}; required checks fail on the base too: server\n")
-        (self.tmp / "known").write_text("server\n")
-        self.assertEqual(self.ready("person", "--known-red", self.tmp / "known"), f"BEHIND: {self.URL}\n")
+    def test_a_bot_comment_is_read_acked_and_the_watch_goes_on(self):
+        self.put("issue-comments.json", [{"user": {"login": "bot"}, "updated_at": "2026-12-15T10:08:00Z", "body": "Bug in a.py"}])
+        fast = ("--poll", "0.05", "--max", "5", "--settle", "0")
+        self.assertEqual(self.task("watch", *fast), "COMMENTS: 1 new since the PR opened (bot 1)")
+        self.task("ack", "--until", "2026-12-15T10:08:00Z")
+        self.assertTrue(self.task("watch", *fast).startswith("GREEN:"))
 
-    def known_server(self, *checks):
-        self.put("rules.json", [required_rule("server")])
-        self.checks(*checks)
-        (self.tmp / "known").write_text("server\n")
-        return "person", "--known-red", self.tmp / "known"
-
-    def test_a_superseded_cancelled_entry_of_a_known_red_check_is_not_red(self):
-        blocked = f"BLOCKED: {self.URL}; required checks fail on the base too: server\n"
-        for buckets, line in ((("cancel", "pass"), f"{self.MERGE}; merged by a person\n"),
-                              (("cancel",), blocked), (("cancel", "fail"), blocked)):
-            with self.subTest(buckets=buckets):
-                self.assertEqual(self.ready(*self.known_server(*(("server", b) for b in buckets))), line)
-
-    def test_a_superseded_entry_does_not_count_for_another_red_check(self):
-        args = self.known_server(("server", "cancel"), ("server", "pass"), ("lint", "fail"))
-        self.base_runs("failure", "lint")
-        self.assertEqual(self.ready(*args), "RED: lint\n")
-
-    def test_a_superseded_entry_does_not_block_past_an_unreported_check(self):
-        args = self.known_server(("server", "cancel"), ("server", "pass"))
-        self.put("rules.json", [required_rule("server", "late")])
-        self.assertEqual(self.ready(*args, max_s="0.3"), "TIMEOUT: pending late\n")
-
-    def test_a_comment_wins_over_a_base_failure(self):
-        self.put("rules.json", [required_rule("server")])
-        self.checks(("server", "fail"))
-        self.base_runs("failure")
-        self.put("issue-comments.json", [{"user": {"login": "ana"}, "body": "why?", "updated_at": "2026-12-15T12:00:00Z"}])
-        self.assertEqual(self.ready(), "COMMENTS: 1 new since the PR opened (ana 1)\n")
-
-    def test_an_unreported_required_check_holds_ready_only(self):
-        self.put("rules.json", [required_rule("gate")])
-        self.checks(("lint", "pass"))
-        self.assertEqual(self.ready(max_s="0.3"), "TIMEOUT: pending gate\n")
-        self.checks(("lint", "fail"))
-        self.assertEqual(self.ready(), "RED: lint\n")
-        self.checks(("lint", "pass"))
-        self.pr(mergeStateStatus="BEHIND")
-        self.assertEqual(self.ready(), f"BEHIND: {self.URL}\n")
-        self.assertFalse([c for c in self.calls() if "/protection" in c])
-        self.pr()  # an ignored name is not waited on
-        self.put("ignore.json", {"ignored_checks": ["gate"]})
-        self.assertEqual(self.ready("person", "--rules", self.tmp / "ignore.json"), f"{self.MERGE}; merged by a person\n")
-
-    def test_unread_reviews_or_a_silent_gh_say_nothing_of_ready(self):
-        self.put("review-comments.err", "HTTP 502: Bad Gateway\n")
-        out = self.ready(max_s="0.3")
-        self.assertTrue(out.startswith("TIMEOUT: pending (reviews not read:"), out)
-        (self.tmp / "review-comments.err").unlink()
-        self.put("view.err", "HTTP 502: Bad Gateway\n")
-        out = self.ready(max_s="0.3")
-        self.assertNotIn("READY", out)
-
-    def test_a_failed_poll_restarts_the_merge_wait_and_the_blocked_count(self):
-        clock, out = [1000.0], io.StringIO()
-        fb = {"cutoff": "x", "changes": [], "stale": [], "items": [], "listed": [], "until": "", "reviewers": []}
-        green = [{"name": "gate", "bucket": "pass"}]
-
-        def run(head, reads, **kw):
-            clock[0] = 1000.0
-            got = iter(reads)
-
-            def feedback(*a, **k):
-                if next(got, True):
-                    return fb
-                raise RuntimeError("HTTP 502")
-
-            def sleep(s):
-                clock[0] += s
-            with mock.patch.object(tempo_ci.time, "time", lambda: clock[0]), mock.patch.object(tempo_ci.time, "sleep", sleep), \
-                    mock.patch.object(tempo_ci, "pr_checks", lambda *a, **k: green), \
-                    mock.patch.object(tempo_ci, "pr_view", lambda *a, **k: head), \
-                    mock.patch.object(tempo_ci, "required_checks", lambda *a, **k: []), \
-                    mock.patch.object(tempo_ci, "pr_feedback", feedback), contextlib.redirect_stdout(out):
-                tempo_ci.watch(".", "7", 60, 3600, ready=True, **kw)
-            return clock[0] - 1000.0
-        # ready at 0 and 60, unread at 120: the two minutes count again from 180
-        self.assertEqual(run(self.data(), [True, True, False], merge_wait=2), 300)
-        # BLOCKED at 0, unread at 60: two BLOCKED polls in a row only at 180
-        self.assertEqual(run(self.data(mergeStateStatus="BLOCKED"), [True, False], merged_by="person"), 180)
-
-    def test_an_unknown_merge_state_says_nothing(self):
-        self.pr("view-1.json", mergeStateStatus="UNKNOWN", mergeable="UNKNOWN")
-        self.pr(mergeStateStatus="DIRTY")
-        self.assertEqual(self.ready(), f"CONFLICT: {self.URL}\n")
-
-    def test_auto_merge_is_asked_for_only_under_ready(self):
-        self.ready()
-        self.assertTrue(all(c.endswith(",autoMergeRequest") for c in self.polls()), self.calls())
-        self.forget()
-        self.ci("watch", "--poll", "0.1", "--max", "0.1")
-        self.assertFalse([c for c in self.calls() if "autoMergeRequest" in c or "/rules/branches/" in c])
-
-    def test_outcome(self):
-        green = [{"name": "gate", "bucket": "pass"}]
-        clean = {"url": "u", "mergeStateStatus": "CLEAN", "mergeable": "MERGEABLE", "reviewDecision": ""}
-        blocked = {**clean, "mergeStateStatus": "BLOCKED"}
-        said = lambda v, current=True: [{"login": "bot", "verdict": v, "current": current}]
-
-        def out(head=clean, checks=green, states=(), by="auto", held=0, polls=0, red=(), overdue=False):
-            return tempo_ci.outcome(head, checks, list(states), by, held, 10, polls, list(red), overdue, 30)
-        self.assertEqual(out(), ("MERGING", ""))
-        self.assertEqual(out(held=10), ("READY", "needs-merge u; nothing merged it in 10 min"))
-        self.assertEqual(out(by="person"), ("READY", "needs-merge u; merged by a person"))
-        self.assertEqual(out(states=said("suggestions")), ("READY", "needs-merge u; bot approved with suggestions"))
-        self.assertEqual(out({**clean, "reviewDecision": "REVIEW_REQUIRED"}, by="person", states=said("suggestions")),
-                         ("READY", "needs-approval u"))
-        self.assertIsNone(out({**clean, "reviewDecision": "REVIEW_REQUIRED"}))
-        self.assertIsNone(out(blocked, by="person", polls=1))
-        self.assertEqual(out(blocked, polls=1), ("MERGING", ""))
-        self.assertIsNone(out(blocked, polls=1, held=10))  # merge wait over, still one BLOCKED poll
-        self.assertIsNone(out(blocked, polls=1, states=said("suggestions")))
-        self.assertIsNone(out(blocked, polls=2))
-        self.assertEqual(out(blocked, polls=2, held=10), ("READY", "needs-approval u"))
-        self.assertEqual(out({**blocked, "autoMergeRequest": {}}, polls=2), None)
-        self.assertEqual(out({**blocked, "autoMergeRequest": {"mergeMethod": "SQUASH"}}, polls=2), ("MERGING", ""))
-        for key in ("mergeStateStatus", "mergeable"):
-            self.assertIsNone(out({**clean, key: "UNKNOWN"}, red=["gate"], by="person"))
-        self.assertEqual(out(red=["gate", "web"]), ("BLOCKED", "u; required checks fail on the base too: gate, web"))
-        self.assertIsNone(out(checks=[]))
-        self.assertIsNone(out(checks=[{"name": "gate", "bucket": "pending"}]))
-        self.assertIsNone(out(states=said("blocked")))
-        self.assertIsNone(out(states=said("approved", False)))
-        self.assertEqual(out(states=said("", False), overdue=True),
-                         ("BLOCKED", "u; bot has not answered since the last push (waited 30 min)"))
-
-    def test_the_docstring_documents_ready_and_required(self):
-        for text in ("--ready", "--merged-by", "--merge-wait", "READY: needs-merge", "READY: needs-approval",
-                     "BLOCKED: <url>", "CODE-OWNER", "required --base", "REQUIRED: UNKNOWN"):
-            with self.subTest(text=text):
-                self.assertIn(text, tempo_ci.__doc__)
+    def test_several_open_prs_need_one_named(self):
+        self.seed([{"url": self.URL, "main": True, "state": "OPEN"}, {"url": self.URL.replace("7", "8"), "state": "OPEN"}])
+        self.assertIn("2 open PRs: give one with --pr", self.task("watch", code=1))
 
 
 @unittest.skipIf(os.name == "nt", "the gh stub is a script with a shebang")
@@ -1297,7 +1219,7 @@ class Snapshot(StubBase):
         calls = (self.tmp / "calls.txt").read_text().splitlines()
         self.assertFalse([c for c in calls if c.startswith("pr checks 8")])  # a merged PR's checks are not read
         self.assertTrue(all(c.split()[:2] in (["pr", "view"], ["pr", "checks"])
-                            or (c.startswith("api ") and "/rules/branches/" in c) for c in calls))  # reads only
+                            or (c.startswith("api ") and ("/rules/branches/" in c or "/stacks?" in c)) for c in calls))  # reads only
         self.assertEqual(sorted(p.name for p in self.tmp.iterdir()), sorted(before + ["calls.txt"]))
         text = self.snap("--pr", "7")
         self.assertIn("PR 7: OPEN  merge BEHIND  review CHANGES_REQUESTED  green 1  pending 1  red 2", text)
@@ -1334,7 +1256,7 @@ class Snapshot(StubBase):
 class Misreports(StubBase):
     """Bad arguments, errors that cannot heal, the review reads of a PR URL, and cancelled checks."""
     URL = "https://github.com/o/r/pull/7"
-    GREEN = "green (every check passed; the PR is not merged yet)"
+    GREEN = f"GREEN: {URL}"
 
     def setUp(self):
         super().setUp()
@@ -1350,7 +1272,7 @@ class Misreports(StubBase):
                                "--repo", str(self.tmp) if repo is None else repo],
                               capture_output=True, text=True, env=self.env, timeout=60, cwd=self.tmp)
 
-    def watch(self, *args, max_s="0.3"):
+    def watch(self, *args, max_s="0.5"):
         return self.ci("watch", "--poll", "0.1", "--max", max_s, *args).strip()
 
     def calls(self, start=""):
@@ -1394,22 +1316,22 @@ class Misreports(StubBase):
                 tempo_ci.watch(".", "7", 60, 3600)
         run(lambda *a, **k: next_of(reads), lambda *a, **k: fb)
         self.assertEqual(out.getvalue(), "ERROR: gh pr checks: HTTP 404: Not Found\n")
-        self.assertEqual(clock[0], 1000.0 + 60 * (len(polls) - 1))
+        self.assertEqual(clock[0], 1000.0 + 60 * (len(polls) - 1) - 30)  # a green poll is looked at again after 30 s
         # the review read counts with the others, and a network failure of it starts the count over
         reviews = iter([gone, gone, blip, gone, gone, fb, gone, gone, gone])
         clock[0], out = 1000.0, io.StringIO()
         run(lambda *a, **k: green, lambda *a, **k: next_of(reviews))
         self.assertEqual(out.getvalue(), "ERROR: gh pr checks: HTTP 404: Not Found\n")
-        self.assertEqual(clock[0], 1000.0 + 60 * 8)
+        self.assertEqual(clock[0], 1000.0 + 60 * 8 - 30)
 
     def test_a_cancelled_check_that_is_not_required_is_green_and_named(self):
         self.checks(("gate", "pass"), ("web", "cancel"), ("web", "cancel"), ("ios", "cancel"))
-        self.assertEqual(self.watch("--require", "gate"), f"TIMEOUT: {self.GREEN}; cancelled, not required: web, ios")
+        self.assertEqual(self.watch("--require", "gate"), f"{self.GREEN}; cancelled, not required: web, ios")
 
     def test_a_failed_rules_read_leaves_the_required_flag_names(self):
         self.put("rules.err", "gh: Server Error (HTTP 502)\n")
         self.checks(("gate", "pass"), ("web", "cancel"))
-        self.assertEqual(self.watch("--require", "gate", max_s="0.5"), f"TIMEOUT: {self.GREEN}; cancelled, not required: web")
+        self.assertEqual(self.watch("--require", "gate", max_s="0.5"), f"{self.GREEN}; cancelled, not required: web")
         self.assertGreater(len([c for c in self.calls() if "rules/branches" in c]), 1)
 
     def test_an_unreported_required_check_is_pending_when_a_cancel_is_excused(self):
@@ -1419,4 +1341,4 @@ class Misreports(StubBase):
         self.checks(("web", "cancel"))
         self.assertEqual(self.watch(*rules), "TIMEOUT: pending gate")
         self.checks(("web", "cancel"), ("unit", "fail"))
-        self.assertEqual(self.watch(*rules), "RED: unit")
+        self.assertTrue(self.watch(*rules).startswith("RED: unit"))

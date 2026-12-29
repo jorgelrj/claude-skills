@@ -24,7 +24,7 @@ import tempo_python  # noqa: E402
 
 TABLES = {"schema_info", "machines", "repos", "checkouts", "tasks", "task_items", "events", "fleets", "campaigns",
           "campaign_nodes", "attrs", "sessions", "session_tasks", "procs", "claims", "waits", "held_events",
-          "digests", "usage", "worker_usd", "fleet_ledger", "watchers", "leases", "imports", "imported_files", "agent_runs"}
+          "digests", "usage", "worker_usd", "fleet_ledger", "watchers", "leases", "imports", "imported_files", "agent_runs", "asks"}
 # Schema 1 is in every store there is: an edit of it reaches none of them. A change is a migration of its own.
 SCHEMA_1 = "e0e484177a982a4a7fd62babbee534236cda0fbc69601cd0dd12a5ddedbbd4b9"
 TASK = "INSERT INTO repos (uid, repo_key, machine_id, updated_at, revision) VALUES ('r', 'host/p', 'm', '2026-12-23T14:26:40.000000Z', 1)", \
@@ -87,6 +87,55 @@ class Case(unittest.TestCase):
 
     def listing(self):
         return {p.name: digest(p) for p in self.dir.iterdir()}
+
+
+class NoWalFile(Case):
+    """Apple's SQLite cannot open a WAL store read-only when no -wal lies beside it (#387). It is stood in for here."""
+
+    class Refuses:
+        def execute(self, *args):
+            raise sqlite3.OperationalError("unable to open database file")
+
+        def close(self):
+            pass
+
+    def apple(self):
+        real = sqlite3.connect
+
+        def connect(database, *args, **kw):
+            if str(database).endswith("?mode=ro") and not os.path.lexists(f"{self.path}-wal"):
+                return self.Refuses()
+            return real(database, *args, **kw)
+
+        return mock.patch.object(tempo_db.sqlite3, "connect", connect)
+
+    def closed_store(self):
+        store = self.seed()
+        for suffix in ("-wal", "-shm"):
+            Path(f"{self.path}{suffix}").unlink(missing_ok=True)
+        return store
+
+    def test_it_opens_and_no_byte_of_the_store_changes(self):
+        store = self.closed_store()
+        before = digest(self.path)
+        with self.apple():
+            self.assertEqual(store.version(), tempo_db.SCHEMA)
+        self.assertEqual(digest(self.path), before)
+
+    def test_the_connection_refuses_a_change(self):
+        store = self.closed_store()
+        with self.apple(), store._open_file() as con:
+            with self.assertRaisesRegex(sqlite3.OperationalError, "readonly"):
+                con.execute("DELETE FROM tasks")
+
+    def test_with_a_journal_beside_it_the_store_is_not_opened_for_writing(self):
+        store = self.closed_store()
+        journal = Path(f"{self.path}-journal")
+        journal.write_text("a journal", encoding="utf-8")
+        before = self.listing()
+        with self.apple(), self.assertRaisesRegex(tempo_db.StoreError, "is in the way"):
+            store.version()
+        self.assertEqual(self.listing(), before)
 
 
 class AffectedVersions(Case):
@@ -906,10 +955,11 @@ class Schema(Case):
 
     def test_the_schema_before_this_one_still_opens_the_store(self):
         self.seed()
-        with mock.patch.multiple(tempo_db, MIGRATIONS=tempo_db.MIGRATIONS[:1], SCHEMA=1):
-            with self.open().write() as db:
-                self.assertEqual(db.run("UPDATE tasks SET status = 'DONE' WHERE uid = 't'"), 1)
-            self.assertEqual(self.open().status()["version"], NEWER_TABLE.version - 1)
+        for schema in range(1, tempo_db.SCHEMA):  # 0.54.0 knows schema 2
+            with self.subTest(schema), mock.patch.multiple(tempo_db, MIGRATIONS=tempo_db.MIGRATIONS[:schema], SCHEMA=schema):
+                with self.open().write() as db:
+                    self.assertEqual(db.run("UPDATE tasks SET status = 'DONE' WHERE uid = 't'"), 1)
+                self.assertEqual(self.open().status()["version"], NEWER_TABLE.version - 1)
 
     def test_schema_1_is_never_edited(self):
         self.assertEqual(hashlib.sha256("\n".join(tempo_db.MIGRATIONS[0].sql).encode()).hexdigest(), SCHEMA_1)

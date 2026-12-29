@@ -4,8 +4,8 @@
 It reads each task's state, events (the history tempo_state.py and tempo_run.py add) and
 process rows from the store, and the documents of its folder. It writes nothing there. A task from
 before 0.22.0 has no events and shows only the agents still in flight. The server
-listens on 127.0.0.1 only and answers GET only. The one outside call is gh, read-only, when /api/prs or `prs`
-asks for the open PRs (their last look is kept in <cache>/pr-live.json). A process row never carries its command
+listens on 127.0.0.1 only and answers GET only. The one outside call is gh, read-only, when /api/prs, `prs`
+or `waiting` asks for the open PRs (their last look is kept in <cache>/pr-live.json). A process row never carries its command
 line (it can hold passwords), and the files that repeat it (procs.json, procs.log, procs/) are never served.
 
 Usage: tempo_dash.py <command> [--port N] [--root DIR ...] [--allow-host NAME ...]
@@ -16,16 +16,18 @@ Usage: tempo_dash.py <command> [--port N] [--root DIR ...] [--allow-host NAME ..
            processes): the in-Claude panel polls with it. --hours as /api/tasks (24; 0: all).
            --only-roots lists only the --root folders' tasks (and their children), not every registered one.
   prs      [--json]                        the open PRs of the listed tasks in merge order (depends_on), with what GitHub
-           says now: the body of /api/prs. The only command that calls gh (tempo_ci.py snapshot), cached 120 s.
+           says now: the body of /api/prs. It calls gh (tempo_ci.py snapshot), cached 120 s.
   campaigns [--json] [--hours N]           the /tempo:campaign campaigns, live or ended in the last N hours (24; 0: all):
            the lines of `tempo_campaign.py status`, or with --json the body of /api/campaigns. It reads only the campaign
            registry.
   waiting  [--json]                        everything that waits on a person now, over every session, fleet and campaign
-           of this machine: one `WAITS:` line each with where, for how long, from whom, what, and the command that
-           answers it; `WAITS: nothing waits on you` when there is none. Questions, gates and merges, workers that are blocked,
-           stalled or lost their supervisor, sessions that ended in the middle of a task, answers a worker did not
-           take. A task that ended with something left is in `list`. What cannot be read is an UNREADABLE line, never
-           "nothing". It reads only the store and the question files. `list --json` carries the same as `waiting`.
+           of this machine: one `WAITS: A-n` line each with where, for how long, from whom, what, and the command that
+           answers it; `WAITS: nothing waits on you` when there is none. Questions, gates and merges (a finished task's PR
+           too), workers that are blocked, stalled or lost their supervisor, sessions that ended in the middle of a task,
+           answers a worker did not take, questions a session asked itself (tempo_asks.py add). A `SESSION:` line needs the
+           session that runs the campaign or batch, not a person. GitHub is asked about each PR of the list first
+           (cached 120 s): a merged one is not on it. What cannot be read is an UNREADABLE line, never "nothing". It also
+           brings the rows of `tempo_asks.py` in line. `list --json` carries the same as `waiting`, from the last looks.
   start    start the server detached from this shell, or find the one already running. A server of another plugin
            version or script path is stopped first.
            Prints DASH: http://127.0.0.1:<port>/. Log: <cache>/dash.log, record: <cache>/dash.json
@@ -71,6 +73,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 if __name__ == "__main__":  # on a fixed Python, before anything else
     import tempo_python  # noqa: E402
     tempo_python.switch(required=not tempo_python.helps())
+import tempo_asks  # noqa: E402
 import tempo_os  # noqa: E402
 import tempo_procs  # noqa: E402
 import tempo_state  # noqa: E402
@@ -289,7 +292,7 @@ def open_prs(st):
 
 def still_open(st, cache):
     """open_prs less those GitHub's last good answer says merged or closed: the record lags until
-    `tempo_state.py pr <dir> refresh` (/tempo:cleanup) writes it, and the dashboard never writes. A later look gh did
+    tempo_land.py (the scheduled job, /tempo:cleanup) writes it, and the dashboard never writes. A later look gh did
     not answer keeps that answer's fields (live), so its `error` does not bring the PR back."""
     return [e for e in open_prs(st) if (cache.get(e["url"]) or {}).get("state") not in CLOSED]
 
@@ -550,7 +553,18 @@ def tasks_body(roots, hours, lite=False, registered=True):
     bad = []
     found = tasks(roots, hours, lite, bad, registered)
     return {"now": dt.datetime.now().astimezone().isoformat(timespec="seconds"), "host": socket.gethostname(),
-            "tasks": found, "unreadable": bad, **({"waiting": waiting_body(found, bad)} if registered else {})}
+            "tasks": found, "unreadable": bad, **({"waiting": tempo_asks.label(waiting_body(found, bad))} if registered else {})}
+
+
+def waiting(roots=(), hours=24, check=True):
+    """The waiting list, with the rows of tempo_asks brought in line with it. `check`: ask GitHub about its PRs (at most
+    every 120 s), else judge them by the last looks."""
+    bad, begun = [], time.time()
+    body = waiting_body(tasks(roots, hours, lite=True, unreadable=bad), bad, check)
+    try:
+        return tempo_asks.sync(body, begun)
+    except tempo_state.StoreError as e:  # the list itself was read
+        return {**body, "unreadable": body["unreadable"] + [{"where": "asks", "why": str(e)}]}
 
 
 def asks(d, st):
@@ -564,20 +578,36 @@ def asks(d, st):
     refused = f" (answer not taken: {st['refused']})" if st.get("refused") else ""
     if Path(f).name == "pr.md" and st.get("stage") == "CI-WAIT":
         url = tempo_fleet.wait_pr(st) or "(see pr.md)"
-        if tempo_notify.review_wait(st):
-            return f"PR {url} waits on a re-review", "a reviewer", None, since
-        return f"PR {url} waits on a merge or an approval", "you or a reviewer", None, since
+        return f"PR {url} waited on a merge under an older TEMPO: a resume ends the task", "you or a reviewer", None, since
     said = " ".join(tempo_notify.parts(d, st)["question"].split())
     return f"question at {st.get('stage')}" + (f": {tempo_notify.cut(said, 140)}" if said else "") + refused, "you", file, since
 
 
-def waiting_body(found, unread=()):
-    """What waits on a person now: {"items", "unreadable"}, questions first, then the longest wait first. `found`: the
-    rows of tasks(), `unread`: the folders it could not read. Each wait is listed once, by the campaign that has it,
-    else its fleet worker, else its task. It writes nothing; a part that cannot be read is an `unreadable` {where, why}."""
+def merge_words(look):
+    """(kind, what stops it or None) of an open PR with this look; None when it waits on nobody now: its checks run, or it
+    is merged or closed."""
+    if look and look.get("state") and look["state"] != "OPEN":
+        return None
+    stops = pr_trouble(look)
+    if stops:
+        return "blocked-pr", ", ".join(stops)
+    if ((look or {}).get("checks") or {}).get("pending"):
+        return None
+    return "merge", None
+
+
+def waiting_body(found, unread=(), check=False):
+    """What waits now: {"items", "unreadable"}, what needs a person first (tempo_asks.ordered). `found`: the rows of
+    tasks(), `unread`: the folders it could not read. Each wait is listed once, by the campaign that has it, else its
+    fleet worker, else its task. An item has `who`: person, or session when the session that runs its campaign or batch
+    acts on it; `key` and `source`, or `task` [folder, seq], say which row of the asks it is. `check`: ask GitHub about
+    the PRs. It writes no record; a part that cannot be read is an `unreadable` {where, why}."""
+    import tempo_notify
     items, bad = [], [{"where": u["dir"], "why": u["why"]} for u in unread]
     by_dir = {t["dir"]: t for t in found}
     done, keys = set(), set()  # the task folders and fleet keys that were judged
+    told = set()  # the PRs a campaign names as ones that cannot merge
+    last, askew = {}, {}  # by PR: the last look of an ended campaign that lists it; the item of one that is out of line
 
     def real(d):
         return str(Path(d).resolve()) if d else None
@@ -591,9 +621,17 @@ def waiting_body(found, unread=()):
             if d not in [b["where"] for b in bad]:
                 bad.append({"where": d, "why": str(e)})
 
-    def add(kind, where, what, answer, folder, who="you", file=None, since=None):
+    def add(kind, where, what, answer, folder, who="you", file=None, since=None, key=None, source=None, task=None,
+            pr=None, session=False, worker=None):
+        """task: (folder, state) of the task whose wait it is. session: the session that runs it acts on it. worker: the
+        fleet record it is about, whose `fleet.notify: false` mutes its alerts."""
+        if task and tempo_asks.audience(file, task[1].get("refused")) == "session" and tempo_notify.held(
+                task[0], task[1], {"session_hold_minutes": tempo_asks.SESSION_HOLD_MIN}, tempo_notify.clock()):
+            session = True
         items.append({"kind": kind, "where": where, "what": tempo_state.shown(" ".join(str(what).split())), "from": who, "file": file, "since": since,
-                      "answer": answer, "in": folder})
+                      "answer": answer, "in": folder, "pr": pr, "who": "session" if session else "person",
+                      "muted": True if worker and not (worker.get("fleet") or {}).get("notify", True) else None,
+                      **({"task": [real(task[0]), task[1].get("wait_seq") or 0]} if task else {"key": key, "source": source})})
 
     def campaigns():
         import tempo_campaign
@@ -604,20 +642,35 @@ def waiting_body(found, unread=()):
         done.update(real(d) for d in taken)
         for nd in needs:
             d = real(nd["task_dir"])
+            if nd["kind"] == "blocked-pr":
+                told.add(nd["pr"])
+            if nd["kind"] in ("merge", "blocked-pr") and nd["last"]:
+                last[nd["pr"]] = nd["last"]
             what, who, file, since = nd["text"], "you", nd["question"], nd["ended"]
             fill = nd["actions"][0]["fill"] if nd["actions"] else ""
-            st = state(d)
-            if st and st.get("status") == "WAITING-ON-JORGE" and nd["kind"] in ("question", "gate-pr", "merge"):
-                asked, who, _, since = asks(d, st)
+            st, task = state(d), None
+            try:
+                worker = tempo_fleet.load(nd["key"]) if nd["key"] else None
+            except tempo_state.StoreError:  # fleet() names it
+                worker = None
+            if st and nd["kind"] in ("question", "gate-pr", "merge"):
+                own = st.get("status") == "WAITING-ON-JORGE"
+                task = (d, st) if own else next(iter(tempo_fleet.child_waits(st)), None) if nd["kind"] != "merge" else None
+            if task:
+                asked, who, _, since = asks(*task)
                 what = asked if nd["kind"] == "question" else what
             elif nd["kind"] in ("blocked", "stalled", "orphaned"):
-                worker = tempo_fleet.load(nd["key"])
                 since = tempo_fleet.quiet_since(worker) if worker else None
             if nd["not_taken"] and "not taken" not in what:
                 what += f" ({nd['not_taken']})"
             add(nd["kind"], f"campaign {nd['campaign']}" + (f"/{nd['node']}" if nd["node"] else ""), what,
                 (fill.strip().replace("--max-usd  --max-hours", "--max-usd <usd> --max-hours <h>")
-                 + (" <answer>" if " answer " in fill else "")), nd["repo"], who, file, since)
+                 + (" <answer>" if " answer " in fill else "")), nd["repo"], who, file, since, task=task, pr=nd["pr"],
+                source="campaign", key=f"pr|{nd['pr']}" if nd["kind"] in ("merge", "blocked-pr") and nd["pr"] else
+                f"campaign|{nd['campaign']}|{nd['node'] or ''}|{nd['kind']}|{nd['pr'] or ''}"
+                + (f"|{nd['run'] or worker and worker.get('supervisor_pid')}" if nd["kind"] in ("cap", "campaign-orphaned", "orphaned") else ""),
+                worker=worker if nd["kind"] in ("question", "gate-pr", "blocked", "stalled", "failed", "orphaned") else None,
+                session=nd["session"] and tempo_notify.campaign_watched(nd["campaign"]))
             if d:
                 done.add(d)
             if nd["key"]:
@@ -625,7 +678,6 @@ def waiting_body(found, unread=()):
 
     def fleet():
         import tempo_fleet
-        import tempo_notify
         lost = []
         recs = tempo_fleet.records(lost)
         bad.extend({"where": f"fleet {key}", "why": str(why)} for key, why in lost)
@@ -640,32 +692,31 @@ def waiting_body(found, unread=()):
             if d:
                 done.add(d)  # its own supervisor watches it: no session of its own is no news
             quiet = tempo_fleet.quiet_since(rec)
+            row = {"source": "fleet", "worker": rec, "key": f"fleet|{key}|{rec.get('created')}|{status}"
+                   + (f"|{rec.get('supervisor_pid')}" if status == "ORPHANED" else "")}
             if status == "ORPHANED":
                 add("orphaned", f"fleet {key}", "its supervisor died; nothing watches the worker", "/tempo:fleet repair",
-                    rec["repo"], since=quiet)
+                    rec["repo"], since=quiet, **row)
             elif status in ("BLOCKED", "STALLED"):
                 add(status.lower(), f"fleet {key}", f"{status}: {rec.get('reason') or 'the session went quiet'}",
-                    f"/tempo:fleet resume {key}", rec["repo"], since=quiet)
-            elif tempo_fleet.answer_hold(rec, st):
+                    f"/tempo:fleet resume {key}", rec["repo"], since=quiet, **row)
+            elif rec.get("held_answer") or tempo_fleet.answer_hold(rec, st):
                 continue  # your answer is on its way
             else:
                 own = st and st.get("status") == "WAITING-ON-JORGE"
                 open_ = [(d, st)] if own else tempo_fleet.child_waits(st) if st else []
                 for folder, cs in open_:
-                    if tempo_notify.stacked_merge_wait(folder, cs):
-                        continue  # its campaign merges it
                     what, who, file, since = asks(folder, cs)
                     if rec.get("not_taken") and "not taken" not in what:
                         what += f" ({rec['not_taken']})"
                     verb = "answer" if status in ("WAITING", "RUNNING") and who == "you" else "resume"
                     add("question" if who == "you" else "merge", f"fleet {key}", what,
-                        f"/tempo:fleet {verb} {key}" + (" <answer>" if who == "you" and not rec.get("paused_from") else ""), rec["repo"], who, file, since)
+                        f"/tempo:fleet {verb} {key}" + (" <answer>" if who == "you" and not rec.get("paused_from") else ""), rec["repo"], who, file, since, task=(folder, cs))
                 if status == "WAITING" and not open_:
                     add("question", f"fleet {key}", rec.get("reason") or "a question", f"/tempo:fleet answer {key} <answer>",
-                        rec["repo"], since=quiet)
+                        rec["repo"], since=quiet, **row)
 
     def sessions():
-        import tempo_notify
         up = {}
         for t in found:
             for ch in (t["state"].get("children") or {}).values():
@@ -683,40 +734,203 @@ def waiting_body(found, unread=()):
                 above.add(top)
             if d in done or above & done or d not in gone | waits or above & (waits if d in waits else waits | gone):
                 continue
+            if d in gone and any(by_dir[p]["state"].get("status") in tempo_state.ENDED for p in above):
+                continue  # its parent was stopped or is done: nobody waits for the child
             where, folder = f"{t['checkout']}/{t['task']}", str(Path(top).parent.parent)
             resume = f"/tempo:resume {Path(top).name}"
             if d in gone:
-                add("gone", where, f"its session ended at {st.get('stage')}: resume or drop it", resume, folder, since=t["mtime"])
-            elif not tempo_notify.stacked_merge_wait(d, st):
+                add("gone", where, f"its session ended at {st.get('stage')}: resume or drop it", resume, folder, since=t["mtime"],
+                    source="gone", key=f"gone|{d}|{int(t['mtime'])}")
+            else:
                 what, who, file, since = asks(d, st)
                 add("question" if who == "you" else "merge", where, what, resume + (" <answer>" if who == "you" else ""),
-                    folder, who, file, since)
+                    folder, who, file, since, task=(d, st))
 
-    for name, part in (("campaigns", campaigns), ("fleet", fleet), ("tasks", sessions)):
+    def questions():
+        """What a session asked itself, and every other open ask that no part above finds anew."""
+        looked = {}
+        for a in tempo_state.asks():
+            i = a["item"]
+            if a["source"] not in tempo_asks.DERIVED and i.get("where"):
+                items.append({"file": None, "answer": None, "in": None, "from": "you", "who": "person", "pr": None, **i, "id": a["id"],
+                              "kind": a["kind"], "source": a["source"], "key": a["key"], "since": i.get("since") or a["asked"],
+                              **({"settled": "answered"} if a["source"] == "prompt" and tempo_asks.prompt_open(i, looked) is False else
+                                 {"settled": "its task folder is gone"} if a["source"] == "landing" and not os.path.isdir(i["folder"]) else {})})
+
+    def prs():
+        """Drop what a merge settled, and list the PRs of finished tasks that no campaign lists."""
+        nodes = set()  # a live campaign lists its own; what one that ended leaves out is listed here
+        import tempo_campaign
+        for rec in tempo_campaign.records([]):
+            live_ = rec["state"] not in tempo_campaign.FINAL_STATES
+            if live_ or rec["state"] != "STOPPED" and tempo_campaign.listed(rec, 24, tempo_campaign.now()):
+                nodes |= {real(n["task_dir"]) for n in rec["nodes"].values() if n.get("task_dir") and (live_ or n["status"] != "DONE")}
+        ended = [t for t in found if t["state"].get("status") == "DONE" and t["dir"] not in nodes]
+        targets = [(i["pr"], i["in"]) for i in items if i.get("pr")]
+        stuck = {t["dir"]: open_prs(t["state"]) for t in found
+                 if t["state"].get("status") == "WAITING-ON-JORGE" and t["state"].get("stage") == "CI-WAIT"}
+        for t in ended:
+            targets += [(e["url"], e.get("checkout")) for e in open_prs(t["state"])]
+            if open_prs(t["state"]):
+                targets += [(b["url"], None) for b in t["state"].get("below") or [] if (b.get("url") or "-") != "-"]
+        targets += [(e["url"], e.get("checkout")) for es in stuck.values() for e in es]
+        looks = live(targets) if check else live_cache()
+
+        def over(url):
+            return (looks.get(url) or {}).get("state") in CLOSED
+
+        def outdated(i):
+            """Whether GitHub's answer since the last look of the ended campaign that lists this PR says otherwise."""
+            was, look = last.get(i.get("pr")), looks.get(i.get("pr")) or {}
+            if was is None or i.get("source") != "campaign" or i["kind"] not in ("merge", "blocked-pr") or look.get("error") \
+                    or look.get("state") != "OPEN" or float(look.get("ok_at") or 0) < float(was.get("at") or 0):
+                return False
+            stopped = bool(was.get("merge") or was.get("review") == "changes-requested")
+            if i["kind"] == "merge" and (was.get("review") == "review-required") != (look.get("reviewDecision") == "REVIEW_REQUIRED"):
+                return True  # its words on the approval are old
+            return bool(was.get("base") and look.get("baseRefName") and was["base"] != look["baseRefName"]
+                        or (pr_trouble(look) if i["kind"] == "merge" else stopped and not pr_trouble(look)))
+
+        for i in list(items):
+            url, gone = i.get("pr"), i["kind"] == "closed-pr"
+            if outdated(i):  # listed below as any finished task's PR
+                items.remove(i)
+                if url in askew:
+                    add(*askew[url][0], **askew[url][1])
+                continue
+            if url and i["kind"] != "gate-pr" and not gone and over(url) and not (i.get("task") and i["kind"] == "question"):
+                items.remove(i)
+                if i.get("source") == "session":
+                    items.append({**i, "settled": f"its PR is {looks[url]['state'].lower()}"})
+            elif url and i["kind"] == "merge" and (merge_words(looks.get(url)) or ("", None))[1]:
+                i.update(kind="blocked-pr", what=f"PR {url} cannot merge: {merge_words(looks[url])[1]}")
+                if i.get("source") == "campaign":
+                    cid, _, node = i["where"].removeprefix("campaign ").partition("/")
+                    conflict = "conflict" in i["what"]
+                    move = conflict and tempo_campaign.moves_it(tempo_campaign.load(cid), node)
+                    if move:  # one of a chain
+                        i.update(what=f"{i['what']}; {move}", answer="/tempo:feature" + move.rpartition("/tempo:feature")[2], who="person")
+                    else:
+                        i.update(answer=f"/tempo:campaign retry {cid} {node} --rebuild" if conflict else "",
+                                 who="session" if conflict and tempo_notify.campaign_watched(cid) else "person")
+            elif url and i["kind"] == "merge" and check and unverified(looks.get(url)):
+                i.update(what=i["what"] + " (GitHub was not read: it may be merged)", unsure=True)
+            elif i.get("task") and stuck.get(i["task"][0]) and all(over(e["url"]) for e in stuck[i["task"][0]]):
+                # its check was on a PR that is over, but the task still waits: only an answer ends it
+                if i["kind"] == "merge":  # an older TEMPO's wait for it, which tempo_land.py ends
+                    items.remove(i)
+                elif all(looks[e["url"]]["state"] == "MERGED" for e in stuck[i["task"][0]]):
+                    i.update(what=f"{i['what']} (its PR merged: resume the task to finish it)",
+                             answer=str(i.get("answer") or "").replace("<answer>", "its PR merged"))
+        rows, mine, upper = [], [], {}
+        for t in ended:
+            st, below, left = t["state"], [], set()  # left: the branches below whose PR merged or closed
+            for b in st.get("below") or []:
+                if (b.get("url") or "-") != "-":
+                    left.add(b.get("branch")) if over(b["url"]) else below.append(b["url"])
+            for e in open_prs(st):
+                words, base = merge_words(looks.get(e["url"])), (looks.get(e["url"]) or {}).get("baseRefName")
+                if words and not words[1] and not st.get("linked") and e.get("main", True) and base and base in left:
+                    words = "blocked-pr", f"its base is still {base}, so a merge would not reach the base branch"
+                rows.append((t, e, words, below))
+        # a stack merges from a PR only when nothing below it is stopped: the one to act on is that lower PR
+        stopped, held, more = {i["pr"] for i in items if i["kind"] == "blocked-pr"} | {e["url"] for _, e, w, _ in rows if w and w[1]}, set(), True
+        while more:
+            more = {e["url"] for t, e, _, below in rows if t["state"].get("linked") and e.get("main", True)
+                    and e["url"] not in stopped and stopped & set(below)}
+            stopped |= more
+            held |= more
+
+        direct = {e["url"]: below for t, e, _, below in rows if t["state"].get("linked") and e.get("main", True)}
+
+        def under(url):
+            """Every open PR below this one in its GitHub stack: a task names only the one its own PR is based on."""
+            out, todo = [], list(direct.get(url, ()))
+            while todo:
+                u = todo.pop(0)
+                if u != url and u not in out:
+                    out.append(u)
+                    todo += direct.get(u, ())
+            return out
+
+        def draft(url):
+            return bool((looks.get(url) or {}).get("isDraft"))
+
+        def unapproved(url):
+            return (looks.get(url) or {}).get("reviewDecision") == "REVIEW_REQUIRED"
+
+        def covered(url):
+            """Those whose merge the request for `url` stands for. One that can merge now keeps its own under one that cannot."""
+            out, stuck = [], False
+            for u in [url, *under(url)]:  # from the top down
+                now = draft(u) or unapproved(u)
+                if u != url and (now or not stuck):
+                    out.append(u)
+                stuck = stuck or now
+            return out
+
+        def drop(urls):  # merge requests of ended campaigns that no longer hold
+            items[:] = [i for i in items if not (i.get("pr") in urls and i["pr"] in last and i["kind"] == "merge" and i.get("source") == "campaign")]
+        drop(held)
+        # a question about a PR does not stand for its merge
+        listed = {i.get("pr") for i in items if i.get("source") != "session" or i["kind"] == "merge"}
+        for t, e, words, below in rows:
+            st, url = t["state"], e["url"]
+            if url in listed and st.get("linked") and not pr_trouble(looks.get(url)):  # those below wait with it, one request per stack
+                upper.update(dict.fromkeys(under(url), url))
+            if url in listed or url in held or not words:
+                continue
+            if below and e.get("main", True):
+                if not st.get("linked"):
+                    continue  # it comes after the one below
+                if words[0] == "merge":
+                    upper.update(dict.fromkeys(covered(url), url))
+            mine.append((t, e, words, under(url)))
+        drop({u for _, e, (kind, _), _ in mine if kind == "merge" for u in covered(e["url"])})
+        for t, e, (kind, stops), below in mine:
+            url, st = e["url"], t["state"]
+            if url in upper and not stops:
+                continue  # the merge of the one above it merges it too
+            look, onto = looks.get(url) or {}, f"/tempo:feature --onto {t['task']}"
+            what = (f"PR {url} cannot merge: {stops}" if stops else
+                    f"PR {url} is a draft: mark it ready, then merge it" if look.get("isDraft") and not below else
+                    f"PR {url} waits on your merge; one GitHub stack: it merges the {len(below)} below it too; mark the drafts as ready "
+                    f"first: {', '.join(u for u in [*below[::-1], url] if draft(u))}" if any(map(draft, [url, *below])) else
+                    f"PR {url} waits on your merge" + (f"; one GitHub stack: it merges the {len(below)} below it too" if below else ""))
+            lacking = [u for u in [*below[::-1], url] if unapproved(u)] if not stops else []
+            what += f"; {tempo_asks.APPROVAL_FIRST}" + (f": {', '.join(lacking)}" if below else "") if lacking else ""
+            todo = "move the PR onto its new base" if stops and stops.startswith("its base is still") else "<what to do>"
+            unsure = check and unverified(look) or not look.get("state")
+            what += " (GitHub was not read: it may be merged)" if unsure else ""
+            add(kind, f"{t['checkout']}/{t['task']}", what, f"{onto} {todo}" if stops else None,
+                str(Path(t["dir"]).parent.parent), since=t["mtime"], source="pr", key=f"pr|{url}", pr=url)
+            items[-1].update(unsure=unsure or None, told=["desktop"] if st.get("fleet") else None)  # the fleet's DONE banner
+
+    def stacks():
+        import tempo_base
+        for d, st, low, url in tempo_base.out_of_line([(t["dir"], t["state"]) for t in found]):
+            askew[st["pr"]] = (("blocked-pr", f"{Path(d).parent.parent.name}/{Path(d).name}",
+                                f"{st['task_branch']} (PR {st['pr']}) lacks the last change of the PR below it, {url} ({low}): update that branch "
+                                f"before you merge the stack", f"/tempo:feature --onto {Path(d).name} move the PR onto its new base",
+                                str(Path(d).parent.parent)), {"source": "pr", "key": f"pr|{st['pr']}", "pr": st["pr"]})
+            if st["pr"] not in told | {i["pr"] for i in items}:
+                add(*askew[st["pr"]][0], **askew[st["pr"]][1])
+
+    for name, part in (("campaigns", campaigns), ("fleet", fleet), ("tasks", sessions), ("asks", questions), ("stacks", stacks), ("PRs", prs)):
         try:
             part()
         except Exception as e:  # noqa: BLE001 - one part that fails never hides the others
             bad.append({"where": name, "why": f"{type(e).__name__}: {e}"})
-    items.sort(key=lambda i: (i["kind"] not in ("question", "gate-pr", "blocked"), i["since"] or time.time()))
-    return {"items": items, "unreadable": bad}
+    return {"items": tempo_asks.ordered(items), "unreadable": bad}
 
 
 def waiting_lines(body, now=None):
     now = time.time() if now is None else now
-    out = []
-    for i in body["items"]:
-        age = "?" if i["since"] is None else short_age(now - i["since"])
-        out.append("  ".join(x for x in (
-            f"WAITS: {i['where']}", age, f"from {i['from']}", i["what"], i["file"],
-            f"answer: {i['answer']}  (in {i['in']})" if i["answer"] else "answer: nothing to run here") if x))
+    out = [tempo_asks.line(i, now) for i in tempo_asks.for_person(body["items"])]
     if not out:
         out = ["WAITS: unknown, not everything could be read" if body["unreadable"] else "WAITS: nothing waits on you"]
+    out += [tempo_asks.line(i, now) for i in body["items"] if i.get("who") == "session"]
     return out + [f"UNREADABLE: {u['where']}  ({u['why']})" for u in body["unreadable"]]
-
-
-def short_age(seconds):
-    m = max(0, int(seconds // 60))
-    return f"{m}m" if m < 60 else f"{m // 60}h {m % 60}m" if m < 1440 else f"{m // 1440}d {m % 1440 // 60}h"
 
 
 CAMPAIGN_SCRIPT = HERE / "tempo_campaign.py"
@@ -800,6 +1014,7 @@ def prs_lines(body):
                 f"pending {c.get('pending', 0)}  red {c.get('fail', 0)}" if lv.get("state") else "state unknown")
         out.append(f"{'  ' * (r['depth'] + 1)}{r['repo'] or '?'}#{r['number']}  {r['task']}  {what}"
                    + (f"  needs: {', '.join(r['trouble'])}" if r["trouble"] else "")
+                   + ("  needs an approving review" if lv.get("state") == "OPEN" and lv.get("reviewDecision") == "REVIEW_REQUIRED" else "")
                    + ("  (recorded OPEN: /tempo:cleanup records it)" if lv.get("state") in CLOSED and not lv.get("error") else "")
                    + (f"  UNVERIFIED ({lv['error']})" if lv.get("error") else "  UNVERIFIED" if r["unverified"] else ""))
     out += [u["why"] for u in body.get("unreadable") or []]
@@ -994,8 +1209,7 @@ def main(argv=None):
     if a.cmd == "waiting":
         def show_waiting():
             tempo_state.require_import("tasks", "fleet", "campaign")
-            bad = []
-            body = waiting_body(tasks([str(Path(r).resolve()) for r in a.root], a.hours, lite=True, unreadable=bad), bad)
+            body = waiting([str(Path(r).resolve()) for r in a.root], a.hours)
             print(json.dumps(body, ensure_ascii=False) if a.json else "\n".join(waiting_lines(body)))
             return 0
         return tempo_state.not_imported_exit(show_waiting)

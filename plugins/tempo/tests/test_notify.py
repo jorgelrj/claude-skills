@@ -185,6 +185,12 @@ class Base(unittest.TestCase):
             self.st(d, "wait", f, now=since)
         return d
 
+    def clear(self, d):
+        """The answer, then the cleared wait: a question with an empty §6 is not cleared."""
+        f = d / "esc-1.md"
+        f.write_text(f.read_text().replace("## 6 Answer\nNIL", "## 6 Answer\n(a)"))
+        self.st(d, "wait", "--clear")
+
     def state(self, d):
         return tempo_state.read(d)
 
@@ -294,7 +300,7 @@ class Alert(Base):
 
     def test_a_task_that_ended_sends_nothing_and_a_kind_without_alert_none(self):
         d = self.task()
-        self.st(d, "wait", "--clear")
+        self.clear(d)
         self.assertIn("no longer waits", self.alert(d, 1)[0])
         self.assertEqual((self.reqs(), self.banners()), ([], []))
 
@@ -316,7 +322,7 @@ class Close(Base):
         self.alert(d)
         self.tick(at(31))
         self.assertEqual(self.ledger(d)["receipt"]["id"], "rcQA")
-        self.st(d, "wait", "--clear")
+        self.clear(d)
         out = []
         N.cmd_close(d, 1, say=out.append)
         (c,) = self.cancels()
@@ -326,7 +332,7 @@ class Close(Base):
 
     def test_an_alert_for_a_cleared_seq_sends_nothing(self):
         d = self.task()
-        self.st(d, "wait", "--clear")
+        self.clear(d)
         (d / "esc-2.md").write_text(ESC.format(q="Second?"))
         self.st(d, "wait", "esc-2.md", now=at(5))
         out = self.alert(d, 1)
@@ -422,7 +428,7 @@ class UnreadableLedger(Base):
                 got = looks.pop(0)
                 if got:
                     raise got
-                self.st(d, "wait", "--clear")  # the next look finds no wait
+                self.clear(d)  # the next look finds no wait
             return real(kind, key)
 
         with mock.patch.object(tempo_state, "record", record), \
@@ -525,7 +531,7 @@ class Emergency(Base):
 
     def test_an_expired_receipt_needs_no_cancel(self):
         self.tick(at(31))
-        self.st(self.d, "wait", "--clear")
+        self.clear(self.d)
         self.edit_ledger(self.d, lambda rec: rec["receipt"].update(expire=1.0))
         self.tick(at(45))
         self.assertEqual(self.cancels(), [])
@@ -815,23 +821,6 @@ class Queue(Base):
 
 
 class Kinds(Base):
-    def test_a_merge_wait_a_stacked_campaign_covers_sends_nothing(self):
-        rec = {"state": "RUNNING", "settings": {"delivery": "stack"}, "plan": {},
-               "nodes": {"K": {"task_dir": str(self.repo / ".tempo" / "T-QA")}}}
-        state_seed.seed_record("campaign", "c", rec, cache=self.cache)
-        d = self.task("T-QA", f="pr.md", text="# PR\n", fleet="K", wait=False)
-        self.st(d, "set", "--stage", "SHIP")
-        self.st(d, "set", "--pr", "https://github.com/o/r/pull/1", "--stage", "CI-WAIT")
-        self.st(d, "wait", "pr.md", now=NOW0)
-        self.at(NOW0)
-        self.assertIn("alert: a campaign's stacked delivery covers this merge wait", self.alert(d))
-        self.tick(at(300))
-        self.assertEqual(self.reqs(), [])
-        rec["state"] = "STOPPED"
-        state_seed.seed_record("campaign", "c", rec, cache=self.cache)
-        self.tick(at(301))
-        self.assertTrue(self.reqs())
-
     def test_a_kind_with_alert_off_still_gets_its_ladder(self):
         self.notify["kinds"]["external"] = {"alert": False, "ladder": [240]}
         b = self.task("T-QAB", f="pr.md", text="# PR\n", since="2026-12-18 08:00", wait=False)
@@ -1043,7 +1032,7 @@ class Session(Base):
         d = self.worker()
         self.alert(d)
         self.assertEqual((self.po(), self.banners(), self.steps(d)), ([], [], {}))
-        self.st(d, "wait", "--clear")
+        self.clear(d)
         self.tick(self.now(-20))
         self.assertEqual((self.po(), self.banners()), ([], []))
 
@@ -1269,7 +1258,7 @@ class Session(Base):
         N.cmd_alert(d, say=lambda *_: None)
         self.assertTrue(N.ensure_hold(d))
         self.assertEqual(len(self.spawned), 1)
-        self.st(d, "wait", "--clear")
+        self.clear(d)
         self.assertEqual(self.spawned[0].wait(30), 0)
         self.assertEqual(self.po(), [])
 

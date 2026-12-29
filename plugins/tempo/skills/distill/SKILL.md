@@ -26,7 +26,7 @@ description: Carries the rules Jorge gave in past TEMPO sessions into .tempo/rul
 2.1 A session is a folder under `.tempo/` that holds a task. To read the states, use `python3 <distill-skill>/../orchestrator/scripts/tempo_dash.py list --json --hours 0 --only-roots --root <repo>` (each of its `tasks` has `state`): it registers this session on none. Run `tempo_state.py show <dir>` (`<state> show <dir>`) only on a task you picked, since it registers the session on that task. `worktrees/`, `baselines/`, `archive/` and `rules.md` are not sessions.
 2.2 `<distill> list` prints ELIGIBLE or KEPT for each, with the reason. Only an ELIGIBLE session may be deleted or archived:
   - 2.2.1 its stage or status is DONE;
-  - 2.2.2 its PR is merged (`gh pr view`), or it has no PR and is a delivered plan, a slice of a split task (it ships in its parent's PR), or a workspace task whose every repo task is ELIGIBLE;
+  - 2.2.2 its PR is merged (`gh pr view`) and landed: the ticket, the staged docs and the branches are done (KEPT `not landed yet`: `/tempo:cleanup` or the scheduled job does it), or it has no PR and is a delivered plan, a slice of a split task (it ships in its parent's PR), or a workspace task whose every repo task is ELIGIBLE;
   - 2.2.3 git lists no worktree of it;
   - 2.2.4 a parent and its slices go together: one KEPT keeps them all.
 2.3 Kept by default: a FAILED or ABORTED task (it never shipped and can be resumed), a DROPPED task (reason `dropped: <why>`; its folder stays until archived), a task whose PR was closed without merge, and a DONE task with no PR. 2.5 offers them once they are old.
@@ -35,12 +35,13 @@ description: Carries the rules Jorge gave in past TEMPO sessions into .tempo/rul
   - 2.5.1 Their rules count: read their SOURCES like an ELIGIBLE session's. A rule Jorge gave at a gate holds even when the PR died.
   - 2.5.2 They are a separate list, and only Jorge's explicit yes to that list clears them. `--yes` never covers them.
   - 2.5.3 `apply` takes them as `--abandoned <id>` with `--abandoned-after <days>`, never as `--task`, and always with `--archive`: one that can still be resumed is never deleted. A task written to since `list` (resumed) is refused.
+2.5.4 A session with a `SAVED:` line holds the only copy of git-ignored files that a removed worktree had, such as an edited `.env`. `apply --delete` archives it instead and says so; name the files to Jorge.
 2.6 `<distill> apply` checks every task again and refuses the whole call when one is not allowed. Never delete or move a session folder any other way.
 
 ## 2A The archive
 
 2A.1 `apply --archive` moves a folder to `.tempo/archive/<id>` and stamps it with `.archived` (the time it moved). A folder archived before 0.33.0 has no stamp; its last write counts instead. Before it moves a DROPPED folder, it first settles the fleet worker that names the folder (`tempo_fleet.py status <K> --json`), and leaves the folder in place (`NOT-ARCHIVED <id>: fleet worker <K> <STATUS>`, exit 1) while that worker has not ended.
-2A.2 `<distill> archive --days <distill.archive_days> --repo <repo>` prints `OLD <name> <age>d` for each folder archived that many days ago or more, then `TOTAL:`. 0 prints `ARCHIVE: PRUNING-OFF` and never deletes.
+2A.2 `<distill> archive --days <distill.archive_days> --repo <repo>` prints `OLD <name> <age>d` for each folder archived that many days ago or more, with `SAVED: <files>` when it holds the only copy of some (name them to Jorge before he decides), then `TOTAL:`. 0 prints `ARCHIVE: PRUNING-OFF` and never deletes.
 2A.3 `archive --days <n> --delete <name> ...` deletes the named OLD folders, and refuses the whole call when one is not OLD. Only with Jorge's explicit yes to that list; `--yes` never covers it. Never delete an archive folder any other way.
 
 ## 3 The suggestion
@@ -67,4 +68,4 @@ description: Carries the rules Jorge gave in past TEMPO sessions into .tempo/rul
   - 4.5.4 Never commit, push or switch branches. Tell Jorge the files changed, so he commits them on a branch (a LOCAL home: nothing to commit; then `<docs> ack --doc <each doc written>` so the edit counts, docs skill §5.5.1).
 4.6 In a workspace, a decision belongs to the repo it was made in: use that repo's docs config, home and checkout (4.1, 4.5).
 4.7 Not written, not cleared. A session with an approved DOC candidate that was not written (4.5 refused the checkout, 4.5.1 skipped the doc), or with a code decision 4.1.1 kept from being offered, stays out of the `apply` that archives or deletes: its sources are what the next distill reads. The tally names it.
-4.8 Staged docs. A session whose `docs/` folder holds staged docs not yet applied (no `applied.json`, or copies staged after it; a LOCAL docs home, docs skill §7.8) stays out of `apply` while its main PR is open; once it merged, the tally tells Jorge to run `/tempo:cleanup` first, which applies them, and keeps the session until then. A workspace task folder waits for every child PR the same way. A session whose PR closed unmerged drops them with its folder.
+4.8 Staged docs. A session whose `docs/` folder holds staged docs not yet applied (no `applied.json`, or copies staged after it; a LOCAL docs home, docs skill §7.8) stays out of `apply` while its main PR is open; once it merged, the scheduled job or `/tempo:cleanup` applies them: the tally tells Jorge to run `/tempo:cleanup` first, and keeps the session until then. A doc skipped because Jorge changed it counts as not applied. A workspace task folder waits for every child PR the same way. A session whose PR closed unmerged drops them with its folder.

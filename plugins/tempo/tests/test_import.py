@@ -977,8 +977,8 @@ class DryRun(Case):
             con.execute("UPDATE tasks SET label = 'T-001'")
             con.commit()
             before = (sha(self.store), sha(f"{self.store}-wal"))
-            later = tempo_db.Migration(3, ("ALTER TABLE tasks ADD COLUMN owner TEXT NOT NULL DEFAULT ''",), False)
-            with mock.patch.multiple(tempo_db, MIGRATIONS=[*tempo_db.MIGRATIONS, later], SCHEMA=3):
+            later = tempo_db.Migration(tempo_db.SCHEMA + 1, ("ALTER TABLE tasks ADD COLUMN owner TEXT NOT NULL DEFAULT ''",), False)
+            with mock.patch.multiple(tempo_db, MIGRATIONS=[*tempo_db.MIGRATIONS, later], SCHEMA=tempo_db.SCHEMA + 1):
                 self.assertTrue(any(x.startswith("DELETE: ") for x in self.run_import(dry_run=True)))
             self.assertEqual((sha(self.store), sha(f"{self.store}-wal")), before)
 
@@ -1258,7 +1258,8 @@ class FromStateMd(Case):
         self.assertEqual([(f["id"], f["status"]) for f in got["followups"]], [("F-1", "OPEN"), ("F-2", "DROPPED")])
         again = tempo_state.render(dict(got))
         # `show` names no state file any more, which the header 0.53.1 rendered did
-        self.assertEqual(again.replace("- task.md", "- state.md"), RENDERED.replace(" from state.json", ""))
+        self.assertEqual(again.replace("- task.md", "- state.md"), RENDERED.replace(" from state.json", "").replace(
+            "(no CI-WAIT; GATE-PR waits on Jorge)", "(watched as a draft; Jorge marks it ready)"))
         self.assertFalse((folder / "state.md").exists())
 
     def test_the_layout_before_0_3_0(self):

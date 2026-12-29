@@ -174,15 +174,17 @@ export function statusText(tasks: PanelTask[]): string | undefined {
 
 // What waits on a person, as `tempo_dash.py list --json` gives it under `waiting`: every session, fleet and campaign, the
 // first one to act on first. `unread`: how many records could not be read. null when the body carries none.
-export type Waits = { items: { where: string; what: string; since: number | null; answer: string }[]; unread: number }
+export type Waits = { items: { where: string; what: string; since: number | null; answer: string }[]; unread: number; hasPr: boolean }
 
 export function toWaits(body: unknown): Waits | null {
   const w = obj(body).waiting
   if (!w) return null
-  const items = list(obj(w).items).map(obj).map(i => ({
-    where: str(i.where), what: str(i.what), since: numOrNull(i.since), answer: str(i.answer),
+  const all = list(obj(w).items).map(obj)
+  // what the session that runs a campaign or batch acts on is not the person's; the `waiting` command lists it apart
+  const items = all.filter(i => i.who !== 'session').map(i => ({
+    where: [str(i.id), str(i.where)].filter(Boolean).join(' '), what: str(i.what), since: numOrNull(i.since), answer: str(i.answer),
   }))
-  return { items: items.filter(i => i.where), unread: list(obj(w).unreadable).length }
+  return { items: items.filter(i => i.where), unread: list(obj(w).unreadable).length, hasPr: all.some(i => !!i.pr) }
 }
 
 // The line under each answer: the first wait, and how many more there are. undefined when nothing waits; records that
@@ -556,6 +558,8 @@ export function toCampaigns(body: unknown): Campaign[] {
       progress: num(c.progress),
       running: num(counts.running),
       eta: numOrNull(c.eta),
+      etaLow: numOrNull(c.eta_low),
+      etaHigh: numOrNull(c.eta_high),
       weightUsed: num(weight.used),
       weightMax: num(weight.max),
       usd: numOrNull(c.usd),
@@ -626,12 +630,14 @@ export function usageText(u: CampaignUsage, now: number): string {
   return `usage ${parts.join(' · ')}${age}${u.state !== 'stale' ? '' : u.oneAtATime ? ': unknown now, one node at a time' : ': unknown now'}`
 }
 
-// The campaign's one-line progress: `[#####-----] 5/12  ETA 16:40  w4/6`. Done counts skipped nodes, as progress does.
-// An ETA 20 hours or more ahead names its weekday and date (`Sun 20 Dec 14:55`); `-` is no estimate.
-export function barText(c: Pick<Campaign, 'done' | 'total' | 'eta' | 'weightUsed' | 'weightMax'>, width = 10, now: number = Date.now() / 1000): string {
+// The campaign's one-line progress: `[#####-----] 5/12  ETA 16:40-18:10  w4/6`. Done counts skipped nodes, as progress does.
+// The ETA is a range (one time from an engine of 0.54.0 or older, or when both ends are under 10 minutes apart). An ETA 20 hours or more ahead names its weekday and date (`Sun 20 Dec 14:55`); `-` is no estimate.
+export function barText(c: Pick<Campaign, 'done' | 'total' | 'eta' | 'weightUsed' | 'weightMax'> & Partial<Pick<Campaign, 'etaLow' | 'etaHigh'>>, width = 10, now: number = Date.now() / 1000): string {
   const share = c.total ? Math.min(1, c.done / c.total) : 0
   const full = Math.round(share * width)
-  return `[${'#'.repeat(full)}${'-'.repeat(width - full)}] ${c.done}/${c.total}  ETA ${whenAt(c.eta, now)}  w${c.weightUsed}/${c.weightMax}`
+  const { etaLow: low, etaHigh: high } = c
+  const eta = low == null || high == null || high - low < 600 ? whenAt(low ?? c.eta, now) : `${whenAt(low, now)}-${whenAt(high, now)}`
+  return `[${'#'.repeat(full)}${'-'.repeat(width - full)}] ${c.done}/${c.total}  ETA ${eta}  w${c.weightUsed}/${c.weightMax}`
 }
 
 // The Campaign tab's label: done of total over every listed campaign, and how many needs wait on you.

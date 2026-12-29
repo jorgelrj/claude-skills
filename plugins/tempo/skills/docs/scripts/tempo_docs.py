@@ -2,8 +2,8 @@
 """TEMPO docs: check the project's docs against the code, number, index and merge ADRs, move docs, stamp the index,
 acknowledge docs, and stage a task's doc edits of a local home to apply them at merge.
 
-Standard library only, plus git. It never commits and never edits a doc's prose: only `adr index` (the table
-between the index markers), `stamp` (index.md's last line), `move` and `adr merge` (link targets, citations,
+Standard library only, plus git. Only `deliver` and `adr settle` commit. It never edits a doc's prose: only `adr index` (the table
+between the index markers), `stamp` (index.md's last line), `move`, `adr merge` and `adr settle` (link targets, citations,
 ADR numbers), `ack` (<home>/.acks.json), `stage` (copies in a task folder) and `apply` (a task's staged docs,
 3-way merged into the live home) write files.
 
@@ -12,7 +12,7 @@ Usage: tempo_docs.py <command> [--repo R] [--home H] [--adr A] [args]
   --adr A   an ADR folder, repo-relative (default <home>/adr). An absolute --home or --adr inside R is made
             relative; one outside R is exit 2, unless it is a LOCAL folder (below). status, links, stamp, ack
             and deliver take --adr more than once (per-area ADR folders): the first is the default, and stamp, ack
-            and deliver take the same folders as status. The adr commands work on one folder: a second --adr is exit 2.
+            and deliver take the same folders as status. The adr commands but settle work on one folder: a second --adr is exit 2.
   A LOCAL home (or ADR folder) is one git does not track: under a .tempo folder (.tempo/docs, the default home
   TEMPO's config gives) or gitignored, and holding no tracked file (a committed .tempo/docs is TRACKED: one that a
   .gitignore re-includes, with !.tempo/, .tempo/*, !.tempo/config.yaml and !.tempo/docs/). Its docs
@@ -159,6 +159,20 @@ Usage: tempo_docs.py <command> [--repo R] [--home H] [--adr A] [args]
                                                     (ambiguous: the target may hold the same number)
       ADR-MERGE: OK <n> REFS <n>                    --dry-run prints the same and changes nothing. The
                                                     target index is not touched: run adr index after
+  adr settle --base B [--order BRANCH ...] [--commit-message M] [--commit-arg X ...]
+                                                    the ADR step of an integrate, in the task's worktree (clean): the
+                                                    ADRs this task added since B whose number the base or another of
+                                                    its own ADRs holds take the next free numbers, and the marked
+                                                    index of each folder it touched is rewritten. Takes several
+                                                    --adr folders; skips date-named and LOCAL ones
+      RENUMBERED <old> -> <new>: the base took <n>|both new in this task, kept the one added first
+                                                    the file, its `# ADR-N` header, links that name the old file, and
+                                                    ADR-<old> in lines the task added: in every file it changed when
+                                                    the base took the number, else only in the files of the order
+                                                    (--order, in merge order) that added the ADR
+      ADR-REF <file>:<line> ADR-<old>               an added line outside those files that may mean either ADR
+      INDEX <folder>/index.md                       rewritten
+      ADR-SETTLE: <n renumbered> COMMIT <sha>|NIL   everything changed is one commit
   move --from <path> --to <path> [--dry-run]
       MOVED <from> -> <to>                          per file: git mv (an untracked file: renamed). Exit 2 when
                                                     --to exists, a path is outside the repo, --from or --to is a
@@ -275,7 +289,7 @@ Usage: tempo_docs.py <command> [--repo R] [--home H] [--adr A] [args]
       ACK <doc>                                     per acks.txt doc
       STAGED: <n>                                   n counts the lines above. --diff: after each NEW or CHANGED
                                                     line (and each DELETE), the unified diff base -> new
-  apply --task-dir D [--sha S] [--dry-run] [--workspace W] [--layer L] [--resolved <doc> ...]
+  apply --task-dir D [--sha S] [--dry-run] [--workspace W] [--layer L] [--keep-changed] [--resolved <doc> ...]
       Lands D's staged docs in the live home (--repo: the main checkout; S: the commit the docs now describe,
       normally the merge commit, default HEAD; --home and --adr may be absolute). An UNCHANGED copy is skipped;
       an applied copy becomes its own base, so a copy staged or edited after an apply (a follow-up PR of the
@@ -287,6 +301,12 @@ Usage: tempo_docs.py <command> [--repo R] [--home H] [--adr A] [args]
                                                     doc are unchanged since: not retried, and not counted against
                                                     ALREADY (nor in APPLY:'s CONFLICT count)
       SKIPPED <doc> empty                           a --new copy never written
+      SKIPPED <doc> changed in your checkout <abs path>
+                                                    --keep-changed: the live doc is neither the copy the task started
+                                                    from nor what an apply last wrote, so the person changed it (or
+                                                    made it). It is left alone, the task's copy too (the path); an
+                                                    apply without --keep-changed merges the two. Listed in
+                                                    applied.json's "skipped" until then
       --workspace (in place of --repo, no --sha): the workspace layer; each citation is acked at the HEAD of the
       repo that holds it.
       RENUMBERED <old doc> -> <new doc>             a staged new ADR whose number the live folder already holds
@@ -1948,6 +1968,34 @@ def merge_file(live, base_text, new_text):
     return r.stdout, r.returncode
 
 
+APPLIED = ".applied.json"  # in a local home: {doc: the sha256 of what the last apply wrote there}
+
+
+def read_applied(home):
+    try:
+        found = json.loads((home / APPLIED).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        found = {}
+    return found if isinstance(found, dict) else {}
+
+
+def write_applied(home, wrote, docs, gone):
+    new = {k: v for k, v in wrote.items() if k not in gone}
+    new.update({k: hashlib.sha256((home / k).read_bytes()).hexdigest() for k in docs})
+    if new != wrote:
+        home.mkdir(parents=True, exist_ok=True)
+        (home / APPLIED).write_text(json.dumps(new, indent=1, sort_keys=True) + "\n", encoding="utf-8")
+
+
+def by_person(live, key, base, wrote):
+    """Whether the live doc holds a change no apply made: it is neither the copy the task started from nor what the last
+    apply wrote. A doc that is gone is no such change."""
+    if not live.is_file():
+        return False
+    data = live.read_bytes()
+    return (base is None or data != base.read_bytes()) and hashlib.sha256(data).hexdigest() != wrote.get(key)
+
+
 def cmd_apply(ctx, a):
     root = stage_root(ctx, a)
     record = root / "applied.json"
@@ -1999,6 +2047,13 @@ def cmd_apply(ctx, a):
     for k in skipped:
         del texts[k]
     deleted = [k for k in st["deleted"] if k not in texts and k not in gone_done and k not in resolved]
+    wrote = read_applied(ctx.home)
+    changed = [k for k in [*texts, *deleted] if by_person(ctx.home / renames_all.get(k, k), renames_all.get(k, k),
+                                                          st["base"].get(k), wrote)] if a.keep_changed else []
+    texts = {k: t for k, t in texts.items() if k not in changed}
+    deleted = [k for k in deleted if k not in changed]
+    for k in changed:
+        print(f"SKIPPED {k} changed in your checkout {st['new'].get(k) or root / 'deleted.txt'}")
     known = {}  # a conflict reported before whose copy (or live doc, for a deletion) did not change since
     for k in list(texts) + deleted:
         c = cver.get(k)
@@ -2009,7 +2064,7 @@ def cmd_apply(ctx, a):
     acks_due = [k for k in st["acks"] if acked_done.get(k) != version(k)]
     for k, c in known.items():
         print(f"CONFLICT-KNOWN {c.get('doc', k)} {c.get('path', '')}".rstrip())
-    if done and not (texts or deleted or acks_due or resolved):
+    if done and not (texts or deleted or acks_due or resolved) and sorted(changed) == (done.get("skipped") or []):
         print(f"APPLY: ALREADY {done.get('date', '?')}")
         return
     for k in skipped:
@@ -2067,6 +2122,7 @@ def cmd_apply(ctx, a):
                     (root / sub / final).write_bytes(texts[k].encode("utf-8"))
                     if final != k:
                         (root / sub / k).unlink(missing_ok=True)
+            write_applied(ctx.home, wrote, [f for _, f in landed], gone)
         except OSError as e:
             raise Fail(f"cannot apply: {e}")
         got = {f for f in ctx.adrs for k in applied + gone
@@ -2093,6 +2149,7 @@ def cmd_apply(ctx, a):
                 "renumbered": {**prev_ren, **renames},
                 "deleted": sorted(gone_done | set(gone)),
                 "resolved": sorted(set(done.get("resolved") or []) | set(resolved)),
+                **({"skipped": sorted(changed)} if changed else {}),
                 "acks": {**acked_done, **{k: version(k) for k in acks_due if k not in conflicts}}},
                 indent=2) + "\n", encoding="utf-8")
         except OSError as e:
@@ -2516,6 +2573,97 @@ def cmd_adr_merge(ctx, a):
     print(f"ADR-MERGE: OK {len(moves)} REFS {len(refs)}")
 
 
+def cmd_adr_settle(ctx, a):
+    """The ADR numbers and indexes after an integrate: what this task added gives way to what the base holds."""
+    lines = lambda *x: (git(ctx.repo, *x) or "").splitlines()
+    if git(ctx.repo, "rev-parse", "--verify", f"{a.base}^{{commit}}") is None:
+        raise Fail(f"--base {a.base}: no such commit")
+    if lines("status", "--porcelain", "--untracked-files=no"):
+        raise Fail(f"{ctx.repo} is not a clean git tree")
+    changed = [f for f in lines("diff", "--name-only", "--no-renames", "--diff-filter=d", a.base, "HEAD")]
+    order_of = {c: i for i, c in enumerate(lines("rev-list", "--reverse", f"{a.base}..HEAD"))}
+
+    def added_in(path):
+        found = [c for c in lines("log", "--diff-filter=A", "--no-renames", "--format=%H", f"{a.base}..HEAD", "--", path) if c in order_of]
+        return min(found, key=order_of.get, default=None)
+
+    def files_of(commit):
+        """The files the order that holds this commit changed: its branch, less the orders merged before it."""
+        for i, branch in enumerate(a.order):
+            if git(ctx.repo, "merge-base", "--is-ancestor", commit, branch) is not None:
+                return set(lines("log", "--format=", "--name-only", "--no-renames", f"{a.base}..{branch}", *[f"^{b}" for b in a.order[:i]]))
+        return set(lines("show", "--format=", "--name-only", "--no-renames", commit))
+
+    moves, refs, report, paths, renumbered = {}, [], [], set(), 0
+    folders = [f for f in ctx.adrs if f.is_dir() and not ctx.local(f)]
+    for folder in folders:
+        dated, files = adr_files(folder)
+        numbered = [(n, label, p) for n, label, p in adr_numbered(files) if git(ctx.repo, "ls-files", "--error-unmatch", "--", rel(ctx.repo, p)) is not None]
+        if dated:
+            continue
+        nxt = max((n for n, _, _ in numbered), default=0) + 1
+        for n in sorted({n for n, _, _ in numbered}):
+            same = [(label, p) for m, label, p in numbered if m == n]
+            if len(same) < 2:
+                continue
+            mine = [(label, p) for label, p in same if git(ctx.repo, "cat-file", "-e", f"{a.base}:{rel(ctx.repo, p)}") is None]
+            mine.sort(key=lambda x: order_of.get(added_in(rel(ctx.repo, x[1])), 0))
+            took = len(mine) < len(same)
+            for label, p in mine if took else mine[1:]:
+                m, new = ADR_NUM_RE.match(p.name), str(nxt).zfill(adr_width(files))
+                nxt += 1
+                old, to = rel(ctx.repo, p), rel(ctx.repo, folder / adr_name(False, files, new, p.name[m.end(3):] if m.group(3) else None))
+                moves[old] = (to, n, new, None if took else files_of(added_in(old)))
+                report.append(f"RENUMBERED {old} -> {to}: " + (f"the base took {label}" if took else "both new in this task, kept the one added first"))
+    def own_line(f, n):
+        """The kept ADR's own file, or the index: its number there is not in doubt."""
+        m = ADR_NUM_RE.match(posixpath.basename(f))
+        return posixpath.basename(f) == "index.md" or bool(m and int(m.group(2)) == n)
+
+    for f in changed if moves else []:
+        path = ctx.repo / f
+        if not path.is_file() or path.is_symlink() or b"\0" in path.read_bytes()[:8000]:
+            continue
+        text, nl = read_nl(path)
+        before = set((git(ctx.repo, "show", f"{a.base}:{f}") or "").replace("\r\n", "\n").split("\n"))
+        out = text.split("\n")
+        for i, line in enumerate(out):
+            if line in before:
+                continue
+            for old, (to, n, new, scope) in moves.items():
+                line = line.replace(posixpath.basename(old), posixpath.basename(to))
+                hits = [m for m in ADR_REF_RE.finditer(line) if int(m.group(1)) == n]
+                if hits and (f == old if f in moves else scope is None or f in scope):
+                    line = ADR_REF_RE.sub(lambda m: f"ADR-{new}" if int(m.group(1)) == n else m.group(0), line)
+                elif hits and scope is not None and not (posixpath.dirname(f) == posixpath.dirname(old) and own_line(f, n)):
+                    refs.append(f"ADR-REF {f}:{i + 1} {hits[0].group(0)}")
+            out[i] = line
+        if (new_text := "\n".join(out)) != text:
+            write_nl(path, new_text, nl)
+            paths.add(moves[f][0] if f in moves else f)
+    for old, (to, *_) in moves.items():
+        if git(ctx.repo, "mv", "--", old, to) is None:
+            raise Fail(f"git mv {old} {to} failed")
+        paths |= {old, to}
+        renumbered += 1
+    for folder in folders:
+        at = rel(ctx.repo, folder)
+        if any(inside(f, at) for f in changed) and adr_index(folder, check=True).endswith(" OUTDATED"):
+            adr_index(folder)
+            paths.add(f"{at}/index.md")
+            report.append(f"INDEX {at}/index.md")
+    sha = None
+    if paths:
+        for p in sorted(paths):
+            git(ctx.repo, "add", "-A", "--", p)
+        r = subprocess.run(["git", "-C", str(ctx.repo), "commit", "-q", "-m", a.commit_message, *a.commit_arg, "--", *sorted(paths)],
+                           capture_output=True, text=True, encoding="utf-8", errors="replace")
+        if r.returncode:
+            raise Fail(f"git commit: {(r.stderr.strip() or r.stdout.strip() or 'failed').splitlines()[-1]}")
+        sha = lines("rev-parse", "HEAD")[0]
+    print("\n".join([*report, *dict.fromkeys(refs), f"ADR-SETTLE: {renumbered} COMMIT {sha or 'NIL'}"]))
+
+
 # ---------- main ----------
 
 def main(argv=None):
@@ -2583,6 +2731,7 @@ def main(argv=None):
     s.add_argument("--workspace")
     s.add_argument("--layer", choices=tuple(LAYERS))
     s.add_argument("--resolved", action="append")
+    s.add_argument("--keep-changed", action="store_true")
     s.set_defaults(fn=cmd_apply)
     s = sub.add_parser("move", parents=[common])
     s.add_argument("--from", dest="src", required=True)
@@ -2606,6 +2755,12 @@ def main(argv=None):
     s.add_argument("--from", dest="src", required=True)
     s.add_argument("--dry-run", action="store_true")
     s.set_defaults(fn=cmd_adr_merge)
+    s = adr.add_parser("settle", parents=[common])
+    s.add_argument("--base", required=True)
+    s.add_argument("--order", action="append", default=[])
+    s.add_argument("--commit-message", default="docs: renumber ADR / refresh ADR index")
+    s.add_argument("--commit-arg", action="append", default=[])
+    s.set_defaults(fn=cmd_adr_settle)
     a = ap.parse_args(argv)
     try:
         a.fn(Ctx(a), a)

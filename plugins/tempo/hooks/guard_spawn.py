@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """TEMPO guard: in a session running a TEMPO task, long-lived processes go through tempo_procs.py.
 
-PreToolUse hook for Bash. On 2026-10-30 a QA agent's `nohup emulator ...` (8.3 GB),
+PreToolUse hook for Bash and PowerShell. On 2026-10-30 a QA agent's `nohup emulator ...` (8.3 GB),
 helper-launched Java services and `nest --watch` watchers outlived their sessions by
 up to 42 hours and pushed the Mac into 11 GB of swap. A process started with nohup,
 setsid, disown, a trailing `&`, or the Bash tool's run_in_background escapes every
@@ -11,7 +11,9 @@ that gives the exact `tempo_procs.py start` line instead. Commands through
 tempo_procs.py or tempo_run.py pass, and so does a command with TEMPO_ALLOW_DETACH=1
 in it (something Jorge asked for outside the task). TEMPO's background watchers (tempo_state.py watch,
 tempo_ci.py watch and settle, the fleet watcher `tempo_fleet.py status --wait` or `--watch`, the campaign watcher
-`tempo_campaign.py status --wait` or `--watch`) pass only when one is the whole command.
+`tempo_campaign.py status --wait` or `--watch`) pass only when one is the whole command; a `cd <path> &&` before it, a
+`2>&1` after it and a line break escaped with a backslash do no harm and pass too. Any other command around a watcher is
+denied with the watcher's own short form.
 
 A task counts as open from its claim, before `init` writes state.json: only an ended or removed one does not.
 
@@ -36,7 +38,7 @@ expansion (`${${D}%/}`, `${$(cmd)%/}`) prompts too, also in the script of a `zsh
 
 It also denies a `sh -c` script (bash, zsh, dash, ksh) that holds a zsh flag or a quote inside a quoted `${...}` when the
 command names rm anywhere, even as text in a heredoc: Claude Code then prompts "This shell -c script runs rm and could
-not be checked", though nothing is removed (#319: a verifier's probe stopped a worker). The reason says to run the script
+not be checked", though nothing is removed (#319: a judge's probe stopped a worker). The reason says to run the script
 from a file, which does not prompt.
 
 It also denies running a shell variable that this same command set to several words:
@@ -55,6 +57,13 @@ It also denies a command that waits on standard input nobody feeds: `cat > f` or
 a bare `read`. The Bash tool's stdin never ends, so the command hangs until its timeout, moves to the background and
 stays there after the task is done (issue #285: a builder lost 2 minutes and the session never went idle).
 
+It also denies `tempo_run.py wait <ID> && ...`: that wait exits 0 while the run still goes on, so what follows would start
+without a result (#357).
+
+Of a command of the PowerShell tool only detached starts are checked, as read_powershell.py finds them: `Start-Process`
+without `-Wait`, `Start-Job`, `Start-ThreadJob`, `-AsJob`, a trailing `&`, `cmd /c start`, [Diagnostics.Process]::Start,
+a Win32_Process Create and run_in_background. The other rules are about POSIX shells.
+
 Outside TEMPO sessions it does nothing else. Any error in the hook lets the command through. When the store cannot be read,
 it also says that the guard is off, and why.
 """
@@ -62,6 +71,7 @@ import collections
 import json
 import os
 import re
+import shlex
 import sys
 
 if sys.platform == "win32":  # the console code page cannot carry every character a task or a hook holds
@@ -75,10 +85,24 @@ WORDS = re.compile(r"(^|[;&|(\s])(nohup|setsid|disown)(\s|;|$)")
 QUOTED = re.compile(r"'[^']*'|\"(?:\\.|[^\"\\])*\"")
 AMP = re.compile(r"(?<![&>|<])&(?![&>])")
 WATCH = re.compile(r"""[^;&|`$()<>\n]*(?:tempo_state\.py["']?\s+watch|tempo_ci\.py["']?\s+(?:watch|settle)|tempo_fleet\.py["']?\s+status|tempo_campaign\.py["']?\s+status)\s[^;&|`$()<>\n]*""")
+WATCHER = re.compile(r"""tempo_(?:(ci\.py["']?\s+watch)|ci\.py["']?\s+settle|state\.py["']?\s+watch|(?:fleet|campaign)\.py["']?\s+status\b[^;&|\n]*\s--(?:wait|watch))\b""")
+CD_FIRST = re.compile(r"""cd\s+(?:'[^'\n]*'|"[^"$`\\\n]*"|[^\s;&|`$()<>'"\\*?\[]+)\s*&&\s*""")
+
+
+def only_a_watch(command):
+    """The command is one TEMPO watcher and nothing else that runs."""
+    one = re.sub(r"\\\r?\n", " ", command.strip())
+    one = re.sub(r"\s+2>&1$", "", CD_FIRST.sub("", one, count=1) if CD_FIRST.match(one) else one)
+    return bool(WATCH.fullmatch(quoted_parens_hidden(one + " ")))
+
+
 # pkill, killall, and the same thing spelled with pgrep: kill $(pgrep ...), kill `pgrep ...`, pgrep ... | xargs kill
 # Only where a command starts (line start, after ; & | ( $( or a backtick, also behind sudo or xargs): a grep for
 # the word, a file name or a message that mentions it is not a kill.
 KILLS = re.compile(r"(^|[;&|(\n`])\s*(sudo\s+|xargs\s+(-\S+\s+)*)?(pkill|killall)(\s|$)|\bkill\b[^;&|]*(\$\(|`)\s*pgrep\b|\bpgrep\b[^;&]*\|\s*xargs\b[^;&|]*\bkill\b")
+
+# `tempo_run.py wait ID` exits 0 while the run still goes on, so nothing may follow it with &&.
+WAIT_THEN = re.compile(r"""tempo_run\.py["']?(?:\s+--task\s+\S+)*\s+wait\s(?:[^;&|\n]|>&[\d-]|&>|\|&?(?!\|))*&&""")
 
 
 def quoted_parens_hidden(command):
@@ -87,7 +111,32 @@ def quoted_parens_hidden(command):
     return QUOTED.sub(lambda m: m[0].replace("(", "_").replace(")", "_"), command)
 
 
+_NAME = r"\w\.(?:md|markdown|txt|rst|log)"
+NOTE_FILE = rf"""("[\w./~+@%${{}} -]*{_NAME}"|'[\w./~+@% -]*{_NAME}'|[\w./~+@%${{}}-]*{_NAME})"""
+NOTE = re.compile(rf"""(?:^|.*[;&]\s*)(?:cat\s*>>?\s*{NOTE_FILE}\s*<<-?\s*(['"])(\w+)\2|cat\s*<<-?\s*(['"])(\w+)\4\s*>>?\s*{NOTE_FILE}|tee\s+(?:-a\s+)?{NOTE_FILE}\s*<<-?\s*(['"])(\w+)\8(?:\s*>\s*/dev/null)?)\s*""")
+
+
+def _blank_notes(command):
+    """The command without the text that a line ending in one `cat` or `tee` writes to a note (.md, .txt, .rst, .log) from
+    a heredoc with a quoted delimiter: that text is no command. Any other body may be run and stays, and so does that of a
+    note which the same command names again."""
+    lines, k = command.split("\n"), 0
+    while k < len(lines):
+        m = NOTE.fullmatch(lines[k]) if lines[k].count("<<") == 1 else None
+        k += 1
+        end = next((i for i in range(k, len(lines)) if lines[i].strip() == (m[3] or m[5] or m[9])), None) if m else None
+        if end is None:
+            continue
+        bare = lambda x: re.sub(r"[{}\"']", "", x)  # noqa: E731 - `$F.txt` and "${F}.txt" are one name
+        name = os.path.basename(bare(m[1] or m[6] or m[7]))
+        if name not in bare("\n".join(lines[:k - 1] + lines[end + 1:])) and bare(lines[k - 1]).count(name) == 1:
+            lines[k:end] = [""] * (end - k)
+            k = end + 1
+    return "\n".join(lines)
+
+
 def detaches(command):
+    command = _blank_notes(command)
     if WORDS.search(command):
         return True
     bare = QUOTED.sub("''", command)
@@ -888,6 +937,73 @@ def _crashed(broke, part, error):
         broke.append((f"spawn guard's {part}" if part else "spawn guard", error))
 
 
+def _open_tasks(raw, broke, limit):
+    """(the folders of this session's open tasks, what to say when the store cannot be read, else None)."""
+    try:
+        sys.path.insert(0, SCRIPTS)
+        import tempo_state
+    except Exception as e:
+        _crashed(broke, "", e)
+        return [], None
+    try:
+        import tempo_procs
+        owner = tempo_procs.find_owner()
+        if not owner:
+            return [], None
+        with tempo_state.short_waits():
+            mine = tempo_state.hook_dirs(owner, raw, limit) or []
+            return [d for d in mine
+                    if tempo_procs.task_status(d, stored=True)[0] not in tempo_procs.ENDED | {"GONE"}], None
+    except tempo_state.StoreError as e:
+        return [], tempo_state.hook_off(e)
+    except Exception as e:
+        _crashed(broke, "", e)
+        return [], None
+
+
+def _task_arg(open_tasks):
+    return open_tasks[-1] if len(open_tasks) == 1 else "<task folder: " + " | ".join(open_tasks) + ">"
+
+
+def _powershell_start(command, bg):
+    """How a command of the PowerShell tool starts a process that outlives it, or None. A TEMPO script that starts or runs
+    things, and TEMPO_ALLOW_DETACH=1 (`$env:TEMPO_ALLOW_DETACH=1;` or a comment), let it through as in Bash."""
+    sys.path.insert(0, HERE)
+    import read_powershell
+    found = read_powershell.Reading(command)
+    starts = found.starts + ["a detached start in a shell -c"] * any(map(detaches, found.scripts))
+    if not (starts or bg) or re.search(r"tempo_procs\.py|tempo_run\.py|TEMPO_ALLOW_DETACH\s*=\s*['\"]?1", command):
+        return None
+    if starts:
+        return " and ".join(dict.fromkeys(starts))
+    words = found.alone()
+    return None if words and only_a_watch(shlex.join(words)) else "run_in_background"
+
+
+def _powershell(command, bg, raw, broke, limit):
+    """check() for a command of the PowerShell tool."""
+    try:
+        how = _powershell_start(command, bg)
+    except Exception as e:
+        _crashed(broke, "", e)
+        return None
+    if not how:
+        return None
+    open_tasks, off = _open_tasks(raw, broke, limit)
+    if not open_tasks:
+        return off
+    procs, task = f"{SCRIPTS}/tempo_procs.py", _task_arg(open_tasks)
+    return _deny(
+        f"TEMPO guard: this session runs a TEMPO task, and a process started with {how} can outlive the agent and the "
+        "session (leftover emulators and servers filled a machine's memory). For a command that ends, run it directly, or "
+        "with `Start-Process -Wait`; for a test or build use the run script <run>. For a server, emulator, watcher or "
+        f"container that must keep running: python3 {procs} start --task {task} --label <short name> "
+        "[--ready '<log line regex>'] -- '<command, in bash syntax>'  and stop it when done with: "
+        f"python3 {procs} stop --task {task} --label <short name>. A TEMPO watcher (such as `tempo_ci.py watch`) passes with "
+        "run_in_background when it is the whole command. Only if Jorge asked for this process outside the task, put "
+        "`$env:TEMPO_ALLOW_DETACH=1;` in front of the command. Do not ask the user.")
+
+
 def check(raw, broke=None, limit=None):
     """What the guard says of the hook's input `raw`: the object to print, or None. `broke`: a list that gets each part
     that crashed. `limit`: the seconds a run again on a fixed Python gets. tempo_state.Reran goes through: that run
@@ -897,8 +1013,11 @@ def check(raw, broke=None, limit=None):
         ti = data.get("tool_input") or {}
         command = ti.get("command") or ""
         bg = bool(ti.get("run_in_background"))
+        powershell = data.get("tool_name") == "PowerShell"
     except Exception:
         return None
+    if powershell:
+        return _powershell(command, bg, raw, broke, limit)
     try:  # fails open on its own: an error here must not switch off the guards below
         var = var_command(command)
     except Exception as e:
@@ -929,7 +1048,8 @@ def check(raw, broke=None, limit=None):
         except Exception as e:
             _crashed(broke, "standard-input check", e)
             waits = None
-        if not kills and not rm and not cdglob and not var and not waits and not flag and not script:
+        chained = bool(WAIT_THEN.search(command))
+        if not kills and not rm and not cdglob and not var and not waits and not flag and not script and not chained:
             if not (bg or detaches(command)):
                 return None
             if re.search(r"tempo_procs\.py|tempo_run\.py|TEMPO_ALLOW_DETACH=1", command):
@@ -938,31 +1058,16 @@ def check(raw, broke=None, limit=None):
             # fleet and campaign watchers (`tempo_fleet.py` or `tempo_campaign.py status --wait`/`--watch`) run as
             # background Bash commands; only when one is the whole command. Their supervisors are spawned by the
             # scripts, not by a Bash command.
-            if bg and not detaches(command) and WATCH.fullmatch(quoted_parens_hidden(command.strip())):
+            if bg and not detaches(command) and only_a_watch(command):
                 return None
-        sys.path.insert(0, SCRIPTS)
-        import tempo_state
     except Exception as e:
         _crashed(broke, "", e)
         return None
-    try:
-        import tempo_procs
-        owner = tempo_procs.find_owner()
-        if not owner:
-            return None
-        with tempo_state.short_waits():
-            mine = tempo_state.hook_dirs(owner, raw, limit) or []
-            open_tasks = [d for d in mine
-                          if tempo_procs.task_status(d, stored=True)[0] not in tempo_procs.ENDED | {"GONE"}]
-        if not open_tasks:
-            return None
-    except tempo_state.StoreError as e:
-        return tempo_state.hook_off(e)
-    except Exception as e:
-        _crashed(broke, "", e)
-        return None
+    open_tasks, off = _open_tasks(raw, broke, limit)
+    if not open_tasks:
+        return off
     procs = f"{SCRIPTS}/tempo_procs.py"
-    task = open_tasks[-1] if len(open_tasks) == 1 else "<task folder: " + " | ".join(open_tasks) + ">"
+    task = _task_arg(open_tasks)
     if cdglob:
         return _deny(f"TEMPO guard: `{cdglob}` removes a glob after a cd. Claude Code cannot follow the cd, so it stops "
                      "`cd ... && rm -rf <glob>` with a \"Dangerous rm operation\" permission prompt even under bypassPermissions, "
@@ -992,6 +1097,10 @@ def check(raw, broke=None, limit=None):
         return _deny(f"TEMPO guard: `{waits}` waits on standard input and nothing feeds it, so the command would hang until its "
                      "timeout and stay behind as a background shell after the task ends. Feed it (a heredoc, a pipe or < file), "
                      "write an empty file with `: > file`, or drop it if it is a leftover. Do not ask the user.")
+    if chained:
+        return _deny("TEMPO guard: `tempo_run.py wait <ID>` exits 0 while the run still goes on, so what follows `&&` would start "
+                     "without a result. Run the wait alone, again while it prints RUNNING, and read the EXIT in its RUN line; "
+                     "then run the next command in a call of its own. Do not ask the user.")
     if kills:
         return {"hookSpecificOutput": {
             "hookEventName": "PreToolUse",
@@ -1006,6 +1115,14 @@ def check(raw, broke=None, limit=None):
                 "Do not ask the user."
             ),
         }}
+    watcher = WATCHER.search(command)
+    if watcher:
+        short = (f"python3 {SCRIPTS}/tempo_ci.py watch --task {task}" if watcher.group(1)
+                 else "python3 <the script's path> with its arguments")
+        return _deny("TEMPO guard: a TEMPO watcher passes only when it is the whole command: no variable, pipe, redirect or "
+                     "second command, and with the Bash tool's run_in_background. Run exactly this, paths written out: "
+                     f"`{short}`" + (" (with several open PRs, add `--pr <url>`; it finds every file and setting itself)"
+                                      if watcher.group(1) else "") + ". Do not ask the user.")
     how = "run_in_background" if bg else "nohup, setsid, disown or a trailing &"
     return {"hookSpecificOutput": {
         "hookEventName": "PreToolUse",

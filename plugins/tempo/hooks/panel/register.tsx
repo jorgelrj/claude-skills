@@ -3,8 +3,8 @@
 // person (turn.complete), and a read-only `tasks` tool for the model.
 //
 // It reads only: `tempo_dash.py list --json --lite` and `tempo_dash.py campaigns --json` every 20 s (or the dashboard's
-// /api/tasks and /api/campaigns when one runs), and `tempo_dash.py prs --json` while its PRs view is on screen (the one read that asks GitHub, cached 120 s by the
-// script). Its actions only fill the prompt box or copy a path; nothing runs until the person sends it. They fill it only
+// /api/tasks and /api/campaigns when one runs), `tempo_dash.py prs --json` while its PRs view is on screen, and `tempo_dash.py waiting --json` every 120 s while a PR
+// waits on the person (the two reads that ask GitHub, cached 120 s by the script). Its actions only fill the prompt box or copy a path; nothing runs until the person sends it. They fill it only
 // for a task whose .tempo/ is in the session's folder (a workspace child: its parent's); else the pane says where to run it.
 // It does nothing in a session no person sits at (`claude -p`, a fleet worker), and stays quiet when the tempo
 // scripts are missing (it registers no tool then). /tempo:panel is commands/panel.md, answered here (see command.run).
@@ -62,6 +62,7 @@ const TITLE = 'TEMPO'
 const TICK_MS = 20_000
 const PRS_MS = 180_000
 const FRESH_MS = 1_500
+const WAITS_MS = 120_000
 
 const tasksAtom = atom({ plugin: 'tempo', key: 'tasks' } as const, [], { shape: 'tasks-2' })
 const metaAtom = atom(
@@ -87,7 +88,7 @@ const campaignsAtom = atom(
 type Shell = EngineInterface
 
 // Module state: a reload starts it over, which only means the next read is a first read again (no notification).
-const run = { isOn: false, isBusy: false, isPrsBusy: false, prsSeenAt: 0, script: '' }
+const run = { isOn: false, isBusy: false, isPrsBusy: false, prsSeenAt: 0, waitsAt: 0, script: '' }
 let prev: Record<string, Seen> | null = null
 let prevNeeds: Set<string> | null = null
 // What waits on the person, of the last good read; and the failed read that was already said under an answer.
@@ -223,6 +224,11 @@ async function refresh($: Shell) {
     }
     prev = seenOf(tasks)
     waits = toWaits(body)
+    // A PR on the list may have merged since: `waiting` asks GitHub (cached 120 s) and the next read has its answer.
+    if (waits?.hasPr && now * 1000 - run.waitsAt >= WAITS_MS) {
+      run.waitsAt = now * 1000
+      void python($, ['waiting', '--json']).catch(() => undefined)
+    }
     await update($, tasksAtom, () => tasks)
     await update($, metaAtom, () => ({ at: now, error: '', isMissing: false, source, here }))
     $.ui.status(statusText(tasks))

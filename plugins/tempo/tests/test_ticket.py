@@ -20,6 +20,8 @@ SCRIPTS = PLUGIN / "skills" / "orchestrator" / "scripts"
 sys.path.insert(0, str(SCRIPTS))
 import tempo_procs  # noqa: E402
 import tempo_state  # noqa: E402
+
+import _skill
 CHECK = PLUGIN / "skills" / "document-standard" / "scripts" / "check_doc.py"
 
 
@@ -62,6 +64,16 @@ class Ledger(Base):
         self.tk("init", "--title", "Empty")
         r = subprocess.run([sys.executable, str(CHECK), str(self.root / "tickets" / "AV-1" / "ledger.md")], capture_output=True, text=True)
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+
+    def test_the_closing_line_says_whether_the_whole_ticket_is_finished(self):
+        self.ledger()  # its L-04 is ELSEWHERE: owned by someone else is left, not finished
+        for n in (1, 2, 3):
+            self.tk("set", f"L-0{n}", "--state", "DONE")
+        self.assertEqual(self.tk("show", "--summary"), "Ticket AV-1: not finished, 2 of 5 left: L-04 billing api v2 (ELSEWHERE); "
+                                                       "L-05 comment the release version\n")
+        for n in (4, 5):
+            self.tk("set", f"L-0{n}", "--state", "DONE")
+        self.assertEqual(self.tk("show", "--summary"), "Ticket AV-1: finished\n")
 
     def test_show_says_what_is_left_with_owners(self):
         self.ledger()
@@ -236,7 +248,7 @@ class LedgerTrigger(unittest.TestCase):
     """Orchestrator 1.6.4.1 builds a ledger for any ticket with child cards, not only child stories (#193)."""
 
     def rule(self):
-        text = (PLUGIN / "skills" / "orchestrator" / "SKILL.md").read_text(encoding="utf-8")
+        text = _skill.orchestrator()
         line = next(l for l in text.splitlines() if "1.6.4.1 Build it once" in l)
         return line
 
@@ -252,19 +264,19 @@ class LedgerTrigger(unittest.TestCase):
 
     def test_a_child_already_done_starts_done_and_is_never_moved_back(self):
         self.assertIn("one already done or closed `--state DONE`", self.rule())
-        text = (PLUGIN / "skills" / "orchestrator" / "SKILL.md").read_text(encoding="utf-8")
+        text = _skill.orchestrator()
         sync = next(l for l in text.splitlines() if "1.10.2.2 Cards." in l)
         self.assertIn("a child that was done before the task started is never moved back", sync)
 
     def test_a_task_on_a_child_card_uses_its_parents_ledger(self):
-        text = (PLUGIN / "skills" / "orchestrator" / "SKILL.md").read_text(encoding="utf-8")
+        text = _skill.orchestrator()
         rule = next(l for l in text.splitlines() if "1.6.4.5 A task on a child card" in l)
         self.assertIn("`<ticket> show .tempo <PARENT>` finds a ledger", rule)
         self.assertIn("`<ticket> cards .tempo <PARENT> --event <event> --card <KEY>`", rule)
 
     def test_the_parents_ledger_comes_before_the_second_task_trigger(self):
         self.assertIn("this is a second task on the key (1.6.0) whose parent has no ledger (1.6.4.5)", self.rule())
-        text = (PLUGIN / "skills" / "orchestrator" / "SKILL.md").read_text(encoding="utf-8")
+        text = _skill.orchestrator()
         rule = next(l for l in text.splitlines() if "1.6.4.5 A task on a child card" in l)
         self.assertIn("this rule comes before 1.6.4.1", rule)
         self.assertIn("IF `<KEY>` has a ledger too", rule)
@@ -339,7 +351,7 @@ class SubTaskCardsRule(unittest.TestCase):
     """The orchestrator text that drives the moves above (#196)."""
 
     def line(self, start):
-        text = (PLUGIN / "skills" / "orchestrator" / "SKILL.md").read_text(encoding="utf-8")
+        text = _skill.orchestrator()
         return next(l for l in text.splitlines() if start in l)
 
     def test_a_split_parent_sets_each_sub_task_item_from_its_slices_at_ship(self):

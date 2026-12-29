@@ -43,6 +43,18 @@ Inputs: spec.md, integration.md · Issued by: qa
 """
 
 
+class Critical(unittest.TestCase):
+    def test_an_open_escalation_needs_a_plain_critical_line(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            p = Path(tmp) / "esc-1.md"
+            for line, answer, ok in (("Critical: NO", "NIL", True), ("Critical: DATA: rows", "NIL", True), ("", "NIL", False), ("Critical: data", "NIL", False),
+                                     ("**Critical:** DATA", "NIL", False), ("Critical: NO | DATA", "NIL", False), ("", "(a), 2026-01-01", True)):
+                p.write_text(f"# Escalation: T-1 / ESC-1\n\n## 1 Question\nq\n\n## 2 Kind\nASK\n{line}\n\n## 3 Context\n- x\n\n## 4 Options\n- (a) x\n\n"
+                             f"## 5 Recommendation\na, because x.\n\n## 6 Answer\n{answer}\n", encoding="utf-8")
+                findings, _ = check_doc.check_file(str(p), check_doc.load_templates())
+                self.assertEqual(not findings, ok, (line, findings))
+
+
 class QaRules(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
@@ -244,7 +256,7 @@ class DoneWhenRules(unittest.TestCase):
 
 FINDINGS = """\
 # Findings: T-1 / R1
-Inputs: review/raw-correctness-r1.md · Issued by: verifier
+Inputs: review/raw-correctness-r1.md · Issued by: tempo_findings.py
 Severity: as in the Raw Findings template.
 
 ## 1 Scope
@@ -483,6 +495,15 @@ class RawFindingsRules(unittest.TestCase):
         self.assertEqual(check_text(text), [])
         self.assertEqual(check_text(RAW_NEW.format(reading=self.READ, aside="- NIL")), [])
 
+    def test_an_evidence_line_may_hold_only_a_fence(self):
+        raw = ("# Raw Findings: T-1 / SPEC / R1\nInputs: integration.md, spec.md · Issued by: reviewer\n\n## 1 Scope\n- Lens: SECURITY\n- Diff: a..b\n- Depth: STANDARD. Kind: FULL\n- Reading: NIL\n\n"
+               "## 2 Candidate findings\n### C-1: MEDIUM · `README.md:3`\n- Problem: the flag is gone\n- Introduced: NIL\n- Area: README.md\n- Fix kind: LOCAL\n- Failure scenario: a reader runs the old flag and it fails\n"
+               "- Blocking: no. Breaks: NIL. Can't wait: NIL\n- Evidence:\n{quote}- Fix direction: drop it\n\n## 3 Checked and clean\n- all\n\n## 4 Set aside\n- NIL\n")
+        for quote in ("```\n## Usage\nrun --old\n```\n", "  ```\n  ## Usage\n  ```\n"):
+            self.assertEqual(check_text(raw.format(quote=quote)), [])
+        for quote in ("", "```\n\n```\n"):
+            self.assertTrue(any("needs a '- Evidence:'" in x for x in check_text(raw.format(quote=quote))), quote)
+
     def test_the_spec_lens_needs_its_reading(self):
         f = check_text(RAW_NEW.format(reading="- Reading: NIL", aside="- NIL"))
         self.assertTrue(any("READING" in x and "fill the Reading line" in x for x in f), f)
@@ -522,7 +543,7 @@ class AssumptionRules(unittest.TestCase):
         self.assertTrue(any("ASSUMPTION" in x for x in f), f)
 
     def test_spec_and_pr_summary_assumptions(self):
-        spec = check_doc.PLACEHOLDER_RE.sub("x", (Path(check_doc.TEMPLATE_DIR) / "spec.md").read_text(encoding="utf-8"))
+        spec = check_doc.PLACEHOLDER_RE.sub("x", (Path(check_doc.TEMPLATE_DIR) / "spec.md").read_text(encoding="utf-8")).replace("Critical: x", "Critical: NO")
         self.assertEqual(check_text(spec), [])
         bad = spec.replace("- Assumption: x", "- Assumption: active members -- instead of all of them")
         self.assertTrue(any("ASSUMPTION" in x for x in check_text(bad)))
@@ -533,7 +554,7 @@ class AssumptionRules(unittest.TestCase):
 
     def test_a_costly_reading_taken_without_words(self):
         # orchestrator 4.5.1 COSTLY: a bare resume turns the COSTLY D-n into a tagged three-part assumption.
-        spec = check_doc.PLACEHOLDER_RE.sub("x", (Path(check_doc.TEMPLATE_DIR) / "spec.md").read_text(encoding="utf-8"))
+        spec = check_doc.PLACEHOLDER_RE.sub("x", (Path(check_doc.TEMPLATE_DIR) / "spec.md").read_text(encoding="utf-8")).replace("Critical: x", "Critical: NO")
         taken = spec.replace("- Assumption: x", "- Assumption: admins only export — instead of every member — if wrong: "
                                                 "AC-3 and the role check change. (COSTLY ACCESS, taken without words)")
         self.assertEqual(check_text(taken), [])
@@ -642,12 +663,12 @@ class NotBuiltRules(unittest.TestCase):
 class CostlyRules(unittest.TestCase):
     """COSTLY: on a D-n or Q-n question with a recommendation, one of three classes, at most 3 per document."""
 
-    OK = ("- D-{n}: Who may export? Options: (a) admins (b) every member. Recommended: a, because the role table says so. "
+    OK = ("- D-{n}: Who may export? Options: (a) admins (b) every member. Recommended: a, because the role table says so. Critical: NO. "
           "COSTLY: ACCESS: two readings, no source decides, and a wrong one exposes member data.")
 
     def spec(self, lines):
         text = check_doc.PLACEHOLDER_RE.sub("x", (Path(check_doc.TEMPLATE_DIR) / "spec.md").read_text(encoding="utf-8"))
-        return text.replace("- D-1: x Options: (a) x (b) x. Recommended: x, because x. x", "\n".join(lines))
+        return text.replace("- D-1: x Options: (a) x (b) x. Recommended: x, because x. Critical: x. x", "\n".join(lines))
 
     def test_a_well_formed_marker_passes(self):
         self.assertEqual(check_text(self.spec([self.OK.format(n=1)])), [])
@@ -659,6 +680,14 @@ class CostlyRules(unittest.TestCase):
             with self.subTest(line=bad):
                 f = check_text(self.spec([bad]))
                 self.assertTrue(any("COSTLY" in x for x in f), f)
+
+    def test_each_decision_says_whether_it_is_critical(self):
+        ok = "- D-1: Which? Options: (a) x (b) y. Recommended: a, because z. Critical: NO."
+        self.assertEqual(check_text(self.spec([ok])), [])
+        for bad in ("", " Critical: maybe.", " Critical: NO | DATA."):
+            f = check_text(self.spec([ok.replace(" Critical: NO.", bad), ok.replace("D-1", "D-2")]))
+            self.assertEqual([("CRITICAL" in x, "D-1" in x) for x in f], [(True, True)], (bad, f))
+        self.assertEqual(check_text(self.spec(["- D-1: Which?", "  - (a) x", "  - (b) y", "  Recommended: a, because z. Critical: DATA."])), [])
 
     def test_at_most_three(self):
         self.assertEqual(check_text(self.spec([self.OK.format(n=k) for k in (1, 2, 3)])), [])
@@ -808,6 +837,26 @@ class StandaloneQa(unittest.TestCase):
         text = QA.format(line=line, result="FAIL").replace("## 5 Failures returned to build\n- NIL",
                                                            "## 5 Failures returned to build\n- AC-1 to WO-01: 500")
         self.assertEqual(self.check("qa-r1.md", text), [])
+
+
+class WorkOrderRules(unittest.TestCase):
+    def rules(self, *lines):
+        with tempfile.TemporaryDirectory() as tmp:
+            p = Path(tmp) / "wo-01.md"
+            p.write_text("# Work Order: T-1 / WO-01\n\n## 5 Verification\n" + "\n".join(lines) + "\n\n## 6 Stop conditions\n- x\n", encoding="utf-8")
+            return [x.split(": ", 1)[1] for x in check_doc.check_file(str(p), check_doc.load_templates())[0] if ": RUNNABLE: " in x]
+
+    def test_every_verification_line_is_one_command_that_runs_as_written(self):
+        self.assertEqual(self.rules("- `cd app && flutter test test/a_test.dart` passes.", "- SLOW `pytest tests/test_a.py -k slow` passes.",
+                                    "- `npm run typecheck` passes.", "- `! grep -n 'old words' README.md`", "- CI: test/web_test.dart (the page)",
+                                    "- LIVE AC-1: `curl` the export", "- NIL"), [])
+        self.assertEqual(self.rules("NIL"), [])
+        for line, says in (("- run the tests", "one runnable command"), ("- `a` and `b` pass.", "one runnable command"),
+                           ("- `flutter test {tests}` passes.", "placeholder {tests}"), ("- `echo 'a` passes.", "cannot read it"),
+                           ("- `npm test` passes.", "no test file"), ("- `cd app && flutter test test/` passes.", "the whole folder test/")):
+            got = self.rules(line)
+            self.assertEqual(len(got), 1, line)
+            self.assertIn(says, got[0])
 
 
 if __name__ == "__main__":

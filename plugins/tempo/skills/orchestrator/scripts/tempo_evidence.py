@@ -19,7 +19,7 @@ Usage: tempo_evidence.py <command> --repo DIR ...
                     branch names the comment: --task-branch, else the task's `task_branch`; in a joint
                     report it also picks the repo's own §1 line. --head is the pushed head: when it is not the QA
                     head, the two must have the same tree (FOLD), else ERROR; but <task>/stamp-moves.txt (one
-                    `<FROM> <HEAD>` line per stamp-only update or doc-only move before one, 3.12.1) may lead from the QA head to it, and
+                    `<FROM> <HEAD>` line per base update QA did not repeat, or doc-only move before one: `tempo_base.py carry`, 3.12.1) may lead from the QA head to it, and
                     the footer then says the pushed head was not retested. --doc-only-move accepts another
                     tree: the orchestrator passes it only after `tempo_config.py bars` printed BARS: NONE for every
                     path changed since the QA head (3.12), and the comment's footer says only docs changed after QA.
@@ -121,7 +121,7 @@ LABELS_EN = {
     "regression": "Regression",
     "cut": "cut at GitHub's comment size",
     "doc_only_move": "Only docs changed after QA: the pushed {pushed} differs from {head} in docs alone.",
-    "stamp_only_move": "The branch was updated onto its base after QA with a conflict only in the docs stamp: "
+    "stamp_only_move": "The branch was updated onto its base after QA, and the update touched no criterion: "
                        "the pushed {pushed} was not retested; QA checked {head}.",
 }
 
@@ -195,8 +195,12 @@ class Fail(Exception):
 
 def sections(text):
     """{number: [bullet, ...]} with continuation lines joined to their bullet."""
-    out, cur = {}, None
-    for line in text.splitlines():
+    out, cur, lines = {}, None, text.splitlines()
+    for line, quoted in zip(lines, tempo_state.quoted(lines)):
+        if quoted:  # a heading or a list inside a ``` fence is quoted text
+            if cur:
+                cur[-1] += " " + line.strip()
+            continue
         m = re.match(r"^##\s+(\d+)\b", line)
         if m:
             cur = out.setdefault(int(m.group(1)), [])
@@ -380,18 +384,23 @@ def git_tree(repo, rev):
     return r.stdout.strip() if r.returncode == 0 else ""
 
 
-def stamp_moved(repo, record, qa_tree, head_tree):
-    """True when the stamp-only updates in record (one `<FROM> <HEAD>` per line) lead from qa_tree to head_tree: each
-    step's FROM has the tree reached so far, which then becomes its HEAD's."""
+def trail(repo, record, qa_head):
+    """[(commit, tree)] that the last QA PASS covers, from its own head on: each line of record (`<FROM> <HEAD>`, a base
+    update QA did not repeat) whose FROM has the tree reached so far adds its HEAD."""
+    out = [(qa_head, git_tree(repo, qa_head))]
     try:
-        lines = record.read_text(encoding="utf-8").splitlines()
+        lines = Path(record).read_text(encoding="utf-8").splitlines()
     except (OSError, ValueError):
-        return False
-    tree = qa_tree
+        return out
     for words in map(str.split, lines):
-        if len(words) == 2 and tree and tree != head_tree and git_tree(repo, words[0]) == tree:
-            tree = git_tree(repo, words[1])
-    return bool(tree) and tree == head_tree
+        if len(words) == 2 and out[-1][1] and git_tree(repo, words[0]) == out[-1][1] and (tree := git_tree(repo, words[1])):
+            out.append((words[1], tree))
+    return out
+
+
+def stamp_moved(repo, record, qa_head, head_tree):
+    """Whether those updates lead from the QA head to head_tree."""
+    return bool(head_tree) and any(tree == head_tree for _, tree in trail(repo, record, qa_head))
 
 
 def task_branch(args):
@@ -454,7 +463,7 @@ def render(args):
             pushed = args.head
         elif args.doc_only_move and qa_tree and head_tree:
             footer = labels["doc_only_move"].format(pushed=f"`{args.head[:10]}`", head=f"`{rep['head'][:10]}`")
-        elif stamp_moved(args.repo, Path(args.task) / "stamp-moves.txt", qa_tree, head_tree):
+        elif stamp_moved(args.repo, Path(args.task) / "stamp-moves.txt", rep["head"], head_tree):
             footer = labels["stamp_only_move"].format(pushed=f"`{args.head[:10]}`", head=f"`{rep['head'][:10]}`")
         else:
             raise Fail(f"QA checked {rep['head'][:10]}, the pushed head is {args.head[:10]} with another tree: QA again first")

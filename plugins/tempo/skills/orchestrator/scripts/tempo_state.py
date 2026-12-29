@@ -20,12 +20,16 @@ Usage: tempo_state.py <command> <task-dir> [args]
   init      <dir> --task ID --flow FEATURE|BUG|WORKSPACE|QA|INV --title T --base-branch B --base-commit H
             [--task-branch NAME] [--mode FULL|PLAN-ONLY] [--parent DIR] [--review-limit N] [--qa-limit N]
             [--review-extensions N] [--autopilot] [--ci-limit N] [--explain]
-            [--pr-base B] [--draft] [--from ID]
+            [--pr-base B] [--below COMMIT:BRANCH:URL]... [--draft] [--from ID] [--fast [--keep-lane]]
                                                  (--pr-base: this run's PR base (`--base`, orchestrator 1.0.5), shown
                                                   by `show` in §1; unset, SHIP uses the config's pr.base. --draft: the
                                                   PR opens as a draft and the task never enters CI-WAIT (1.0.6); refused on
                                                   a WORKSPACE flow or with --parent.
+                                                  --below: unmerged work the task builds on, shown in §1 as
+                                                  `Builds on:`; the options tempo_base.py pick prints (1.0.9).
                                                   --from: the investigation task this one builds on (1.0.8).
+                                                  --fast: the task runs the fast lane (1.0.10), one repo, never a
+                                                  child task or plan-only; --keep-lane: Jorge set lane S himself.
                                                   Flow QA (/tempo:qa) starts at stage QA and flow INV
                                                   (/tempo:investigate) at INVESTIGATE; each moves only to DONE:
                                                   they report and never build, orchestrator 12 and 13.
@@ -34,7 +38,11 @@ Usage: tempo_state.py <command> <task-dir> [args]
   set       <dir> [--lane L] [--stage S] [--status S] [--next TEXT] [--mode M] [--title T]
             [--task-branch B] [--base-commit H] [--pr URL] [--review-limit N] [--review-extensions N] [--ci-limit N]
             [--autopilot on|off] [--critical on|off [--gate ANSWER]] [--pattern on|off] [--review-hold off]
-            [--draft on|off] [--from ID]
+            [--draft on|off] [--from ID] [--fast on|off]
+            [--linked on|off]                    (tempo_base.py link sets it: the PR is in one GitHub stack with those below)
+            [--base-branch B] [--pr-base B] [--below COMMIT:BRANCH:URL]...
+                                                 (the options tempo_base.py below prints once the work under the task
+                                                  moved; an empty --pr-base or --below clears it)
             [--explain on|off]                   (on while --explain waits for Jorge's answer: a FULL task cannot
                                                   enter BUILD or a later stage until it is off, orchestrator 3.6.1)
                                                  (DONE clears the agents still listed in flight, and the next
@@ -52,8 +60,13 @@ Usage: tempo_state.py <command> <task-dir> [args]
             (--stage QA, and `log --to QA`, are refused while a review lens the task owes never ran in a FULL round, or
              code of the task branch changed after the newest reviewed head: `reviews` without the order checks. An
              accept of that head (`decide --accept-audit 6`) lets it through. Not on flow QA or a workspace parent)
+            (--fast off after TRIAGE needs lane M or L, in the same command or before. --stage QA and SHIP, and `log --to`
+             them, are refused while a task of the fast lane breaks one of its limits, see tempo_lane.py, unless
+             --keep-lane was given. Orchestrator 3.1.1)
             (--base-commit is refused on flow INV, whose answers hold at the commit it was read at, orchestrator
              13.3; --draft on is refused on a WORKSPACE flow or a task with a parent, orchestrator 1.0.6)
+            (DONE with a PR still OPEN prints `ONTO: /tempo:feature --onto <task> <change>`, the line the final message
+             gives for a later change: nothing watches the PR from there on)
   drop      <dir> --why T [--evidence E]... [--guard G]... [--child DIR]... [--by sweep|jorge] [--expect STATUS]
                                                  (ends the task as DROPPED, keeping its stage: the drop record `dropped`
                                                   in the state, the wait and next action cleared, OPEN follow-ups
@@ -71,6 +84,11 @@ Usage: tempo_state.py <command> <task-dir> [args]
                                                   and `pr` stays its URL. `add` is an upsert by URL; `merged` and
                                                   `closed` record what CI-WAIT saw and print each follow-up that became
                                                   ready. `list` prints one `PR:` line each. Orchestrator 3.12.3)
+  pr        <dir> watches [all] | quiet URL --data JSON
+                                                 (for tempo_ci.py --task, as JSON: `prs`, the OPEN ones, or `all`, with their checkout
+                                                  and CI files, and `config`, how to run tempo_config.py;
+                                                  `quiet` records what a green and quiet PR showed: at,
+                                                  head, notes, base_red)
   pr        <dir> refresh                        (one `gh pr view` per PR not recorded MERGED or CLOSED, plus `gh pr
                                                   checks` for each OPEN one (tempo_ci.py snapshot): records MERGED
                                                   or CLOSED when GitHub says so. Prints
@@ -94,16 +112,21 @@ Usage: tempo_state.py <command> <task-dir> [args]
                                                   its exit. It exits without a word once the task has ended or the Claude
                                                   process that started it is gone. Never stops anything)
   decide    <dir> KIND --question Q --choice C --why W [--from FILE] [--not-a-source WHY]
-            [--instead-of OTHER --if-wrong COST]
+            [--instead-of OTHER --if-wrong COST] [--session-pick]
                                                  (record a decision autopilot accepted; writes decisions.md.
-                                                  Refuses the stop kinds of orchestrator 4.5.1, LOOP-LIMIT when
-                                                  the last log is a QA FAIL at the limit, a second FIX-CHAIN,
-                                                  a NEEDS-JORGE question, a blank --choice or --why, a COSTLY
+                                                  With --from an esc-N.md, spec.md or plan.md, tempo_asks.py
+                                                  critical judges that file, and only the critical list is
+                                                  refused, and a --choice that is not the recommended
+                                                  option. Without one it refuses the kinds that need an esc file,
+                                                  LOOP-LIMIT when the last log is a QA FAIL at the limit, a second
+                                                  FIX-CHAIN and a COSTLY
                                                   decision (kind COSTLY, the word in the question or choice, or
                                                   a D-n the --from file marks COSTLY, for a GATE-SPEC or
                                                   GATE-PLAN any COSTLY D-n in spec.md or plan.md, an esc file of kind
-                                                  COSTLY), and a question that reads like a missing source unless
-                                                  --not-a-source. --instead-of and --if-wrong come together: the
+                                                  COSTLY). Always refused: a NEEDS-JORGE question, a blank --choice
+                                                  or --why, and a question that reads like a missing source unless
+                                                  --not-a-source. --session-pick: the answer came from the session
+                                                  that runs the campaign or batch, not from Jorge. --instead-of and --if-wrong come together: the
                                                   reading not taken and what changes if the choice is wrong)
   decide    <dir> --supersede D-n --gate ANSWER  (an AUDIT found D-n should have stopped, and Jorge answered that
                                                   stop, or accepted the decision as it is (AUDIT (b)): mark D-n
@@ -125,10 +148,12 @@ Usage: tempo_state.py <command> <task-dir> [args]
                                                   limits.order_check says so); refused on a workspace task, parent
                                                   or child. Then writes the D-n and an A-n that names it)
   reviews   <dir> --head H [--repo R] [--order-check] [--record] [--accepts DIR ...]
-                                                 (the review audit, verifier AUDIT check 6: whether every review
+                                                 (the review audit, tempo_audit.py check 6: whether every review
                                                   lens the task owes ran, and whether the newest reviewed head
                                                   covers H. Owed lenses come from the lane, pattern, Critical and
-                                                  slice flags as they are now (review-rules §2, 2.2): only a FULL
+                                                  slice flags as they are now (review-rules §2, 2.2), and security
+                                                  from tempo_sensitive.py on the diff (a task whose state has
+                                                  flow_rules 2): only a FULL
                                                   round with every owed lens clears a debt; NARROW, ci and qa
                                                   rounds owe their own lenses and clear nothing. A lens ran when
                                                   review/<lens>-<round>.md exists and an `agent start` wrote it
@@ -136,8 +161,8 @@ Usage: tempo_state.py <command> <task-dir> [args]
                                                   knew: `agent start|done` and `reviews --record` keep each id the
                                                   metadata names in `agents_seen`, so a review outlives
                                                   Claude Code's cleanup of old sessions.
-                                                  --order-check: M and L tasks that are not pattern tasks also owe
-                                                  review/order-NN.md per order. Prints MISSING: and UNREVIEWED:
+                                                  --order-check: each order marked `wo WO-NN --check owed` also
+                                                  owes review/order-NN.md. Prints MISSING: and UNREVIEWED:
                                                   lines, a `RESOLUTION: BOOKKEEPING|ADDS-ONLY|REWRITES <path> | why`
                                                   line per unreviewed file (its change against the reviewed head:
                                                   ADDS-ONLY keeps every reviewed line, byte for byte and in order,
@@ -180,7 +205,8 @@ Usage: tempo_state.py <command> <task-dir> [args]
                                                    A plain review bump while the round it counted (or took held) has
                                                    not started (no reviewer `agent start`, no review/*-rN.md, no
                                                    findings-rN.md) reuses it: prints REUSED, exits 0, counts nothing.
-                                                   ci counts CI-WAIT fix rounds; past --ci-limit it exits 1 and keeps the count: raise CI-STUCK)
+                                                   ci counts CI-WAIT fix rounds; past --ci-limit it exits 1 and keeps the count: raise CI-STUCK.
+                                                   A DONE task set RUNNING again starts at no rounds used; the numbers go on)
   overlap   <dir> --head H                       (the integrate of H is still running and its review starts beside it,
                                                   orchestrator 3.9.1. Until INTEGRATE is logged PASS with a report whose
                                                   TREE lines all name H (never an integration-docs-* one), `log` of REVIEW,
@@ -190,7 +216,7 @@ Usage: tempo_state.py <command> <task-dir> [args]
                                                   voids what ran on H: the review and QA files written since move to
                                                   void/<H>/ and the review count is given back. Another head voids
                                                   the open one first; the same head again changes nothing)
-  wo        <dir> WO-NN [--worktree P] [--branch B] [--status S]
+  wo        <dir> WO-NN [--worktree P] [--branch B] [--status S] [--check owed|no]
                                                  (an order issued again after DONE starts a new timed run)
   wait      <dir> ESC-FILE | --clear            (a wait stops the task's services: tempo_procs.py teardown --services-only,
                                                  and prints, last, the line the question to Jorge starts with:
@@ -198,6 +224,7 @@ Usage: tempo_state.py <command> <task-dir> [args]
                                                  A new wait sets waiting_since and wait_kind (--kind question|external|pause;
                                                  else external for pr.md at CI-WAIT, else question) and starts tempo_notify.py
                                                  alert, detached; --clear removes them and notified_via, and starts close.
+                                                 --clear is refused while the esc file has an empty §6 Answer.
                                                  --refused WHY: the answer does not count: the same question is asked again
                                                  as a new wait of the same kind, and WHY goes to Jorge with it
   notified  <dir> --seq N --step S --channel C --result R
@@ -265,7 +292,9 @@ from tempo_db import shown  # noqa: E402,F401 - for the scripts that may not imp
 import tempo_os  # noqa: E402
 import tempo_procs  # noqa: E402
 import tempo_python  # noqa: E402
+import tempo_sensitive  # noqa: E402
 import tempo_ticket  # noqa: E402
+from tempo_fence import quoted, section  # noqa: E402,F401
 from tempo_db import NotImported, StoreError, utc_text  # noqa: E402,F401  (callers get them from here)
 
 if __name__ == "__main__":  # tempo_import imports this module by name: it must get this one, not a second copy
@@ -298,17 +327,17 @@ WO_STATUSES = ["ISSUED", "BUILDING", "DONE", "BLOCKED"]
 WAIT_KINDS = ["question", "external", "pause"]  # what a wait is for: the notifier words and paces each one
 # A label or output left with a template hole: "scout-", "explore/.md", "<LENS>".
 UNFILLED = re.compile(r"<[A-Za-z_-]+>|\{[A-Za-z_]+\}|[-_/]$|(^|/)\.md$|[-_]\.md$")
-# Stops autopilot never accepts (orchestrator 4.5.1). decide refuses them, a LOOP-LIMIT while the last log is a QA
-# FAIL at the limit, a second FIX-CHAIN, a NEEDS-JORGE question, a blank choice or reason, and a question
+# Stops that need an esc file, which tempo_asks.critical judges (orchestrator 4.5.1). Without one, decide refuses them, a
+# LOOP-LIMIT while the last log is a QA FAIL at the limit and a second FIX-CHAIN. It always refuses a NEEDS-JORGE question, a blank choice or reason, and a question
 # that reads like a source the ticket names could not be opened: a stand-in for it is not a decision.
 # The small asks autopilot answers without an esc file (orchestrator 4.5.2): kind SMALL-ASK, --from the section.
-SMALL_ASKS = ("1.2.1", "1.2.2", "1.4", "3.8 step 2")
+SMALL_ASKS = ("0.11.2", "1.2.1", "1.2.2", "1.4", "3.8 step 2")
 # The one AUDIT mismatch autopilot accepts (#198): check 6 at a head whose unreviewed files are all ADDS-ONLY or
 # BOOKKEEPING. Kind SMALL-ASK --from this, always with --accept-audit 6 --hash <head>: decide re-runs the review audit.
 AUTO_ACCEPT_FROM = "3.12 check 6"
 STOP_KINDS = {"GATE-EXPLAIN", "NO-REPRO", "BEHAVIOUR-CHANGE", "OUT-OF-ORDER-DECISION", "HARD-TO-UNDO", "MISSING-SOURCE", "GATE-PR", "CI-STUCK", "CHILD-STOPPED", "REPRO-TEST", "AUDIT", "ASK", "COSTLY"}
 # A decision marked COSTLY (orchestrator 4.5.1, architect SPEC 3.3): a D-n line of the --from file that carries the marker,
-# or an esc file whose §2 Kind is COSTLY. Autopilot never takes it: the wrong reading costs data, access or a contract.
+# or an esc file whose §2 Kind is COSTLY. Autopilot takes it only from a file that tempo_asks.critical let pass.
 COSTLY_LINE = re.compile(r"^\s*[-*]\s*((?:D|Q)-\d+)\b.*\bCOSTLY:", re.M)
 COSTLY_WORD = re.compile(r"\bCOSTLY\b")
 MISSING_SOURCE = re.compile(
@@ -367,6 +396,18 @@ def pr_entry(url, base=None, checkout=None, depends_on=(), state="OPEN"):
             "base": base, "checkout": checkout, "depends_on": list(depends_on), "state": state}
 
 
+def below_entries(values):
+    """The `--below <commit>:<branch>:<PR url>` options of tempo_base.py pick and below; an empty one is none at all."""
+    out = []
+    for v in filter(None, values):
+        head, _, rest = v.partition(":")
+        branch, _, url = rest.partition(":")
+        if not re.fullmatch(r"[0-9a-f]{7,64}", head) or not branch:
+            sys.exit(f"tempo_state: --below {v}: give <commit>:<branch>:<PR url>, as tempo_base.py prints it")
+        out.append({"branch": branch, "head": head, "url": url or "-"})
+    return out
+
+
 def migrate(s):
     """A state written before several PRs per task: `pr` becomes the first entry of `prs`; `pr` stays the main PR's URL."""
     if "prs" not in s:
@@ -388,6 +429,37 @@ def find_pr(s, url):
     n = u.lstrip("#")
     hit = [e for e in s["prs"] if e["url"] == u or (n.isdigit() and str(e.get("number")) == n)]
     return hit[0] if len(hit) == 1 else None
+
+
+CLOSED_AGAIN, CLOSED_FOR = 6 * 3600, 14 * 86400  # seconds: how often, and for how long, a closed PR is looked at again
+
+
+def note_closed(s, e, state):
+    """Keep in `landing.closed` when tempo_land.py looks again at a PR that closed unmerged: it may be opened again and
+    merge. Called before its new state is written. Whether anything changed."""
+    seen, now_, url = dict((s.get("landing") or {}).get("closed") or {}), time.time(), e["url"]
+    had = seen.pop(url, None)
+    if state == "CLOSED":
+        if had and now_ < had["next"] or not had and e.get("state") == "CLOSED":  # not due, or closed under an older TEMPO
+            return False
+        seen[url] = {"next": now_ + CLOSED_AGAIN, "until": had["until"] if had else now_ + CLOSED_FOR}
+    elif not had:
+        return False
+    here = {k: v for k, v in (s.get("landing") or {}).items() if k != "closed"} | ({"closed": seen} if seen else {})
+    if here:
+        s["landing"] = here
+    else:
+        s.pop("landing", None)
+    return True
+
+
+def record_pr(s, e, state):
+    """Record that the PR entry merged or closed. A new merge is pending until tempo_land.py landed it, so the scheduled
+    run finishes what a session that died after this left."""
+    note_closed(s, e, state)
+    if state == "MERGED" and e.get("state") != "MERGED":
+        s["landing"] = {**{k: v for k, v in (s.get("landing") or {}).items() if k != "done"}, "pending": True}
+    e["state"] = state
 
 
 def followup_ready(s, f):
@@ -611,11 +683,17 @@ def pr_after(f):
     return f" after {', '.join(f['after'])} merge{'s' if len(f['after']) == 1 else ''}" if f.get("after") else ""
 
 
+def landing_lines(s):
+    """What tempo_land.py finished after the merge, for `show`."""
+    here = s.get("landing") or {}
+    return ([f"Landed: {here['done']}"] if here.get("done") else []) + [f"Left after the merge: {x}" for x in here.get("left") or []]
+
+
 def render(s):
     L = [f"# Task State: {s['task']}",
          f"Flow: {s['flow']} · Lane: {s.get('lane') or 'TBD'} · Mode: {s.get('mode', 'FULL')}"
          f"{' · Autopilot: ON' if s.get('autopilot') else ''}{' · Critical' if s.get('critical') else ''}"
-         f"{' · Pattern' if s.get('pattern') else ''}{' · Explain: PENDING' if s.get('explain') else ''} · Owner: orchestrator",
+         f"{' · Pattern' if s.get('pattern') else ''}{' · Fast' if s.get('fast') else ''}{' · Lane kept (set by Jorge)' if s.get('keep_lane') else ''}{' · Explain: PENDING' if s.get('explain') else ''} · Owner: orchestrator",
          "Rendered by tempo_state.py. Do not edit.", ""]
 
     def section(n, title, items):
@@ -630,12 +708,15 @@ def render(s):
         f"Task branch: {s.get('task_branch') or 'NIL'}",
         f"Parent: {s.get('parent') or 'NIL'}",
     ] + ([f"PR base: {s['pr_base']}"] if s.get("pr_base") else [])
-      + (["Draft PR: yes (no CI-WAIT; GATE-PR waits on Jorge)"] if s.get("draft") else [])
+      + [f"Builds on: {x['branch']} at {x['head']} ({x['url']}), not merged yet" + ("" if x["branch"] == s["base_branch"] else "; merged in")
+         for x in s.get("below") or []]
+      + (["Draft PR: yes (watched as a draft; Jorge marks it ready)"] if s.get("draft") else [])
       + ([f"From: {s['from']}"] if s.get("from") else [])
       + ([f"Pull request: {shown_pr(s)}"] if shown_pr(s) else [])
       + [pr_line(e) for e in s.get("prs", []) if e["url"] != shown_pr(s)]
       + [f"Follow-up {f['id']} [{f['status']}]{pr_after(f)}: {f['text']}" + (f" (dropped: {f['why']})" if f.get("why") else "") for f in s.get("followups", [])]
-      + ([("Ticket sync: " + ", ".join(f"{k} at {v['at']}" for k, v in s["synced"].items()))] if s.get("synced") else []))
+      + ([("Ticket sync: " + ", ".join(f"{k} at {v['at']}" for k, v in s["synced"].items()))] if s.get("synced") else [])
+      + landing_lines(s))
     section(2, "Stage", [f"Current: {s['stage']}", f"Status: {s['status']}"]
             + ([f"Integrate running on {s['overlap']['head']}: its review and QA count only once it passes"]
                if s.get("overlap") else [])
@@ -649,7 +730,7 @@ def render(s):
                                  f"{'. Round counted, not yet reviewed' if c.get('review_held') else ''}",
                                  f"QA rounds: {c['qa']} of {c['qa_limit']}",
                                  f"Document re-issues: {c['reissue']}"] +
-            ([f"CI rounds: {c.get('ci', 0)} of {c['ci_limit']}"] if c.get("ci_limit") else []) +
+            ([f"CI rounds: {c.get('ci', 0) - c.get('ci_base', 0)} of {c['ci_limit']}"] if c.get("ci_limit") else []) +
             ([audit_line(s["review_audit"])] if s.get("review_audit") else []))
     section(5, "Work orders", [wo_line(k, v) for k, v in sorted(s["work_orders"].items())])
     section(6, "Waiting on Jorge", [s["waiting"]] if s.get("waiting") else [])
@@ -703,15 +784,6 @@ WORKSPACE_DRAFT = ("tempo_state: --draft is not for a workspace task or its chil
                    "and 6.8 marks it ready after the joint QA and audit (orchestrator 1.0.6, 6.6.7)")
 
 
-def draft_refuses(st, draft_arg):
-    """The refusal when a draft run would enter CI-WAIT (orchestrator 1.0.6: it ends at GATE-PR); else None."""
-    on = st.get("draft") if draft_arg is None else draft_arg == "on"
-    if not on:
-        return None
-    return ("tempo_state: this run's PR is a draft (--draft): it skips CI-WAIT and waits at GATE-PR (orchestrator 1.0.6, "
-            "3.10.6.1.1). Turn it off with `set --draft off` once Jorge marks the PR ready")
-
-
 def child_time(v):
     if not v.get("started"):
         return ""
@@ -729,6 +801,7 @@ def render_decisions(s):
              + (f" | Instead of: {e['instead_of']} | If wrong: {e['if_wrong']}" if e.get("instead_of") else "")
              + f" | Why: {e['why']}"
              + (f" | From: {e['from']}" if e.get("from") else "")
+             + (" | Picked by: the session that runs the campaign or batch, not Jorge" if e.get("by") == "session" else "")
              + (f" | SUPERSEDED {e['superseded']['at']}: Jorge answered: {e['superseded']['gate']}" if e.get("superseded") else "")
              for n, e in enumerate(s.get("decisions", []), 1))
     if not s.get("decisions"):
@@ -896,7 +969,7 @@ def fix_only_note(c):
 
 def failed_on_fixes_only(path):
     """True when every finding a FAIL findings file fails on (a §2 HIGH or MEDIUM not left open in §5) is marked
-    INTRODUCED BY the last round's fix (verifier 6.1): the round failed on the fix, not on the design (#201)."""
+    INTRODUCED BY the last round's fix (review-rules 4.7): the round failed on the fix, not on the design (#201)."""
     try:
         text = path.read_text()
     except OSError:
@@ -911,7 +984,8 @@ def past_limit(c, counter):
     """(exit code, line) when a loop counter is past its limit, else (0, None)."""
     lim = c.get(counter + "_limit")
     if counter == "ci":  # CI rounds have no extensions: past the limit, escalate
-        return (1, f"LIMIT: ci rounds {c['ci']} of {lim}; raise CI-STUCK") if lim and c["ci"] > lim else (0, None)
+        used = c["ci"] - c.get("ci_base", 0)
+        return (1, f"LIMIT: ci rounds {used} of {lim}; raise CI-STUCK") if lim and used > lim else (0, None)
     ext = c.get("review_extensions", 1) if counter == "review" else 0  # tasks from before 0.4.0 lack the key
     if lim and c[counter] > lim + ext:
         return 2, (f"HARD STOP: {counter} rounds {c[counter]} of {lim} plus {ext} extensions"
@@ -978,6 +1052,9 @@ def void_overlap(d, st):
     return f"VOID: the review and QA of {o['head']} count for nothing ({len(moved)} files moved to void/); run them again on the new head"
 
 
+# The rules a task started with, kept by `init`. 2: sensitive code owes a security review. No key: an older task, which
+# finishes with the checks it started with.
+FLOW_RULES = 2
 GATE_FILES = {"GATE-SPEC": "spec.md", "GATE-PLAN": "plan.md"}
 
 
@@ -1016,21 +1093,20 @@ def costly_source(d, question, source, kind=""):
     return None
 
 
-# The review audit (`reviews`, verifier AUDIT check 6). Lens files are review/<lens>-<round>.md, lowercase.
+# The review audit (`reviews`, tempo_audit.py check 6). Lens files are review/<lens>-<round>.md, lowercase.
 FULL_LENSES = {"QUICK": ["correctness"], "STANDARD": ["correctness", "spec"], "DEEP": ["correctness", "security", "spec"],
                "SLICE": ["correctness"]}
 LANE_DEPTH = {"S": "QUICK", "M": "STANDARD", "L": "DEEP"}
 LENSES = ("correctness", "security", "spec")
 ROUND_FILE = re.compile(r"^findings-(?:r(\d+)|ci-(\d+)-review|qa-(\d+))\.md$")
 DIFF_LINE = re.compile(r"^\s*-\s*Diff:\s*`?([0-9a-fA-F]{4,64})`?\s*\.\.\.?\s*`?([0-9a-fA-F]{4,64})`?", re.M)
+FIX_LINE = re.compile(DIFF_LINE.pattern.replace("Diff:", "Fix diff:"), re.M)
 NO_CODE = re.compile(r"(\.(md|markdown|txt|rst|png|jpe?g|gif|svg|webp)$|(^|/)LICENSE[^/]*$)", re.IGNORECASE)
 # Not production code: test files (tempo_config.py TEST_GLOBS), what a test folder holds (helpers, fixtures,
 # snapshots) and CI configuration. A CI round whose fix diff touches only these runs no review (orchestrator 3.12.1 step 5).
-NOT_PRODUCTION = re.compile(
-    r"((^|/)[^/]*(_test\.[^/]+|\.test\.[^/]+|\.spec\.[^/]+|Test\.(java|kt))$|(^|/)test_[^/]*\.py$"
-    r"|(^|/)(test|tests|__tests__|spec|integration_test|testdata|fixtures|__fixtures__|__snapshots__)/"
-    r"|^\.github/workflows/|^\.circleci/|^\.buildkite/|^\.gitlab-ci\.ya?ml$|^\.travis\.ya?ml$"
-    r"|^azure-pipelines\.ya?ml$|^bitbucket-pipelines\.ya?ml$|(^|/)Jenkinsfile$)")
+CI_FILE = re.compile(r"^\.github/workflows/|^\.circleci/|^\.buildkite/|^\.gitlab-ci\.ya?ml$|^\.travis\.ya?ml$"
+                     r"|^azure-pipelines\.ya?ml$|^bitbucket-pipelines\.ya?ml$|(^|/)Jenkinsfile$")
+NOT_PRODUCTION = re.compile("(" + tempo_sensitive.TESTS + "|" + CI_FILE.pattern + ")")
 # Where Claude Code keeps subagent metadata: the session's own config dir, which CLAUDE_CONFIG_DIR may move (#284).
 SUBAGENTS = os.environ.get("TEMPO_SUBAGENTS") or str(
     Path(os.environ.get("CLAUDE_CONFIG_DIR") or Path.home() / ".claude") / "projects")
@@ -1100,12 +1176,6 @@ def note_runs(d):
         print(f"RUNS: not recorded, the next look does it: {tempo_db.shown(str(e))}", file=sys.stderr)
 
 
-def section(text, n):
-    """The body of the `## <n> ...` section of a document, or ''."""
-    m = re.search(rf"^##\s+{n}\s+.*?$(.*?)(?=^##\s|\Z)", text, re.M | re.S)
-    return m.group(1) if m else ""
-
-
 def depth_of(d, st):
     if re.search(r"-s\d+$", Path(d).name) and st.get("parent"):
         return "SLICE"  # a slice of a split task (orchestrator 9.3): the parent's review runs the other lenses
@@ -1114,12 +1184,48 @@ def depth_of(d, st):
     return LANE_DEPTH.get(st.get("lane") or "", "STANDARD")
 
 
-def owed_full(d, st):
+def owed_full(d, st, sensitive=False):
+    """(depth, the lenses a FULL round owes). `sensitive`: the reviewed change holds something tempo_sensitive.py names."""
     depth = depth_of(d, st)
     owed = list(FULL_LENSES[depth])
-    if st.get("critical") and depth != "SLICE" and "security" not in owed:  # review-rules 2.2
+    if (st.get("critical") or sensitive) and depth != "SLICE" and "security" not in owed:  # review-rules 2.2
         owed.insert(1, "security")
     return depth, owed
+
+
+def sensitive_in(repo, base, head):
+    """`<CODE> <first path>` of what makes base..head sensitive (`... and <n> more` codes), or ''. A git error counts."""
+    try:
+        hits = tempo_sensitive.find(repo, base, head)
+    except tempo_sensitive.Fail as e:
+        return f"unknown ({e})"
+    first = {}
+    for code, path, *_ in hits:
+        first.setdefault(code, path)
+    return ", ".join(f"{c} {first[c]}" for c in tempo_sensitive.codes(hits))
+
+
+def answered(path):
+    """Whether an escalation's §6 Answer holds something. A file with no such section (not of the template) counts as one."""
+    try:
+        text = Path(path).read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return True
+    if not re.search(r"^##\s+6\s", text, re.M):
+        return True
+    said = section(text, 6).strip()
+    return bool(said) and not re.fullmatch(r"[-*\s]*(?:NIL\.?|\{\{.*\}\})", said, re.S | re.I)
+
+
+def dropped(d):
+    """The AC tags taken out of scope: a definition reads `- [AC-n] DROPPED (esc-N.md, <date>). Was: ...`, and that escalation
+    has its answer. A copy of the criterion in another document may still stand (orchestrator 4.2 step 1.1.2)."""
+    out, d = set(), Path(d)
+    for p in (d / "spec.md", d / "repro.md", d / "plan.md", *sorted(d.glob("wo-*.md"))):
+        for tag, esc in re.findall(r"^\s*(?:[-*]|\d+\.)\s+\[(AC-\d+)\]\W*DROPPED\b[^\n]*?\b(esc-\d+\.md)", p.read_text(encoding="utf-8", errors="replace"), re.M) if p.is_file() else ():
+            if (d / esc).is_file() and answered(d / esc) and not re.search(r"Autopilot: accepted|\bsession pick\b", section((d / esc).read_text(encoding="utf-8", errors="replace"), 6), re.I):
+                out.add(tag)
+    return out
 
 
 def known_agent(aid, cache={}):
@@ -1269,7 +1375,7 @@ def carried(repo, rbase, rhead, now_base, head, path):
     return r.returncode == 0 and r.stdout == b"".join(cur)
 
 
-# How a file changed since the newest reviewed head (verifier AUDIT check 6, #198). Only the first two let autopilot
+# How a file changed since the newest reviewed head (AUDIT check 6, #198). Only the first two let autopilot
 # accept the head (orchestrator 4.5.2): neither removes, moves or edits a line the review saw.
 RESOLUTION_CLASSES = ("BOOKKEEPING", "ADDS-ONLY", "REWRITES")
 ACCEPTABLE_CLASSES = ("BOOKKEEPING", "ADDS-ONLY")
@@ -1489,8 +1595,26 @@ def review_audit(d, st, head, repo, order_check, accepts_from=()):
     rounds.sort(key=lambda r: (r[0], r[1]))
     depth, owed = owed_full(d, st)
     full = [i for i, r in enumerate(rounds) if r[2] == "FULL"]
+
+    def range_of(kind, text):
+        """What a round reviewed: a FULL one its whole diff, whatever fix came before it; a NARROW one its fix diff."""
+        m = (kind != "FULL" and FIX_LINE.search(section(text, 1))) or DIFF_LINE.search(section(text, 1))
+        return m.groups() if m else ("", "")
+
+    # Sensitive code owes the security lens (review-rules 2.2), in a task that started with the rule. One look at the whole
+    # change; only when it holds something is each round's own diff looked at, since a fix may have brought it in.
+    asks = {}  # round index -> what makes its diff sensitive
+    if int(st.get("flow_rules") or 1) >= 2 and depth != "SLICE":
+        base = st.get("base_commit")
+        base = commit_of(repo, base) if base not in (None, "", "NIL") else ""
+        whole = sensitive_in(repo, (git(repo, "merge-base", base, full_head) or "").strip() or base, full_head)
+        if whole:
+            asks = {i: sensitive_in(repo, *range_of(rounds[i][2], rounds[i][4])) for i in range(full[-1] if full else 0, len(rounds))}
+            if not full or not any(asks.values()):  # no round's diff shows it: the FULL round owes it
+                asks[full[-1] if full else -1] = whole
     if not full:
-        missing.append(f"r1 {' '.join(owed)} (no FULL review round)")
+        owed = owed_full(d, st, bool(asks.get(-1)))[1]
+        missing.append(f"r1 {' '.join(owed)} (no FULL review round{'; sensitive: ' + asks[-1] if asks.get(-1) else ''})")
     start = full[-1] if full else len(rounds)
     since = rounds[start][0] if full else 0
     # A round whose reviewers wrote files after the newest FULL round, with no findings file, is not a finished review.
@@ -1502,13 +1626,12 @@ def review_audit(d, st, head, repo, order_check, accepts_from=()):
             missing.append(f"{m.group(1)} findings (review files but no findings file)")
     for i in range(start, len(rounds)):
         _, tag, kind, f, text = rounds[i]
-        want = list(owed) if kind == "FULL" else ["correctness"]
+        want = owed_full(d, st, bool(asks.get(i)))[1] if kind == "FULL" else ["correctness", *(["security"] if asks.get(i) else [])]
         if kind == "NARROW" and tag.startswith("r"):  # review-rules 2.1.1: plus each lens with a confirmed finding last round
             prev = d / f"findings-r{int(tag[1:]) - 1}.md"
             if prev.is_file():
-                for lens in re.findall(r"^###\s+F-\d+:.*?Lens:\s*([A-Za-z-]+)", section(prev.read_text(encoding="utf-8", errors="replace"), 2), re.M):
-                    if lens.lower() in LENSES and lens.lower() not in want:
-                        want.append(lens.lower())
+                for lens in re.findall(r"^###\s+F-\d+:.*?Lens:\s*([A-Za-z, -]+)", section(prev.read_text(encoding="utf-8", errors="replace"), 2), re.M):
+                    want += [x for x in re.findall(r"[a-z-]+", lens.lower()) if x in LENSES and x not in want]
         listed = re.search(r"^\s*-\s*Lenses:\s*(.*)$", section(text, 1), re.M)
         for lens in re.findall(r"[A-Za-z]+", listed.group(1)) if listed else []:
             if lens.lower() in LENSES and lens.lower() not in want:
@@ -1516,9 +1639,11 @@ def review_audit(d, st, head, repo, order_check, accepts_from=()):
         for lens in want:
             why = ran(f"{lens}-{tag}")
             if why:
-                missing.append(f"{tag} {lens} ({why})")
-    if order_check and depth in ("STANDARD", "DEEP") and not st.get("pattern"):
-        for wo in sorted(st.get("work_orders") or {}):
+                missing.append(f"{tag} {lens} ({why}{'; sensitive: ' + asks[i] if lens == 'security' and asks.get(i) else ''})")
+        if (d / "review" / f"check-{tag}.md").is_file() and (why := ran(f"check-{tag}")):  # it dropped or kept a HIGH
+            missing.append(f"{tag} the check of its HIGH findings ({why})")
+    if order_check:
+        for wo in sorted(k for k, v in (st.get("work_orders") or {}).items() if v.get("check") == "owed"):
             n = re.search(r"(\d+)$", wo)
             why = ran(f"order-{n.group(1)}") if n else "bad order id"
             if why:
@@ -1613,6 +1738,26 @@ def review_repo(d, repo):
     return d.parent.parent if d.parent.name == ".tempo" else Path.cwd()
 
 
+def task_head(d, branch):
+    """(repo, head) of the task branch; (the first repo tried, "") when none has it."""
+    # The checkout as the path spells it, then where the command runs: a `.tempo` that is a link belongs to the
+    # checkout that has it, and `review_repo` gives the one it leads to.
+    spelt = Path(os.path.abspath(d)).parent
+    repos = [*([spelt.parent] if spelt.name == ".tempo" else []), Path.cwd(), review_repo(d, None)]
+    return next(((r, h) for r in repos if (h := commit_of(r, f"refs/heads/{branch}"))), (repos[0], ""))
+
+
+def lane_miss(d, st, target):
+    """The refusal when a task of the fast lane would enter QA or SHIP with a change too large or too risky for it."""
+    if not st.get("fast") or target not in ("QA", "SHIP"):
+        return None
+    import tempo_lane  # only here: it imports this module
+    repo, head = task_head(d, st.get("task_branch"))
+    why = tempo_lane.broken(d, st, repo, head) if head else []
+    return why and (f"tempo_state: the fast lane does not fit this change any more: {'; '.join(why)}\nMove the task with its work kept: "
+                    f"`set {Path(d).as_posix()} --lane M --fast off`, then run what lane M owes (orchestrator 3.1.1 step 7).")
+
+
 def qa_review_miss(d, st):
     """The refusal when a task would enter QA while a review lens it owes never ran in a full round, or code changed
     after the newest reviewed head (#342); else None. It is the review audit SHIP runs, on the task branch, without the
@@ -1623,13 +1768,9 @@ def qa_review_miss(d, st):
     if branch in (None, "", "NIL"):
         return ("tempo_state: QA needs a reviewed head, and the state names no task branch: record it with "
                 f"`set {Path(d).as_posix()} --task-branch <branch>` first")
-    # The checkout as the path spells it, then where the command runs: a `.tempo` that is a link belongs to the
-    # checkout that has it, and `review_repo` gives the one it leads to.
-    spelt = Path(os.path.abspath(d)).parent
-    repos = [*([spelt.parent] if spelt.name == ".tempo" else []), Path.cwd(), review_repo(d, None)]
-    repo, head = next(((r, h) for r in repos if (h := commit_of(r, f"refs/heads/{branch}"))), (None, ""))
+    repo, head = task_head(d, branch)
     if not head:
-        return (f"tempo_state: QA needs a reviewed head, and {repos[0].as_posix()} has no branch {branch}: run this in "
+        return (f"tempo_state: QA needs a reviewed head, and {repo.as_posix()} has no branch {branch}: run this in "
                 "the task's repo, or correct the branch with `set --task-branch`")
     result, missing, unreviewed, notes, _ = review_audit(d, st, head, repo, False)
     if result != "FAIL":
@@ -1666,6 +1807,20 @@ def print_audit(result, missing, unreviewed, notes, classes=None):
 
 
 LOCAL_ID = re.compile(r"^T-(\d+)")
+
+
+def ticket_title(task, title):
+    """The title with the task's own ticket key first when another key, or none, leads it: the tracker moves the ticket that a
+    title names first, and "using the helper of AV-1" in the title of AV-2 is not its ticket."""
+    title = title or ""
+    m = re.match(r"([A-Z][A-Z0-9_]*-\d+|\d+)(?:-\d+)?$", task or "")
+    if not m or LOCAL_ID.match(task):
+        return title
+    key = m.group(1)
+    named = re.search(r"(?:#|/issues/)(\d+)" if key.isdigit() else r"(?<![A-Za-z0-9_-])([A-Z][A-Z0-9_]*-\d+)(?!\w)", title)
+    if named and named.group(1) == key:
+        return title
+    return f"{'#' if key.isdigit() else ''}{key} {title}".rstrip()
 
 
 # what a start itself leaves in its claimed folder before `init`, beside the Marker (orchestrator 1.3, 1.7.0)
@@ -2885,6 +3040,7 @@ def create(dir, state, event=None, owner=0):
         _update(db, "tasks", {"uid": uid}, {**columns, "written_at": written}, step=0 if made else 1)
         _claim_refs(db, uid, checkout, folder)
         _link(db, owner, start, uid)
+        _note_wait(db, uid, old, new)
         if event is not None:
             _add_event(db, uid, event)
     _write_marker(p, uid)
@@ -2921,6 +3077,7 @@ def change(dir, fn, event=None, number=None, written=False):
             _update(db, "tasks", {"uid": row["uid"]}, {**columns, "written_at": stamp})
             new.written = tempo_db.epoch_seconds(stamp)
             new.number = row["revision"] + 1
+            _note_wait(db, row["uid"], old, new)
         for one in [event] if isinstance(event, dict) else event or []:
             _add_event(db, row["uid"], one)
     return new
@@ -3865,6 +4022,135 @@ def forget_record(kind, key):
         return _delete(db, spec.table, {"machine_id": _machine(db), **where}) > 0
 
 
+# ---------- asks: what waits on a person, or on the session that runs the work ----------
+
+def _waits_at(state):
+    """The number of the wait a state is in, None for none."""
+    if state.get("status") != "WAITING-ON-JORGE" or not state.get("waiting"):
+        return None
+    seq = state.get("wait_seq")
+    return seq if isinstance(seq, int) else 0
+
+
+def _note_wait(db, uid, old, new):
+    """Every wait of a task is an ask from the moment it is written, and closed when it ends, in the same transaction."""
+    seq = _waits_at(new)
+    if seq == _waits_at(old):
+        return
+    for row in db.all("SELECT uid FROM asks WHERE task_uid = ? AND source = 'task' AND state = 'OPEN'", (uid,)):
+        _update(db, "asks", {"uid": row["uid"]}, {"state": "CLOSED", "closed_at": _stamp()})
+    if seq is not None:
+        _put_ask(db, f"task|{uid}|{seq}", "task", new.get("wait_kind") or "question",
+                 {"stage": new.get("stage"), "file": str(new["waiting"])}, uid, seq)
+
+
+ASK_FLAP_S = 1800  # an ask that is back so soon after it was closed is the same one: its alert went out already
+
+
+def ask_dismissed(key, why):
+    """Whether a person took this PR, ended session or thing left after a merge off the list for good (tempo_asks.close)."""
+    return bool(why) and key.startswith(("pr|", "gone|", "landing|"))
+
+
+def _put_ask(db, key, source, kind, item, task_uid=None, seq=None, asked=None, again=False):
+    """Write the ask `key` as open. One that is there keeps its number and what was sent for it. A closed one that comes
+    back after ASK_FLAP_S, or with `again`, is a new need: it is alerted anew. One that a person dismissed stays closed."""
+    row = db.one("SELECT uid, state, kind, closed_at, value FROM asks WHERE machine_id = ? AND source_key = ?", (_machine(db), key))
+    if row:
+        value = _loads(row["value"])
+        if row["state"] != "OPEN" and ask_dismissed(key, value.get("why")):
+            return
+        after = {**value, "item": {**(value.get("item") or {}), **item}}
+        if row["state"] != "OPEN":
+            if again or not row["closed_at"] or time.time() - tempo_db.epoch_seconds(row["closed_at"]) > ASK_FLAP_S:
+                after, asked = {"item": after["item"]}, None  # it waits from now on, however old its task is
+            _update(db, "asks", {"uid": row["uid"]}, {"kind": kind, "state": "OPEN", "closed_at": None,
+                                                     "asked_at": asked or _stamp(), "value": _json(after)})
+        elif row["kind"] != kind or not _same(value, after):
+            _update(db, "asks", {"uid": row["uid"]}, {"kind": kind, "value": _json(after)})
+        return
+    last = db.one("SELECT MAX(number) AS n FROM asks WHERE machine_id = ?", (_machine(db),))["n"]
+    _insert(db, "asks", {"uid": _uid(), "number": (last or 0) + 1, "source_key": key, "source": source, "kind": kind,
+                         "state": "OPEN", "task_uid": task_uid, "wait_seq": seq, "asked_at": asked or _stamp(),
+                         "value": _json({"item": item})})
+
+
+def asks(closed=False):
+    """This machine's open asks by number, with `closed` the others too, one dict each: id (A-n), key, source, kind,
+    state, asked (epoch seconds), item (what the list shows), sent (what the notifier sent), why (it was closed) and, for
+    a task's wait, dir and seq. A wait that an older plugin ended without closing its ask is left out."""
+    _require_import()
+    out = []
+    with _backend().read() as db:
+        for r in db.all("SELECT a.number, a.source_key, a.source, a.kind, a.state, a.task_uid, a.wait_seq, a.asked_at, "
+                        "a.value, t.status, t.wait_seq AS now_seq, t.replaced_at FROM asks a "
+                        "LEFT JOIN tasks t ON t.uid = a.task_uid WHERE a.machine_id = ? ORDER BY a.number", (_machine(db),)):
+            is_open, folder = r["state"] == "OPEN", None
+            if not (is_open or closed):
+                continue
+            if r["source"] == "task":
+                if is_open and (r["status"] != "WAITING-ON-JORGE" or (r["now_seq"] or 0) != r["wait_seq"] or r["replaced_at"]):
+                    continue
+                row = _row(db, r["task_uid"])
+                folder = str(_folder_of(row).resolve()) if row else None
+                if is_open and not (folder and os.path.isdir(folder)):
+                    continue
+            value = _loads(r["value"])
+            out.append({"id": f"A-{r['number']}", "key": r["source_key"], "source": r["source"], "kind": r["kind"],
+                        "state": r["state"], "asked": tempo_db.epoch_seconds(r["asked_at"]), "dir": folder,
+                        "seq": r["wait_seq"], "item": value.get("item") or {}, "sent": value.get("sent") or {},
+                        "why": value.get("why")})
+    return out
+
+
+def put_asks(found):
+    """Write each of the asks `found` as open: {key, source, kind, item, asked, again}, or for a task's wait {dir, seq,
+    kind, item, asked}, which is dropped when the task moved on. Returns nothing."""
+    _require_import()
+    placed = [(a, _locate(a["dir"])[1] if a.get("dir") else None) for a in found]
+    with _backend().write() as db:
+        for a, task in placed:
+            asked = tempo_db.utc_text(a["asked"]) if a.get("asked") else None
+            if not a.get("dir"):
+                _put_ask(db, a["key"], a["source"], a["kind"], a["item"], asked=asked, again=bool(a.get("again")))
+                continue
+            now = db.one("SELECT status, wait_seq FROM tasks WHERE uid = ?", (task["uid"],)) if task else None
+            if now and now["status"] == "WAITING-ON-JORGE" and (now["wait_seq"] or 0) == a["seq"]:
+                _put_ask(db, f"task|{task['uid']}|{a['seq']}", "task", a["kind"], a["item"], task["uid"], a["seq"], asked)
+
+
+def change_ask(key, fn):
+    """Change the value of the ask `key` ({item, sent, why}) in one transaction: fn(value, state) edits it in place and
+    returns the state it has from now on (OPEN or CLOSED), or None to write nothing. Whether there is such an ask."""
+    _require_import()
+    with _backend().write() as db:
+        row = db.one("SELECT uid, state, value FROM asks WHERE machine_id = ? AND source_key = ?", (_machine(db), key))
+        if not row:
+            return False
+        value = _loads(row["value"])
+        state = fn(value, row["state"])
+        if state:
+            closing = {"closed_at": _stamp()} if state == "CLOSED" != row["state"] else {}
+            _update(db, "asks", {"uid": row["uid"]}, {"state": state, "value": _json(value), **closing})
+    return True
+
+
+HERE_EVERY = 60  # seconds: a person's prompt so soon after the last noted one is not noted
+
+
+def person_here():
+    """Note that a person writes in a session of this machine now. Returns the seconds since the last time one did, None
+    when none is known."""
+    with _backend().read() as db:
+        machine = _machine(db)
+        last = _attrs(db, machine).get("person_at")
+    gone = None if last is None else max(0.0, time.time() - tempo_db.epoch_seconds(last))
+    if gone is None or gone >= HERE_EVERY:
+        with _backend().write() as db:
+            _set_attr(db, machine, "person_at", _stamp())
+    return gone
+
+
 # ---------- the old files: what records and the import share ----------
 #
 # Names and formats are those the scripts have always written. The paths under the cache come from tempo_procs at each
@@ -3911,7 +4197,7 @@ def _record_path(kind, key):
 
 # ---------- leases ----------
 
-_LEASE = re.compile(r"(heavy|run|hold|claims|ledger|fleet-watch|campaign-watch|campaign-stop):.+|fleet-slots")
+_LEASE = re.compile(r"(heavy|run|hold|claims|ledger|fleet-watch|campaign-watch|campaign-stop):.+|fleet-slots|landing")
 
 
 def _lease_backend(name):
@@ -4401,11 +4687,18 @@ def _merge_places(db, rows):
         if isinstance(row.get("value"), str):
             for old, new in moved:
                 row["value"] = row["value"].replace(old, new)
+    _take_stored(db, rows, "asks", ("machine_id", "source_key"))  # the store's own row says what was asked and sent since
+    used = {(r["machine_id"], r["number"]) for r in db.all("SELECT machine_id, number FROM asks")}
+    last = max([n for _, n in used] + [row["number"] for row in rows["asks"]], default=0)
+    for row in rows["asks"]:  # a name, A-n, is that of one ask
+        if (row["machine_id"], row["number"]) in used:
+            last += 1
+            row["number"] = last
     # an old file's stored row is the newer truth, and so are its attributes
     files = _take_stored(db, rows, "imported_files", ("machine_id", "path"))
     owners = {**repos, **checkouts}
     rows["attrs"] = [{**row, "owner_uid": owners.get(row["owner_uid"], row["owner_uid"])}
-                     for row in rows["attrs"] if row["owner_uid"] not in files]
+                     for row in rows["attrs"] if row["owner_uid"] not in files and row["name"] != "person_at"]
 
 
 _PLACE = re.compile(r'\{"\$place": \["[^"]*", "(?:[^"\\]|\\.)*"\]\}')
@@ -4694,10 +4987,10 @@ def _prepare(a, d, st):
     target = a.stage if a.cmd == "set" else a.to if a.cmd == "log" else None
     if target and sync_due(d, st, target, (a.cmd == "set" and a.mode) or st.get("mode", "FULL")):
         slow["sync"] = start_sync_missing(d, st, target, (a.cmd == "set" and a.mode) or st.get("mode", "FULL"))
-    if target == "QA":  # as the state will be: a `set` can change what is owed in the same write
+    if target in ("QA", "SHIP"):  # as the state will be: a `set` can change what is owed in the same write
         new = {k: v for k in ("lane", "mode", "task_branch", "base_commit") if (v := getattr(a, k, None)) is not None}
-        new.update({k: getattr(a, k) == "on" for k in ("critical", "pattern") if getattr(a, k, None)})
-        slow["review"] = qa_review_miss(d, {**st, **new})
+        new.update({k: getattr(a, k) == "on" for k in ("critical", "pattern", "fast") if getattr(a, k, None)})
+        slow["review"] = lane_miss(d, {**st, **new}, target) or (qa_review_miss(d, {**st, **new}) if target == "QA" else None)
     if a.cmd == "set" and a.critical:
         slow["left_triage"] = any(not str(x.get("state", "TRIAGE/")).startswith("TRIAGE/") for x in events(d))
     if a.cmd == "pr" and a.action == "refresh":
@@ -4836,7 +5129,7 @@ def _edit(a, d, st, slow, out):
         miss = a.stage and _sync_miss(d, st, a.stage, a.mode or st.get("mode", "FULL"), slow)
         if miss:
             sys.exit(miss)
-        refused = flow_refuses(st, a.stage) or (a.stage == "CI-WAIT" and draft_refuses(st, a.draft))
+        refused = flow_refuses(st, a.stage)
         if refused:
             sys.exit(refused)
         if a.draft == "on" and (st.get("parent") or st.get("flow") == "WORKSPACE"):
@@ -4847,9 +5140,9 @@ def _edit(a, d, st, slow, out):
                      "(orchestrator 13, resume 4.0.1)")
         if ((a.stage == "DONE" or a.status == "DONE") and st.get("status") == "WAITING-ON-JORGE"
                 and st.get("waiting") == "pr.md" and st["stage"] != "CI-WAIT"):
-            sys.exit("tempo_state: the task waits on Jorge at GATE-PR (pr.md: a --draft run or a HIGH known risk, "
-                     "orchestrator 1.0.6, 3.10.6.1.1): it stays WAITING-ON-JORGE until his words end it. On them "
-                     "(resume step 5) run `wait --clear` first, then --stage DONE or --draft off and CI-WAIT")
+            sys.exit("tempo_state: the task waits on Jorge at GATE-PR (pr.md, as TEMPO 0.54.0 or older left a --draft run "
+                     "or a HIGH known risk): his words end it. On them (resume step 5) run `wait --clear` first, then "
+                     "--stage CI-WAIT or DONE")
         if (a.stage == "DONE" or a.status == "DONE") and not a.leave_open:
             left = [f for f in st["followups"] if f["status"] == "OPEN"]
             if left:
@@ -4860,6 +5153,11 @@ def _edit(a, d, st, slow, out):
             st["stage_since"] = now()
         if a.stage and a.stage != st["stage"]:
             st["stage_since"] = now()
+        if st["status"] == "DONE" and a.status == "RUNNING":  # reopened for a new change: its CI rounds start over, and
+            if st["counters"].get("ci"):  # the count itself goes on, since it numbers the round files
+                st["counters"]["ci_base"] = st["counters"]["ci"]
+            for e in st["prs"]:
+                e.pop("quiet", None)  # what the last watch saw is of the old change
         for k in ("lane", "stage", "status", "next", "mode", "title", "pr"):
             v = getattr(a, k)
             if v is not None:
@@ -4880,6 +5178,12 @@ def _edit(a, d, st, slow, out):
                 st["prs"].insert(0, new)
             st["pr"] = main_pr(st)["url"]  # the `pr` field holds the entry's URL: `12` and `#12` never replace a full link
         if a.task_branch: st["task_branch"] = a.task_branch
+        if a.base_branch: st["base_branch"] = a.base_branch
+        if a.pr_base is not None:  # empty: the config's PR base again
+            st["pr_base"] = a.pr_base or None
+        if a.below is not None: st["below"] = below_entries(a.below)
+        if a.base_branch and main_pr(st) and st["base_branch"] != main_pr(st).get("base"):
+            main_pr(st)["base"] = st.get("pr_base") or st["base_branch"]
         if a.base_commit: st["base_commit"] = a.base_commit
         if a.review_limit is not None: st["counters"]["review_limit"] = a.review_limit
         if a.review_extensions is not None: st["counters"]["review_extensions"] = a.review_extensions
@@ -4887,8 +5191,13 @@ def _edit(a, d, st, slow, out):
         if a.autopilot: st["autopilot"] = a.autopilot == "on"
         if a.critical: st["critical"] = a.critical == "on"
         if a.pattern: st["pattern"] = a.pattern == "on"
+        if a.fast == "off" and st.get("fast") and past and st.get("lane") not in ("M", "L"):
+            sys.exit("tempo_state: a task leaves the fast lane for lane M or L: pass --lane M with --fast off (orchestrator 3.1.1 step 7)")
+        if a.fast: st["fast"] = a.fast == "on"
+        if a.lane in ("M", "L"): st.pop("fast", None)  # only an S lane is fast, whoever raised it
         if a.explain: st["explain"] = a.explain == "on"
         if a.draft: st["draft"] = a.draft == "on"
+        if a.linked: st["linked"] = a.linked == "on"
         if a.from_task: st["from"] = a.from_task
         if a.stage in BUILT_STAGES and st.get("explain") and (a.mode or st.get("mode", "FULL")) == "FULL":
             sys.exit(f"tempo_state: --explain is pending: raise the stop that carries the explanation (GATE-EXPLAIN, GATE-SPEC or GATE-PLAN, orchestrator 4.4.1) and wait for "
@@ -4905,9 +5214,11 @@ def _edit(a, d, st, slow, out):
             st["counters"].pop("review_open", None)
         if a.status == "DONE" or a.stage == "DONE":
             st["stage"], st["status"] = "DONE", "DONE"
-            st["waiting"] = None  # an ended task waits on nothing (a green PR's merge wait, 3.12.1 step 2.3)
+            st["waiting"] = None  # an ended task waits on nothing (an older version's merge wait)
             if a.next is None:
                 st["next"] = None  # a finished task has no next action; one given with this command stays
+            if any((e.get("state") or "OPEN") == "OPEN" for e in st["prs"]):  # nothing watches it from here on
+                print(f"ONTO: /tempo:feature --onto {st['task']} <change>")
         if st["status"] in ENDED:
             if st["agents"]:
                 print(f"CLEARED: {len(st['agents'])} agent(s) still listed in flight: {', '.join(v['label'] for v in st['agents'].values())}")
@@ -4932,6 +5243,11 @@ def _edit(a, d, st, slow, out):
             print(f"WARNING: logging {a.stage} while the current stage is {st['stage']}. Its start time is when "
                   f"{st['stage']} began. Run `set --stage {a.stage}` when that stage starts, so its time is its own.",
                   file=sys.stderr)
+        if a.stage == "REVIEW" and a.result == "PASS" and int(st.get("flow_rules") or 1) >= 2 and re.fullmatch(r"findings-r\d+\.md", Path(a.artifact).name):
+            f = d / Path(a.artifact).name
+            if f.is_file() and re.match(r"[-*\s]*FAIL\b", section(f.read_text(encoding="utf-8", errors="replace"), 6)):
+                sys.exit(f"tempo_state: {f.name} §6 reads FAIL, so the round did not pass: log it as FAIL and fix what blocks "
+                         "(orchestrator 3.10.5). At the hard stop log it as FAIL with `--to QA` (3.10.6.2).")
         prev = st["log"][-1][-4] if st["log"] else st["started"]  # end of the previous entry
         last = st["log"][-1] if st["log"] else None
         if last and len(last) == 5 and last[2] == a.stage and last[3] == a.artifact and st.get("stage_since") == last[1]:
@@ -4964,8 +5280,7 @@ def _edit(a, d, st, slow, out):
         miss = a.to and _sync_miss(d, st, a.to, st.get("mode", "FULL"), slow)
         if miss:
             sys.exit(miss)
-        refused = (flow_refuses(st, a.to) or (a.to == "CI-WAIT" and draft_refuses(st, None))
-                   or slow.get("review"))
+        refused = flow_refuses(st, a.to) or slow.get("review")
         if refused:
             sys.exit(refused)
         if a.to:
@@ -5041,10 +5356,12 @@ def _edit(a, d, st, slow, out):
             st["overlap"] = {"head": head, "files": overlap_files(d), "took": None}
     elif a.cmd == "wo":
         cur = st["work_orders"].setdefault(a.wo, {})
-        for k in ("worktree", "branch", "status"):
+        if "DONE" in (a.status, cur.get("status")):
+            cur["built"] = True  # stays through a later fix; `runs` also counts an order that was only BLOCKED
+        for k in ("worktree", "branch", "status", "check"):
             if getattr(a, k): cur[k] = getattr(a, k)
         if a.status in ("ISSUED", "BUILDING") and cur.get("finished"):
-            cur.setdefault("runs", []).append([cur["started"], cur["finished"]])  # a fix run after DONE
+            cur.setdefault("runs", []).append([cur["started"], cur["finished"]])  # a fix run after DONE, or one that was BLOCKED
             cur["started"] = now()
         if a.status in ("ISSUED", "BUILDING") and not cur.get("started"):
             cur["started"] = now()
@@ -5060,6 +5377,9 @@ def _edit(a, d, st, slow, out):
             cur.pop("finished", None)
     elif a.cmd == "wait":
         if a.clear:
+            if re.fullmatch(r"esc-\d+\.md", Path(st.get("waiting") or "").name) and not answered(d / st["waiting"]):
+                sys.exit(f"tempo_state: {st['waiting']} has no answer: write it in its §6 Answer first, then clear the wait "
+                         "(orchestrator 4.3)")
             if st.get("waiting") and int(st.get("wait_seq") or 0):
                 out.notify_job = ("close", int(st["wait_seq"]))
             for k in ("waiting_since", "wait_kind", "notified_via", "refused"):
@@ -5107,13 +5427,28 @@ def _edit(a, d, st, slow, out):
         if not (a.kind and a.question is not None and a.choice is not None and a.why is not None):
             sys.exit("tempo_state: decide needs KIND, --question, --choice and --why (or --supersede D-n --gate ANSWER)")
         kind = a.kind.upper()
-        if kind in STOP_KINDS:
-            sys.exit(f"tempo_state: autopilot does not accept {kind} (orchestrator 4.5.1). Write the esc file, "
-                     f"run `wait`, and ask Jorge.")
+        asked = re.match(r"(?:esc-\d+|spec|plan)\.md\b", (a.source or "").strip())
+        judged = bool(asked) and (d / asked.group(0)).is_file() and (
+            asked.group(0).startswith("esc-") or GATE_FILES.get(kind) == asked.group(0))  # another kind may only quote them
+        if judged:
+            import tempo_asks
+            found = tempo_asks.critical(d / asked.group(0))
+            if found:
+                sys.exit(f"tempo_state: only Jorge answers {asked.group(0)}: {tempo_asks.CRITICAL[found[0]]} ({found[1]}) "
+                         f"(orchestrator 4.5.1). Run `wait`, and ask him.")
+            other = tempo_asks.not_recommended(d / asked.group(0), a.choice, a.question)
+            if other:
+                sys.exit(f"tempo_state: only the recommended option is taken without Jorge ({other}) (orchestrator 4.5.1). Name "
+                         f"the D-n in --question when the file has more than one, or run `wait` and ask him.")
+        elif a.session_pick:
+            sys.exit("tempo_state: --session-pick needs --from the esc-N.md, spec.md or plan.md that was answered")
+        elif kind in STOP_KINDS:
+            sys.exit(f"tempo_state: autopilot does not accept {kind} without its esc file (orchestrator 4.5.1). Write it, name "
+                     f"it with --from, and `tempo_asks.py critical` judges whether Jorge must answer.")
         last, c = (st["log"] or [[None] * 3])[-1], st["counters"]
         qa_limit = last[-3] in ("QA", "JOINT-QA") and last[-1] == "FAIL" and c.get("qa_limit") and c["qa"] >= c["qa_limit"]
-        refuse = ("a LOOP-LIMIT from QA" if kind == "LOOP-LIMIT" and qa_limit else
-                  "the second FIX-CHAIN" if kind == "FIX-CHAIN" and any(
+        refuse = ("a LOOP-LIMIT from QA without its esc file" if not judged and kind == "LOOP-LIMIT" and qa_limit else
+                  "the second FIX-CHAIN without its esc file" if not judged and kind == "FIX-CHAIN" and any(
                       x["kind"].upper() == "FIX-CHAIN" for x in st.get("decisions", [])) else
                   "a NEEDS-JORGE question" if "NEEDS-JORGE" in f"{a.question} {a.choice}".upper() else
                   "an option without a recommendation" if not (a.choice.strip() and a.why.strip()) else None)
@@ -5124,15 +5459,17 @@ def _edit(a, d, st, slow, out):
         if refuse:
             sys.exit(f"tempo_state: autopilot does not accept {refuse} (orchestrator 4.5.1). Write the esc file, "
                      f"run `wait`, and ask Jorge.")
-        costly = ("a COSTLY decision" if COSTLY_WORD.search(f"{a.question} {a.choice}") else None) or costly_source(d, a.question, a.source, kind)
+        costly = None if judged else ("a COSTLY decision" if COSTLY_WORD.search(f"{a.question} {a.choice}") else None) or costly_source(d, a.question, a.source, kind)
         if costly:
-            sys.exit(f"tempo_state: autopilot does not accept {costly} (orchestrator 4.5.1 COSTLY): the wrong reading costs "
-                     "data, access or a contract. Write the esc file of kind COSTLY, run `wait`, and ask Jorge.")
+            sys.exit(f"tempo_state: autopilot does not accept {costly} (orchestrator 4.5.1): the wrong reading costs "
+                     "data, access or a contract. Write the esc file of kind COSTLY and name it with --from: `tempo_asks.py critical` judges it.")
         if not a.not_a_source and MISSING_SOURCE.search(f"{a.question} {a.choice}"):
             sys.exit("tempo_state: this reads like a missing source (orchestrator 4.5.1.1). A stand-in for something "
                      "the ticket names is not a decision: raise MISSING-SOURCE and ask Jorge. If the missing thing is "
                      "not a source of truth (a git-ignored local file, a tool), pass --not-a-source \"<why>\".")
         e = {"at": now(), "kind": a.kind, "question": a.question, "choice": a.choice, "why": a.why, "from": a.source}
+        if a.session_pick:
+            e["by"] = "session"
         if a.instead_of or a.if_wrong:
             if not ((a.instead_of or "").strip() and (a.if_wrong or "").strip()):
                 sys.exit("tempo_state: --instead-of and --if-wrong come together: the reading not taken, and what changes if wrong")
@@ -5164,13 +5501,13 @@ def _edit(a, d, st, slow, out):
             if label.startswith("reviewer-") and not re.search(r"(?:^|/)review/[^/]+\.md$", output):
                 sys.exit(f"tempo_state: agent start: a reviewer's --output is the review file it writes "
                          f"(review/<lens>-r<N>.md, review/order-<NN>.md), not '{output}': the review audit "
-                         "(`reviews`, verifier AUDIT check 6) reads it there. The Agent tool's live output file goes "
+                         "(`reviews`, AUDIT check 6) reads it there. The Agent tool's live output file goes "
                          "to `watch --file` (orchestrator 2.7.0)")
             st["agents"][aid] = {"label": label, "output": output, "prompt": prompt, "started": now()}
             out.agents.append({"id": aid, "label": label, "output": output, **({"prompt": prompt} if prompt else {})})
             n = st["counters"].get("review_open")
             if n and re.search(rf"(^|/)(review/[^/]+-r{n}|findings-r{n})\.md$", output):
-                st["counters"].pop("review_open")  # the round's first reviewer (or its verifier) started
+                st["counters"].pop("review_open")  # the round's first reviewer started
         if a.action == "done":
             for aid in a.id:
                 st["agents"].pop(aid, None)
@@ -5195,7 +5532,7 @@ def _edit(a, d, st, slow, out):
                 if got.get("error"):
                     print(f"UNVERIFIED: {e['url']}: {got['error']}")
                 elif got.get("state") in ("MERGED", "CLOSED") and got["state"] != old_state:
-                    e["state"] = got["state"]
+                    record_pr(st, e, got["state"])
                     changed.append(e["url"])
                     print(f"REFRESH: {e['url']} {old_state} -> {e['state']}")
                 else:
@@ -5229,7 +5566,13 @@ def _edit(a, d, st, slow, out):
         else:
             if not e:
                 sys.exit(f"tempo_state: {a.url} is not one of the task's PRs (`pr list`)")
-            e["state"] = "MERGED" if a.action == "merged" else "CLOSED"
+            if a.action == "quiet":
+                try:
+                    e["quiet"] = {"at": now(), **json.loads(a.data or "{}")}
+                except (ValueError, TypeError) as why:
+                    sys.exit(f"tempo_state: pr quiet needs --data with a JSON object: {why}")
+            else:
+                record_pr(st, e, "MERGED" if a.action == "merged" else "CLOSED")
         print(f"PR: {e['url']}  STATE: {e['state']}  PRS: {len(st['prs'])}")
         for f in st["followups"]:
             if followup_ready(st, f):
@@ -5295,6 +5638,11 @@ def _lists(a, d, st):
             print(f"tempo_state: {st['task']} waits on nothing (status {st['status']})", file=sys.stderr)
             return 1
         print(waiting_line(d, st))
+        return 0
+    if a.cmd == "pr" and a.action == "watches":
+        import tempo_fleet  # only here: it knows where each PR's CI files are
+        prs = [{"url": u, "checkout": c, "files": str(f)} for u, _, c, f in tempo_fleet.pr_watches(d, st, str(d.parent.parent), over=a.url == "all")]
+        print(json.dumps({"prs": prs, "config": [*tempo_procs.config_python(), str(tempo_procs.CONFIG)]}, ensure_ascii=False))
         return 0
     if a.cmd == "pr" and a.action == "list":
         for e in sorted(st["prs"], key=lambda x: not x.get("main")):
@@ -5380,27 +5728,33 @@ def _run(argv, importing):
         i.add_argument(a, required=True)
     i.add_argument("--flow", required=True, choices=["FEATURE", "BUG", "WORKSPACE", "QA", "INV"])
     i.add_argument("--pr-base", help="this run's PR base, from --base (orchestrator 1.0.5)")
-    i.add_argument("--draft", action="store_true", help="open the PR as a draft and skip CI-WAIT (orchestrator 1.0.6)")
+    i.add_argument("--below", action="append", help="<commit>:<branch>:<PR url> of unmerged work the task builds on, from tempo_base.py pick (orchestrator 1.0.9)")
+    i.add_argument("--draft", action="store_true", help="open the PR as a draft; it is watched as a draft (orchestrator 1.0.6)")
+    i.add_argument("--fast", action="store_true", help="the fast lane (orchestrator 1.0.10)")
+    i.add_argument("--keep-lane", action="store_true", help="with --fast: Jorge set lane S himself, so no limit raises it")
     i.add_argument("--from", dest="from_task", help="the investigation task this one builds on (orchestrator 1.0.8)")
     i.add_argument("--mode", default="FULL", choices=["FULL", "PLAN-ONLY"])
     i.add_argument("--task-branch"); i.add_argument("--parent")
     i.add_argument("--review-limit", type=int, default=3); i.add_argument("--qa-limit", type=int, default=3)
     i.add_argument("--review-extensions", type=int, default=1); i.add_argument("--autopilot", action="store_true")
     i.add_argument("--explain", action="store_true", help="--explain: stop once before the build (orchestrator 1.0.4, 3.6.1)")
-    i.add_argument("--ci-limit", type=int, default=0, help="limits.ci_rounds: CI-WAIT fix rounds (0: the task never waits on CI)")
+    i.add_argument("--ci-limit", type=int, default=0, help="limits.ci_rounds: CI-WAIT fix rounds (0: the PR is not watched)")
     s_ = sp.add_parser("set"); s_.add_argument("dir")
     s_.add_argument("--lane", choices=["S", "M", "L", "TBD"]); s_.add_argument("--stage", choices=STAGES)
     s_.add_argument("--status", choices=STATUSES); s_.add_argument("--next"); s_.add_argument("--mode", choices=["FULL", "PLAN-ONLY"])
     s_.add_argument("--title"); s_.add_argument("--task-branch"); s_.add_argument("--base-commit"); s_.add_argument("--pr")
+    s_.add_argument("--base-branch"); s_.add_argument("--pr-base"); s_.add_argument("--below", action="append", help="the SET: line of tempo_base.py below, as it is")
     s_.add_argument("--review-limit", type=int); s_.add_argument("--review-extensions", type=int)
     s_.add_argument("--ci-limit", type=int, help="limits.ci_rounds, for a task started before CI-WAIT existed")
     s_.add_argument("--autopilot", choices=["on", "off"])
     s_.add_argument("--critical", choices=["on", "off"]); s_.add_argument("--pattern", choices=["on", "off"])
+    s_.add_argument("--fast", choices=["on", "off"], help="off when the task moves to lane M or L (orchestrator 3.1.1)")
     s_.add_argument("--leave-open", action="store_true", help="with DONE: end the task although a follow-up is still OPEN")
     s_.add_argument("--explain", choices=["on", "off"], help="off once Jorge answered the explanation (orchestrator 3.6.1)")
     s_.add_argument("--review-hold", choices=["off"], help="drop a held review count (Jorge chose to ship at LOOP-LIMIT)")
     s_.add_argument("--gate", help="Jorge's answer to the gate that turned critical on or off after TRIAGE")
-    s_.add_argument("--draft", choices=["on", "off"], help="the PR opens or stays a draft; no CI-WAIT while on (orchestrator 1.0.6)")
+    s_.add_argument("--draft", choices=["on", "off"], help="the PR opens or stays a draft (orchestrator 1.0.6)")
+    s_.add_argument("--linked", choices=["on", "off"], help="whether the PR and those below it are one GitHub stack; tempo_base.py link sets it")
     s_.add_argument("--from", dest="from_task", help="the investigation task this one builds on (orchestrator 1.0.8)")
     wa = sp.add_parser("watch"); wa.add_argument("dir"); wa.add_argument("--file", required=True, action="append", help="an agent's live output file; repeat it, each with its --agent, to watch several")
     wa.add_argument("--idle", type=float, default=900); wa.add_argument("--poll", type=float, default=30)
@@ -5419,6 +5773,7 @@ def _run(argv, importing):
     dc.add_argument("--from", dest="source")
     dc.add_argument("--not-a-source", help="why a question that mentions something missing is not a source of truth")
     dc.add_argument("--instead-of", help="the reading not taken (assumption form: chosen, instead of, if wrong)")
+    dc.add_argument("--session-pick", action="store_true", help="the session that runs the campaign or batch answered, not Jorge")
     dc.add_argument("--if-wrong", help="what changes if the choice turns out wrong")
     l = sp.add_parser("log"); l.add_argument("dir"); l.add_argument("stage", choices=STAGES); l.add_argument("artifact"); l.add_argument("result", choices=RESULTS)
     l.add_argument("--to", choices=[x for x in STAGES if x != "DONE"], help="the next stage, in the same write")
@@ -5428,6 +5783,7 @@ def _run(argv, importing):
     b.add_argument("--next", help="the next step, in the same write, when the round counts; {n} is the new count")
     w = sp.add_parser("wo"); w.add_argument("dir"); w.add_argument("wo")
     w.add_argument("--worktree"); w.add_argument("--branch"); w.add_argument("--status", choices=WO_STATUSES)
+    w.add_argument("--check", choices=["owed", "no"], help="owed: a sensitive L order that a later order builds on gets review/order-NN.md (orchestrator 3.8)")
     ov = sp.add_parser("overlap"); ov.add_argument("dir"); ov.add_argument("--head", required=True)
     wt = sp.add_parser("wait"); wt.add_argument("dir"); wt.add_argument("file", nargs="?"); wt.add_argument("--clear", action="store_true")
     wt.add_argument("--kind", choices=WAIT_KINDS, help="what the wait is for (default: external at CI-WAIT on pr.md, else question)")
@@ -5441,9 +5797,10 @@ def _run(argv, importing):
     ch.add_argument("--drop", action="store_true", help="mark the child dropped from the plan")
     tr = sp.add_parser("tracker"); tr.add_argument("dir")
     pz = sp.add_parser("pause"); pz.add_argument("dir"); pz.add_argument("--clear", action="store_true")
-    pr_ = sp.add_parser("pr"); pr_.add_argument("dir"); pr_.add_argument("action", choices=["add", "merged", "closed", "list", "refresh"])
+    pr_ = sp.add_parser("pr"); pr_.add_argument("dir"); pr_.add_argument("action", choices=["add", "merged", "closed", "list", "watches", "quiet", "refresh"])
     pr_.add_argument("url", nargs="?"); pr_.add_argument("--base"); pr_.add_argument("--checkout")
     pr_.add_argument("--depends-on", action="append", default=[], metavar="URL")
+    pr_.add_argument("--data", help="for quiet: the JSON of the verdict")
     fu = sp.add_parser("followup"); fu.add_argument("dir"); fu.add_argument("action", choices=["add", "done", "drop", "list"])
     fu.add_argument("id", nargs="?"); fu.add_argument("--text"); fu.add_argument("--after", action="append", default=[], metavar="URL")
     fu.add_argument("--why"); fu.add_argument("--ready", action="store_true")
@@ -5456,7 +5813,7 @@ def _run(argv, importing):
     sh = sp.add_parser("show"); sh.add_argument("dir"); sh.add_argument("--json", action="store_true")
     rv = sp.add_parser("reviews"); rv.add_argument("dir"); rv.add_argument("--head", required=True, help="the head the audit checks")
     rv.add_argument("--repo", help="the repo the commits are in (default: the folder that holds .tempo/)")
-    rv.add_argument("--order-check", action="store_true", help="limits.order_check is true: M and L orders owe review/order-NN.md")
+    rv.add_argument("--order-check", action="store_true", help="limits.order_check is true: orders marked `wo --check owed` owe review/order-NN.md")
     rv.add_argument("--record", action="store_true", help="keep the result with the task (review_audit) and as an event")
     rv.add_argument("--accepts", action="append", default=[], metavar="DIR",
                     help="also pass a head this task folder's decisions.md accepts for check 6 (a workspace child: the workspace task folder)")
@@ -5494,7 +5851,7 @@ def _run(argv, importing):
             print(f"LEDGER: {tempo_ticket.path(d, a.key).as_posix()}" if tempo_ticket.link(d, a.key, tid)
                   else f"LEDGER: NIL (no ledger for {a.key} yet: tempo_ticket.py init, unless its parent ticket has one: orchestrator 1.6.4.5)")
         return 0
-    if a.cmd == "reviews" and not a.record:  # the verifier's read-only AUDIT check 6: no event, no write
+    if a.cmd == "reviews" and not a.record:  # read-only: no event, no write
         result, missing, unreviewed, notes, classes = review_audit(d, load(d), a.head, review_repo(d, a.repo), a.order_check, a.accepts)
         print_audit(result, missing, unreviewed, notes, classes)
         return 1 if result == "FAIL" else 0
@@ -5503,7 +5860,7 @@ def _run(argv, importing):
         if len(ids) != len(a.file):
             sys.exit("tempo_state: watch needs one --agent per --file")
         return watch(d, list(zip(a.file, ids)), a.idle, a.poll, a.grace)
-    reads = (a.cmd == "show" or (a.cmd in ("pr", "followup") and a.action == "list")
+    reads = (a.cmd == "show" or (a.cmd in ("pr", "followup") and a.action in ("list", "watches"))
              or (a.cmd == "wait" and a.file is None and not a.clear))
     try:  # marks this session as a TEMPO session for the hooks; a command that only reads does not wait for a busy store
         register(d, tempo_procs.find_owner(), limit=0.2 if reads else None)
@@ -5532,15 +5889,23 @@ def _run(argv, importing):
     if a.cmd == "init":
         if is_task(d):
             sys.exit(f"tempo_state: {d} holds a task already; resume the task instead")
-        st = new_state(a.task, a.flow, a.title, a.base_branch, a.base_commit, a.task_branch, a.mode,
+        st = new_state(a.task, a.flow, a.title if a.parent else ticket_title(a.task, a.title), a.base_branch, a.base_commit, a.task_branch, a.mode,
                        a.parent, a.review_limit, a.qa_limit, a.review_extensions, a.autopilot, a.ci_limit)
         st["next"] = f"Run {st['stage']}"
+        st["flow_rules"] = FLOW_RULES
         if a.flow in REPORT_FLOWS and (a.parent or a.mode != "FULL" or a.explain or a.draft or a.pr_base or a.from_task):
             sys.exit(f"tempo_state: flow {a.flow} reports only: no --parent, --mode PLAN-ONLY, --explain, --draft, --pr-base or --from")
         if a.draft and (a.parent or a.flow == "WORKSPACE"):
             sys.exit(WORKSPACE_DRAFT)
+        if a.keep_lane and not a.fast:
+            sys.exit("tempo_state: --keep-lane goes with --fast")
+        if a.fast and (a.parent or a.flow not in ("FEATURE", "BUG") or a.mode != "FULL"):
+            sys.exit("tempo_state: the fast lane is for one feature or bug in one repo: no --parent, --mode PLAN-ONLY or other flow")
+        if a.fast: st["fast"] = True
+        if a.keep_lane: st["keep_lane"] = True
         if a.explain: st["explain"] = True
         if a.pr_base: st["pr_base"] = a.pr_base
+        if below_entries(a.below or ()): st["below"] = below_entries(a.below)
         if a.draft: st["draft"] = True
         if a.from_task: st["from"] = a.from_task
         if os.environ.get("TEMPO_FLEET"): st["fleet"] = os.environ["TEMPO_FLEET"]  # a tempo_fleet.py worker: how the fleet finds its task

@@ -67,6 +67,15 @@ class ReferenceRowsTest(unittest.TestCase):
         self.assertEqual(sorted(commands - named), [], "commands with no row in docs/commands.md")
         self.assertEqual(sorted(named - commands), [], "rows in docs/commands.md for commands that do not exist")
 
+    def test_the_docs_give_the_security_review_the_scripts_reasons(self):
+        """tempo_sensitive.py decides (review-rules 2.2), and a dependency or outside input alone is none of its codes."""
+        plugin, said = Path(__file__).resolve().parents[1], []
+        for p in (plugin / "README.md", *sorted((plugin / "docs").glob("*.md"))):
+            said += re.findall(r"(?i)(?:plus security when|security review joins)[^.)]*", p.read_text(encoding="utf-8"))
+        self.assertGreaterEqual(len(said), 3)
+        for words in said:
+            self.assertNotRegex(words, r"dependency|\binput\b|\bauth\b")
+
     def test_every_agent_and_skill_has_a_row(self):
         rows = set(table_rows(DOCS / "internals.md"))
         agents = {f"`agents/{p.name}`" for p in (PLUGIN / "agents").glob("*.md")}
@@ -174,11 +183,14 @@ class StoreDocsTest(unittest.TestCase):
         self.assertNotIn(-1, at, [w for w, i in zip(words, at) if i < 0])
         self.assertEqual(at, sorted(at), words)
 
+    def store_release(self):
+        """The changelog's entry of 0.54.0, the release that moved the state into the store."""
+        return next(x for x in (PLUGIN / "CHANGELOG.md").read_text(encoding="utf-8").split("\n## ") if "(0.54.0)" in x.split("\n")[0])
+
     def test_the_old_version_is_stopped_before_the_update(self):
         self.in_order(self.switching().split("**Do this in order.**", 1)[1], "Finish or stop campaigns and fleets", "Close every session of the older",
                       "claude plugin update tempo@jorgelrj-skills", "db import-files --dry-run", "**If the update came first.**")
-        unreleased = (PLUGIN / "CHANGELOG.md").read_text(encoding="utf-8").split("\n## ")[1]
-        self.in_order(unreleased, "finish or stop campaigns and fleets", "close every session of the older", "Then update",
+        self.in_order(self.store_release(), "finish or stop campaigns and fleets", "close every session of the older", "Then update",
                       "db import-files --dry-run")
 
     def test_the_way_back_warns_before_it_overwrites(self):
@@ -203,12 +215,11 @@ class StoreDocsTest(unittest.TestCase):
         self.assertNotIn(": To read the states", skill)
 
     def test_the_changelog_says_what_a_person_has_to_do(self):
-        text = (PLUGIN / "CHANGELOG.md").read_text(encoding="utf-8")
-        unreleased = text.split("## Unreleased", 1)[1].split("\n## ", 1)[0]
+        entry = self.store_release()
         for word in ("#273", "state.md", "db import-files --dry-run", "db import-files", "tempo.db.import-",
                      "uv python install 3.12", "no command to go back"):
-            self.assertIn(word, unreleased)
-        self.assertNotIn("Task state is still in the old files", unreleased)
+            self.assertIn(word, entry)
+        self.assertNotIn("Task state is still in the old files", entry)
 
 
 class NoStateFileTest(unittest.TestCase):

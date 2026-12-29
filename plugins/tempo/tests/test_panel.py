@@ -38,9 +38,9 @@ class Packaging(unittest.TestCase):
         self.assertIn("interface PluginState", (PLUGIN / "types" / "index.d.ts").read_text(encoding="utf-8"))
 
     def test_the_panel_only_reads(self):
-        """Its processes are tempo_dash.py list, prs and campaigns; its actions fill the prompt or copy, never run a stage."""
+        """Its processes are tempo_dash.py list, prs, campaigns and waiting; its actions fill the prompt or copy, never run a stage."""
         src = (PANEL / "register.tsx").read_text(encoding="utf-8")
-        self.assertEqual(sorted(set(re.findall(r"python\(\$, \['(\w+)'", src))), ["campaigns", "list", "prs"])
+        self.assertEqual(sorted(set(re.findall(r"python\(\$, \['(\w+)'", src))), ["campaigns", "list", "prs", "waiting"])
         self.assertEqual(src.count("$.process.run("), 1)
         self.assertNotIn("$.prompt.submit", src)
         self.assertNotIn("$.command.run(", src)

@@ -19,14 +19,14 @@ Task Execution & Multi-agent Pipeline Orchestrator. A Claude Code plugin that ta
 
 Four ideas hold it together:
 
-1. **One agent per stage, fresh context each time.** Triage, scouts, architect, builders, integrator, reviewers, verifier and QA are separate agents ([internals](docs/internals.md#agents)). The main session only orchestrates.
+1. **One agent per stage, fresh context each time.** Triage, scouts, architect, builders, integrator, reviewers and QA are separate agents ([internals](docs/internals.md#agents)). The main session only orchestrates.
 2. **Documents, not chat, between agents.** Each handoff has fixed numbered sections, tagged criteria (`AC-n`) and findings (`F-n`), and exact paths and commands. A checker refuses a document that is missing a section.
-3. **Work Orders with their own files.** The Spec is cut into Work Orders whose file scopes do not overlap. Builders run in parallel, each in its own git worktree, and the integrator merges them into one task branch.
+3. **Work Orders with their own files.** The Spec is cut into Work Orders whose file scopes do not overlap. Builders run in parallel, each in its own git worktree, and a script merges them into one task branch.
 4. **Loops with limits.** Review findings and QA failures go back to the builders, round by round, up to the limits in your config. Past a limit, you decide.
 
 ## Start with project docs
 
-TEMPO's agents read the project's own docs before they read the code: scouts start from the index, the architect follows the ADRs and conventions, and reviewers hold the diff to the rule docs. Before your first task on a repo:
+TEMPO's agents read the project's own docs before they read the code: the architect and the scouts start from the index, the architect follows the ADRs and conventions, and reviewers hold the diff to the rule docs. Before your first task on a repo:
 
 ```text
 /tempo:init          # write .tempo/config.yaml for this repo and this machine
@@ -43,12 +43,12 @@ TEMPO's agents read the project's own docs before they read the code: scouts sta
 | A bug with an error, stack trace, steps or a file | `/tempo:bug <report>` |
 | Only a user's complaint | `/tempo:bug <their words>`: TEMPO investigates first |
 | Something to think through before building | `/tempo:plan <request>`, then `/tempo:resume <task-id> build` |
-| A small, clear change | `/tempo:feature --quick <request>` |
+| A small, clear change | `/tempo:feature --quick <request>`, or `--fast` for the shorter [fast lane](docs/flows.md#the-fast-lane) |
 | A change across several repos | any of the above, from a [workspace](docs/workspaces.md) folder |
 | Questions to answer before planning | `/tempo:investigate <questions>`, then `/tempo:feature --from <inv-id> <request>` |
 | Someone's PR to check against its criteria | `/tempo:qa <PR>`: report only; `--post` puts the report on the PR |
 | A change to an open TEMPO PR | `/tempo:feature --onto <task-id> <change>` |
-| Work that must build on another branch, or stay a draft | `--base <branch>`, `--draft` on `/tempo:feature`, `/tempo:bug` or `/tempo:plan` |
+| Work that must build on another branch, or stay a draft | `--needs <branch>`, `--base <branch>`, `--draft` on `/tempo:feature`, `/tempo:bug` or `/tempo:plan` |
 | Several tickets to run at once | `/tempo:fleet <one per line>`: one session each, on autopilot ([fleet.md](docs/fleet.md)) |
 | A sprint, epic or board with dependencies | `/tempo:campaign --sprint <ID>` (or `--epic`, `--jql`, `--board`, a GitHub project): planned once, run to the end on the fleet, waiting out usage limits by itself ([campaign.md](docs/campaign.md)) |
 
@@ -57,10 +57,10 @@ Triage sizes each task into a lane, and the lane decides which stages run:
 | Lane | Size | Stages | Rough time |
 |---|---|---|---|
 | S | 1 to 3 production files | Work Order from the Task Card, Build, correctness review, QA, PR | ~15 min |
-| M | 4 to 8 files in one area | 2 scouts, Spec and Work Orders, Build, correctness and spec review, QA, PR | ~25 min |
-| L | more, or a new design, schema or dependency | 3 scouts, Spec, spec pre-check, your approval, parallel Build, three-lens review, QA, PR | 60+ min |
+| M | 4 to 8 files in one area | Scripted search, one plan (Spec and Work Orders), Build, correctness and spec review, QA, PR | ~25 min |
+| L | more, or a new design, schema or dependency | Scripted search, up to 2 scouts, one plan, an independent plan check, your approval, parallel Build, three-lens review, QA, PR | 60+ min |
 
-Security review joins any lane when the change touches auth, external input, secrets, money or a dependency. QA runs in every lane. Every flag is in [commands.md](docs/commands.md).
+Security review joins any lane when a script finds that the change deletes or overwrites data, migrates it, opens access, holds secrets, touches money, runs commands or kills processes, or when the task is Critical. QA runs in every lane. Every flag is in [commands.md](docs/commands.md).
 
 ## First steps
 
@@ -82,15 +82,17 @@ Details, updates and loading from a checkout: [install.md](docs/install.md).
 | EXPLAIN (optional) | only with `--explain`: a plain-words account of what will be built, before it is |
 | PLAN | a plan-only run, or a workspace task: approve the plan |
 | CRITERIA | `/tempo:qa` without `--auto`: approve the criteria it will check |
-| PR | always: review the PR and the decisions TEMPO took, and merge |
+| PR | only when a confirmed HIGH finding could not be fixed: open the PR with that risk, or not |
 
-Escalations stop it too, on autopilot as well for the ones that need you: a COSTLY decision (a wrong reading that would cost data, access or a cross-repo contract), a bug that will not reproduce, a fix that changes intended behaviour, anything hard to undo, a source it cannot open, a loop past its limit. The full table, and what autopilot changes, is in [flows.md](docs/flows.md#where-you-are-needed).
+A task ends when its PR is green and quiet: every check passed and every comment is handled. You review it and merge it. To change it later, run the `/tempo:feature --onto <task-id> <change>` line the final message gives.
+
+Escalations stop it too: a bug that will not reproduce, a fix that changes intended behaviour, anything hard to undo, a source it cannot open, a loop past its limit. With `--auto`, and in a campaign or a batch after your yes, only a short critical list still does: lost data, secrets or money, opened permissions, a HIGH finding shipped, changed scope, a missing source, and a question with no recommendation. The full table, and the list, are in [flows.md](docs/flows.md#where-you-are-needed).
 
 ## Notifications
 
 A run that stops for you can go unseen. When a run waits on you, TEMPO's own script sends the alert, so it reaches your phone with or without a push tool in the session. Nothing is sent until you set a channel up, except the desktop banner.
 
-- **What is sent.** An alert the moment a run waits on a question (a watched fleet or campaign worker's can come later, next point), then reminders after 15, 60 and 240 minutes. Reminders also show on the desktop and their title ends with `(waiting <age>)`. If the first alert was lost (the machine slept, the session ran an older plugin), the next scheduled check sends it. A wait on CI, a merge or a reviewer is `external` (one reminder, at 240 minutes); a pause you asked for sends nothing. A wait open more than 3 days gets no reminders. Fleet workers that get BLOCKED, STALLED or FAILED reach Pushover, and the Slack destination of the worker's repo, too.
+- **What is sent.** An alert the moment a run waits on a question (a watched fleet or campaign worker's can come later, next point), then reminders after 15, 60 and 240 minutes. Reminders also show on the desktop and their title ends with `(waiting <age>)`. If the first alert was lost (the machine slept, the session ran an older plugin), the next scheduled check sends it. A wait on someone else is `external` (one reminder, at 240 minutes); a pause you asked for sends nothing. Everything else on the list of `/tempo:waiting` sends one alert too, and the same reminders until it is settled: a PR that waits on your merge (one reminder, at 240 minutes), a question a campaign or fleet session asked you by itself, a campaign that reached its cap, a session that ended in the middle of a task, a permission prompt that nobody answered for two minutes, a blocked, stalled or failed worker (its first alert is the fleet's own). A wait open more than 3 days gets no reminders. Fleet workers that get BLOCKED, STALLED or FAILED reach Pushover, and the Slack destination of the worker's repo, too.
 - **Who is alerted when, for a fleet or campaign worker's question.** While a session watches the worker, its question is held: no alert, reminder or digest row on any channel. Watching means the watcher runs: for a fleet worker the fleet watcher of the session that started it or of its repo, for a campaign node a watcher of its campaign; a `status --wait` that returned with a change counts for one more time limit. The alert goes out when that session asks you (it runs `tempo_notify.py relay <file>`), when the question is `notify.session_hold_minutes` old (default 10, `0` holds nothing; it can come up to 1 minute early), or within 15 seconds of the watcher stopping, with no scheduled check needed. A watcher not heard from for 5 minutes counts as stopped. With no watching session the alert goes out at once. A question the session answered with its own pick stays silent, unless the queued answer is dropped or refused, the same question is reported again, or it is relayed; a pick made while two or more children of a workspace worker wait silences none. An answer in your own words changes nothing. `external` and `pause` waits, waits of a task that is no worker, and BLOCKED, STALLED and FAILED workers are never held. A held question still shows in `/tempo:notify list`.
 - **Quiet hours.** With `quiet_hours`, nothing goes to Pushover or Slack inside it (the desktop banner is silent). At the first check after it ends, one digest per channel lists the open questions, the stale ones with their dismiss command, and the fleet workers blocked, stalled or failed overnight. It is sent even when no question is open, replaces the reminders due at that moment, and never replaces a Pushover emergency alert.
 
@@ -129,12 +131,12 @@ A repo that names none sends nothing to Slack. A repo with no Slack setting of i
 
 **One channel, or both.** Set only what you want: Pushover alone, Slack alone, or both (each message goes to every active channel). A channel is active when its secrets are set and its `enabled` is not false; Slack is active for a repo only when the repo names a destination or holds an inline secret.
 
-**Env vars.** `TEMPO_PUSHOVER_USER_KEY` and `TEMPO_PUSHOVER_APP_TOKEN` work too, as does `${env:NAME}` in the file, inside a Slack destination as well. `TEMPO_SLACK_WEBHOOK_URL`, `TEMPO_SLACK_BOT_TOKEN` and `TEMPO_SLACK_CHANNEL` are no longer read: a set one gives a `WARN:` that points to `${env:<VAR>}` inside a destination. A Slack key (`webhook_url`, `bot_token`, `channel` or `mention`) given as `${env:NAME}`, in a destination or in the repo's own Slack setting, reaches the alert at `wait` time but not the scheduled reminders and digests, which run outside your shell; `status` and `install` name each such key and say whether reminders and digests still reach Slack without it. Put the value in the user notify file (a destination) or in the repo's `.tempo/config.local.yaml` (its own setting). Windows gets the alert at `wait` time, and `install` refuses there: for reminders, schedule the command `install` prints (`python <plugin>/skills/orchestrator/scripts/tempo_notify.py tick`) every few minutes with Task Scheduler.
+**Env vars.** `TEMPO_PUSHOVER_USER_KEY` and `TEMPO_PUSHOVER_APP_TOKEN` work too, as does `${env:NAME}` in the file, inside a Slack destination as well. `TEMPO_SLACK_WEBHOOK_URL`, `TEMPO_SLACK_BOT_TOKEN` and `TEMPO_SLACK_CHANNEL` are no longer read: a set one gives a `WARN:` that points to `${env:<VAR>}` inside a destination. A Slack key (`webhook_url`, `bot_token`, `channel` or `mention`) given as `${env:NAME}`, in a destination or in the repo's own Slack setting, reaches the alert at `wait` time but not the scheduled reminders and digests, which run outside your shell; `status` and `install` name each such key and say whether reminders and digests still reach Slack without it. Put the value in the user notify file (a destination) or in the repo's `.tempo/config.local.yaml` (its own setting). On Windows `install` adds a Task Scheduler task of your own user, no administrator needed; it runs while you are logged on.
 
 | Command | Does |
 |---|---|
 | `/tempo:notify test` | sends one test message to each active channel; the Slack line names the destination |
-| `/tempo:notify install` | installs the scheduled check (every `notify.tick_minutes`, 5 by default) for reminders and the digest; `status` shows it, `uninstall` removes it |
+| `/tempo:notify install` | installs the scheduled check (every `notify.tick_minutes`, 5 by default) for reminders and the digest, which also finishes each task after its PR merged (ticket, local docs, worktrees, branches); then tests `gh` and the ticket tool from the job itself; `status` shows it, `uninstall` removes it |
 | `/tempo:notify list`, `dismiss <task>` | shows open waits, each with its Slack destination (`slack:<name>`, or `slack:inline`); stops the reminders for one (a task id two repos share needs the task folder, `dismiss <path>/.tempo/T-001`; TEMPO lists the folders when it cannot tell) |
 
 To turn it all off: `notify.enabled: false`, or `enabled: false` on one channel (`pushover`, `slack`, `desktop`). Every key is in [docs/config.md](docs/config.md#notify).
@@ -162,23 +164,23 @@ To pick a task up again:
 | It waits on a question | `/tempo:resume <task-id> <your answer>` |
 | A plan is approved | `/tempo:resume <task-id> build` |
 | Review hit its round limit | `/tempo:resume <task-id> review-limit <N>` |
-| CI-WAIT ran out of rounds | `/tempo:resume <task-id> ci-limit <N>` |
+| The PR ran out of fix rounds | `/tempo:resume <task-id> ci-limit <N>` |
 | A bug reporter answered | `/tempo:resume <task-id> reporter: <their words>` |
 | The PR got comments after the task ended | `/tempo:resume <task-id> <what to change>` |
 
-When tasks pile up, `/tempo:cleanup` removes finished worktrees and branches, `/tempo:distill` saves the rules you gave into `.tempo/rules.md` and archives the sessions, `/tempo:stale` finds tasks nobody will resume, drops them on your yes and archives them, `/tempo:drop` drops one task with a reason, and `/tempo:sweep` stops leftover processes.
+When tasks pile up, `/tempo:cleanup` finishes merged tasks (ticket, local docs, worktrees, branches; the scheduled job of `/tempo:notify install` does it by itself), `/tempo:distill` saves the rules you gave into `.tempo/rules.md` and archives the sessions, `/tempo:stale` finds tasks nobody will resume, drops them on your yes and archives them, `/tempo:drop` drops one task with a reason, and `/tempo:sweep` stops leftover processes.
 
 ## Review and QA are different checks
 
-Review reads the diff: one reviewer per lens (correctness, security, spec and conventions), then a verifier that drops false positives and ranks the rest. QA uses the product: it starts the app and checks each acceptance criterion as a user would, with a screenshot or a saved response as proof. A change can pass review and fail QA. A review lens that did not run blocks the PR until a full review round runs it, and a live QA failure is run twice from fresh state before it counts. The QA report goes on the PR as a comment, with the screenshots attached. With CI-WAIT on, TEMPO also watches the PR's checks and review comments and fixes what they report. See [review-and-qa.md](docs/review-and-qa.md).
+Review reads the diff: one reviewer per lens (correctness, security, spec and conventions), each walking its own finding in the code before it raises it; a script merges and ranks them, and a second reviewer checks every HIGH one. A change that deletes, migrates, opens access, holds secrets, touches money or runs commands always gets the security lens. QA uses the product: it starts the app and checks each acceptance criterion as a user would, with a screenshot or a saved response as proof. A change can pass review and fail QA. A review lens that did not run blocks the PR until a full review round runs it, and a live QA failure is run twice from fresh state before it counts. The QA report goes on the PR as a comment, with the screenshots attached. TEMPO then watches the PR's checks and review comments, fixes what they report, and ends the task when the PR is green and quiet. See [review-and-qa.md](docs/review-and-qa.md).
 
 ## Several repos
 
-Run any task command from a folder that holds several repos and has `.tempo/workspace.yaml`. TEMPO scouts each repo, writes one plan with a slice per repo and typed dependencies, stops for your approval, runs one child task per repo (each ending in its own PR), runs a joint QA across them, and marks the PRs ready in merge order. See [workspaces.md](docs/workspaces.md).
+Run any task command from a folder that holds several repos and has `.tempo/workspace.yaml`. TEMPO scouts each repo, writes one plan with a slice per repo and typed dependencies, stops for your approval, runs one child task per repo (each ending in its own PR), runs a joint QA across them, and marks the PRs ready, except one that must merge after another. See [workspaces.md](docs/workspaces.md).
 
 ## Before adopting
 
-- **Hooks.** The plugin installs guards on Bash, Write and Edit. In a TEMPO session they refuse a push to the base branch, a force push without a lease, a remote branch delete, detached processes and kills by name, and writes by a judging agent outside its own documents. Outside TEMPO sessions they only refuse pushing a `tempo/` branch. They guard against mistakes, not attacks: protect your base branch on the forge too. See [safety.md](docs/safety.md).
+- **Hooks.** The plugin installs guards on Bash, PowerShell, Write and Edit (on PowerShell only for pushes and detached processes). In a TEMPO session they refuse a push to the base branch, a force push without a lease, a remote branch delete, detached processes and kills by name, and writes by a judging agent outside its own documents. Outside TEMPO sessions they only refuse pushing a `tempo/` branch. They guard against mistakes, not attacks: protect your base branch on the forge too. See [safety.md](docs/safety.md).
 - **Network.** At each session start, `hooks/check_update.py` fetches TEMPO's `plugin.json` from GitHub to tell you about updates. PRs, checks and comments go through `gh` as your account.
 - **`gh auth`.** Sign `gh` in on every machine that runs TEMPO.
 - **Local files.** Task folders, config and saved rules stay in `.tempo/` in your repo (listed in `.git/info/exclude`) and in `~/.cache/tempo/`. The state of the tasks is in the store, `~/.tempo/tempo.db`. The first command of this version imports the state files and fleet records an older TEMPO wrote: it saves them in one Backup per group next to the store (`tempo.db.import-tasks-<date>-<digest>.tar.gz`, `tempo.db.import-fleet-<date>-<digest>.tar.gz`), then deletes them. An older TEMPO cannot read the store. A Backup holds private data, and TEMPO never deletes one. Read [safety.md](docs/safety.md#switching-from-0531-or-earlier) before you update.

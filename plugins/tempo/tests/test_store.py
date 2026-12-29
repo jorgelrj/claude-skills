@@ -778,13 +778,11 @@ class NotImported(NotImportedReaders, NotImportedScripts):
                 call()
             self.assertRegex(str(caught.exception), r"\Anotify, 1 old files: run .* db import-files\Z")
 
-    def test_the_commands_that_stale_and_audit_start_start_no_import(self):
-        import tempo_audit
+    def test_the_commands_that_stale_starts_start_no_import(self):
         import tempo_stale
         done = subprocess.CompletedProcess([], 0, "REVIEWS: OK\n", "")
         with mock.patch.object(subprocess, "run", return_value=done) as run:
             tempo_stale.call_state(["set", self.task])
-            tempo_audit.check_reviews(self.task, self.repo, types.SimpleNamespace(head="x", order_check=False))
         for call in run.call_args_list:
             words = call.args[0]
             self.assertEqual(words[words.index(str(SCRIPTS / "tempo_state.py")) + 1], "--no-import", words)
@@ -808,9 +806,8 @@ class ArchivedChildren(Case):
         self.assertEqual([Path(f).name for f in tempo_procs.children_of(self.task)], ["T-002"])
         self.assertEqual([name for name, _, _ in tempo_state.live_children(st)], ["a"])
         node = {"task_dir": str(self.task), "prs": [{"url": url(n), "state": "OPEN"} for n in (2, 3)]}
-        heads, left = tempo_campaign.node_branches({"nodes": {"n": node}}, "n")
-        self.assertEqual(([h["branch"] for h in heads], left), (["feat/2"], [url(3)]))
-        self.assertNotIn("feat/3", tempo_campaign.node_branch_map({"nodes": {"n": node}}))
+        heads = tempo_campaign.node_branches({"nodes": {"n": node}}, "n")
+        self.assertEqual([h["branch"] for h in heads], ["feat/2"])
 
 
     @unittest.skipIf(os.name == "nt", "a symlink needs a right")
@@ -1678,10 +1675,10 @@ class Kinds(Case):
         self.assertEqual([k for k, _ in unread], [str(self.task)])
 
     def test_a_new_kind_needs_only_a_table_and_an_entry(self):
-        table = tempo_db.Migration(3, (tempo_db._table("notes", "uid TEXT PRIMARY KEY", "name TEXT NOT NULL",
+        table = tempo_db.Migration(tempo_db.SCHEMA + 1, (tempo_db._table("notes", "uid TEXT PRIMARY KEY", "name TEXT NOT NULL",
                                                        "value TEXT NOT NULL", "UNIQUE (machine_id, name)"),), True)
         kind = tempo_state.Kind("notes", ("name",), True, "fleet", "make")
-        with mock.patch.multiple(tempo_db, MIGRATIONS=[*tempo_db.MIGRATIONS, table], SCHEMA=3), \
+        with mock.patch.multiple(tempo_db, MIGRATIONS=[*tempo_db.MIGRATIONS, table], SCHEMA=tempo_db.SCHEMA + 1), \
                 mock.patch.dict(tempo_state.KINDS, {"note": kind}):
             tempo_state.change_record("note", "b", lambda rec: rec.update(text="two"))
             tempo_state.change_record("note", "a", lambda rec: rec.update(text="one"))
@@ -2496,7 +2493,7 @@ class Export(Case):
         first = self.filled()
         header, *rows = self.lines(first)
         header = json.loads(header)
-        self.assertEqual((header["format"], header["schema"]), ("tempo-export", 2))
+        self.assertEqual((header["format"], header["schema"]), ("tempo-export", tempo_db.SCHEMA))
         self.assertRegex(header["time"], r"Z$")
         self.assertTrue(header["machine_id"])
         tables = [json.loads(r)["table"] for r in rows]
@@ -2604,7 +2601,7 @@ class Export(Case):
         self.refused(write("hello"), "not an export")
         self.refused(write(""), "not an export")
         self.refused(self.tmp / "none.jsonl", "none.jsonl")
-        self.refused(write(json.dumps({**json.loads(header), "schema": 3}), *rows), "newer schema")
+        self.refused(write(json.dumps({**json.loads(header), "schema": tempo_db.SCHEMA + 1}), *rows), "newer schema")
         self.refused(write(header, *rows[:-1], json.dumps({"table": "leases", "row": {}})), "not an export")
         tempo_state.change(self.task, lambda st: st.update(next="two"))
         self.refused(first, "T-001", "differs")
@@ -2647,8 +2644,8 @@ class Export(Case):
         self.made()
         self.newer()
         out = db(self, "export", self.tmp / "a.jsonl", code=5)
-        self.assertIn("schema 3", out)
-        self.assertIn("knows schema 2", out)
+        self.assertIn(f"schema {tempo_db.SCHEMA + 1}", out)
+        self.assertIn(f"knows schema {tempo_db.SCHEMA}", out)
         self.assertEqual(list(self.tmp.glob("*a.jsonl*")), [])
 
     def test_an_older_plugin_refuses_to_load(self):
@@ -2656,8 +2653,8 @@ class Export(Case):
         path = self.newer()
         before = dump(path)
         out = db(self, "load", first, code=5)
-        self.assertIn("schema 3", out)
-        self.assertIn("knows schema 2", out)
+        self.assertIn(f"schema {tempo_db.SCHEMA + 1}", out)
+        self.assertIn(f"knows schema {tempo_db.SCHEMA}", out)
         self.assertEqual(dump(path), before)
 
     def test_export_never_replaces_a_store_that_came_there(self):
@@ -2726,7 +2723,7 @@ class Export(Case):
         self.assertFalse((self.tmp / "cache" / "tempo.db").exists())
         self.made()
         out = db(self, "status")
-        for said in (str(self.tmp / "cache" / "tempo.db"), "version 2", "min_plugin 1", "wal", "SQLite 3.", "AGENT RUNS: 0"):
+        for said in (str(self.tmp / "cache" / "tempo.db"), f"version {tempo_db.SCHEMA}", "min_plugin 1", "wal", "SQLite 3.", "AGENT RUNS: 0"):
             self.assertIn(said, out)
 
 
@@ -3378,7 +3375,7 @@ class Broken(Case):
     def test_a_newer_schema_may_have_other_columns(self):
         pristine = self.pristine_home_store()
         columns = [c for c in tempo_db.columns("schema_info") if c not in ("copied_from", "moved_to")]
-        before = self.reshape(pristine, columns, ("min_plugin", "3"))
+        before = self.reshape(pristine, columns, ("min_plugin", str(tempo_db.SCHEMA + 1)))
         for args in (("status",), ("export", self.tmp / "b.jsonl"), ("new",)):
             with self.subTest(args[0]):
                 self.assertIn("update TEMPO", db(self, *args, code=5))
@@ -3465,8 +3462,8 @@ class Broken(Case):
             con.execute("PRAGMA page_size=512")
             for statement in (s for m in tempo_db.MIGRATIONS for s in m.sql):
                 con.execute(statement)
-            con.execute("INSERT INTO schema_info VALUES (1, 2, 1, 'Zq-store', 'Zq-from', ?, 'Zq-machine', 'Zq-then', "
-                        "1)", (moved_to,))
+            con.execute("INSERT INTO schema_info VALUES (1, ?, 1, 'Zq-store', 'Zq-from', ?, 'Zq-machine', 'Zq-then', "
+                        "1)", (tempo_db.SCHEMA, moved_to))
             made = {}
             tables = [row[0] for row in con.execute("SELECT name FROM sqlite_master WHERE type = 'table' AND "
                                                     "name != 'schema_info' ORDER BY rowid")]
@@ -3630,13 +3627,13 @@ class Broken(Case):
     def test_new_leaves_a_newer_plugins_store(self):
         self.made()
         path = tempo_db.location()["location"]
-        raw(path, "UPDATE schema_info SET version = 3, min_plugin = 3")
+        raw(path, "UPDATE schema_info SET version = version + 1, min_plugin = version + 1")
         self.assertIn("update TEMPO", db(self, "new", code=5))
         self.assertEqual(list(Path(path).parent.glob("*broken*")), [])
 
     def test_every_script_refuses_a_newer_plugins_store_with_one_line(self):
         self.made()
-        raw(tempo_db.location()["location"], "UPDATE schema_info SET version = 3, min_plugin = 3")
+        raw(tempo_db.location()["location"], "UPDATE schema_info SET version = version + 1, min_plugin = version + 1")
         root = self.repo / ".tempo"
         for script, *args in (("tempo_stale", "scan", "--offline", "--root", self.repo), ("tempo_distill", "list"),
                               ("tempo_branches", "finish", "--repo", self.repo, "--task", self.task),
@@ -3733,7 +3730,7 @@ class WaysOn(Case):
         if kind == "a damaged row":
             raw(path, "UPDATE schema_info SET version = 'x'")
         elif kind == "newer":
-            raw(path, "UPDATE schema_info SET version = 3, min_plugin = 3")
+            raw(path, "UPDATE schema_info SET version = version + 1, min_plugin = version + 1")
         elif kind == "moved nowhere":
             raw(path, "UPDATE schema_info SET moved_to = ?", (str(self.tmp / "elsewhere" / "none.db"),))
         elif kind == "with rows":

@@ -6,19 +6,19 @@ language: en        # BCP 47 tag (en, pt-BR, es): the language of what TEMPO wri
 commands:
   test: null        # detected from the repo when null
   test_one: null
-  test_local: null  # gates.full_bars: ci only: the test-one command that skips what only CI runs
-  test_related: null  # the tests related to the changed files, with {files}; for the next version, not used yet
+  test_local: null  # test_one for this machine, when it has to skip what only CI can run
+  test_related: null  # the runner's own related-tests command, with {files}; it replaces the search for importing tests
   build: null
-  build_scoped: null  # build for one package, with {package}: NARROW and LOCAL integrates run it per touched package
+  build_scoped: null  # build for one package, with {package}: an integrate that builds runs it per touched package
   typecheck: null
   lint: null
   lint_scoped: null   # lint for one package, with {package}, as build_scoped
   run_app: null
-targets: []        # extra platform test runs: [{name, command, paths, scoped_command?, advisory?, run?}]; run: ci never runs locally
+targets: []        # extra platform test runs: [{name, command, paths, scoped_command?, advisory?, run?}]; a task runs only scoped_command; run: ci never runs locally
 tests:
-  always: []       # test files run at every NARROW integrate, whatever packages it touches
-  slow: []         # test files run filtered by builders and QA, whole once at the integrate after the last wave
-  when: []         # [{paths, run}]: test files to run when a change touches paths; for the next version, not used yet
+  always: []       # test files run at every integrate of a code change, whatever it touches
+  slow: []         # test files run filtered by builders and QA; an affected one runs whole once, at the integrate after the last wave
+  when: []         # [{paths, run}]: test files to run when a change touches paths; for tests no import leads to (contract, end-to-end)
 qa:
   live: true       # QA shows each criterion working in the running product; false only for a repo with nothing to run (a library)
   surfaces: []     # what QA starts and watches, in start order: [{name, kind, start, ready?, stop?, url?, health?, screenshot?, needs?, paths?}]
@@ -26,8 +26,7 @@ qa:
   seed: null       # command that creates the data and accounts QA needs, run once after the surfaces are up
   limitations: []  # what QA here cannot reach: [{name, why}]; such criteria are Live: NONE (external: <name>: ...)
 gates:
-  full_bars: on_demand    # on_demand: Integrate runs NARROW bars; the full suite runs for critical changes and on /tempo:verify. integrate: every task's final integrate runs it. verify: never inside a task, only on /tempo:verify or the branch the task merges into. ci: LOCAL bars (touched tests, one typecheck, lint); the PR's CI runs the rest
-  full_paths:             # a change to one of these is wide enough to run FULL bars
+  full_paths:             # lockfiles and toolchain pins: a change to one runs the build too
     - "**/pubspec.lock"
     - "**/melos.yaml"
     - "**/pnpm-lock.yaml"
@@ -39,7 +38,7 @@ gates:
     - "**/go.sum"
     - "**/.fvmrc"
   no_code_paths: []      # globs added to the built-in no-code set (*.md, .rst, .txt and .adoc under docs/, images, LICENSE); a diff of only these runs BARS: NONE
-  fast_lane: false       # for the next version, not used yet
+  fast_lane: false       # true: small, clear requests take the fast lane; --fast and --no-fast win over it
 git:
   base_branch: main
   branch: "{type}/{ticket}"    # pushed, opens the PR: feat/AV-1, fix/fix-safari-export. {ticket} is the key, else a slug
@@ -62,6 +61,8 @@ pr:
   reviewers: []           # whose comment verdict CI-WAIT reads: [{login, blocked: [texts], suggestions: [texts], approved: [texts]}]
   reviewer_wait_minutes: 30  # how long CI-WAIT waits for their answer, from the push or the last check's end
   open_findings: block    # their new comments under a verdict that is not blocked: block (handle each) | list (only report)
+  review_max_lines: 2000  # a PR with more changed lines is named as too large to review well; never stops a run; 0: off
+  review_max_files: 100   # the same for its files. Tests count, lockfiles and generated files do not
   qa_comment: true        # post the QA report the push rests on as a PR comment, screenshots attached (orchestrator 3.12.2)
 worktree:
   copy: []
@@ -78,13 +79,12 @@ limits:
   review_extensions: 1
   narrow_fix_lines: 40
   qa_rounds: 3
-  ci_rounds: 0            # above 0: after SHIP the task waits on the PR's checks (CI-WAIT), fixes them, and ends when the PR merges
-  merge_wait_minutes: 10  # a workspace PR green and approved this long and only waiting on a merge parks its parent WAITING (6.8.1); 0 = off
+  ci_rounds: 3            # after SHIP the task watches its PR (CI-WAIT) and ends when it is green and quiet; at most this many fix rounds (0 = no watch)
   repro_hypotheses: 3
   repro_minutes: 30
   split_orders: 4         # more Work Orders than this: HANDOFF splits the task into stacked slices (0 = off)
   split_criteria: 30      # more criteria than this also splits (0 = off)
-  order_check: true       # quick review of each Work Order's diff before it integrates (M and L lanes)
+  order_check: true       # quick review of a Work Order whose diff is sensitive and that a later order builds on (L lane)
   spec_slice_kb: 30       # Spec larger than this: each order carries the terms and design it needs (0 = off)
   heavy_max_load: 1.5     # a heavy run waits, holding its slot, while the 1-minute load per CPU is above this (0 = off)
   heavy_min_free_mb: 0    # ...or while free memory is under this many MB (0 = off)
@@ -109,11 +109,11 @@ fleet:                    # tempo_fleet.py and /tempo:fleet: several tasks at on
   poll_seconds: 30
   notify: true            # OS notification when a worker waits on you, stalls or ends
 campaign:                 # tempo_campaign.py and /tempo:campaign: a planned batch run on the fleet; read at start
-  delivery: stack         # stack: one PR per repo at the end, combining the nodes' branches; per-node: one PR per node
+  delivery: stack         # stack: PRs that build on each other form one GitHub stack; per-node: they are not linked
   max_weight: 6           # sum of the weights of the campaign's nodes that may hold a start at once
   lane_weight: {S: 1, M: 2, L: 3}  # a node's weight by lane, when the plan gives none
   heavy_weight: 1         # added for a node that needs an emulator, simulator or live QA
-  lane_hours: {S: 0.75, M: 2, L: 4}  # estimate per node while the fleet ledger has under 3 DONE rows for the lane
+  lane_hours: {S: 0.75, M: 2, L: 4}  # middle of the estimated range per node while the fleet ledger has under 3 DONE rows for the lane
   retries: 1              # automatic retries of a FAILED node (none for "run ended with no task folder")
   max_usd: null           # campaign cap in USD; headless runs report it, hc and tmux workers' status lines keep it
   max_hours: null         # campaign cap in wall-clock hours since start

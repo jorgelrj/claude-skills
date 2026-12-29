@@ -4,17 +4,19 @@
 Reached as `tempo_notify.py install|uninstall|status`; this module holds the code.
 
 Usage: tempo_notify.py <command> [args]
-  install   [--label L] [--every MIN] [--scheduler launchd|systemd|cron] [--dry-run]
-                                        write the shim and the job (macOS launchd; Linux systemd user timer or cron);
+  install   [--label L] [--every MIN] [--scheduler launchd|systemd|cron|schtasks] [--dry-run]
+                                        write the shim and the job (macOS launchd; Linux systemd user timer or cron; Windows
+                                        Task Scheduler, for this user, no administrator), then test it from the job itself:
+                                        JOB: OK, or a WARN for `gh` or a ticket tool it cannot use;
                                         --every defaults to notify.tick_minutes (5); cron takes only an interval it expresses exactly
                                         (1 2 3 4 5 6 10 12 15 20 30 60 120 180 240 360 480 720 1440); --dry-run prints and changes nothing
-  uninstall [--label L] [--scheduler launchd|systemd|cron]
+  uninstall [--label L] [--scheduler launchd|systemd|cron|schtasks]
                                         remove the job and the shim
   status    [--label L]                 installed or not, the scheduler, the last tick time, a WARN for each secret the job
                                         cannot see, and every receipt that could not be cancelled
---label names the launchd job (default tempo.notify); the systemd units are tempo-notify.service/.timer and the cron line
+--label names the launchd job and the Windows task (default tempo.notify); the systemd units are tempo-notify.service/.timer and the cron line
 ends `# tempo-notify`. Without --scheduler: darwin uses launchd; Linux uses a systemd user timer when `systemctl --user`
-answers, else cron; anywhere else `install` refuses, writes nothing and prints `<python> <tempo_notify.py> tick` to schedule by hand.
+answers, else cron; Windows uses schtasks; anywhere else `install` refuses, writes nothing and prints `<python> <tempo_notify.py> tick` to schedule by hand.
 
 The job runs `<python> <cache>/notify/tick.py`. The shim reads <cache>/notify/runner.json (rewritten by every notifier run), so
 a plugin update does not break the job; it falls back to the path baked at install and logs `runner: <path> missing`.
@@ -30,7 +32,9 @@ import shlex
 import shutil
 import subprocess
 import sys
+import time
 from pathlib import Path
+from xml.sax.saxutils import escape
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 if __name__ == "__main__":  # on a fixed Python, before anything else
@@ -42,9 +46,11 @@ import tempo_procs  # noqa: E402
 LABEL = "tempo.notify"
 UNIT = "tempo-notify"
 CRON_MARK = "# tempo-notify"
-SCHEDULERS = ("launchd", "systemd", "cron")
+SCHEDULERS = ("launchd", "systemd", "cron", "schtasks")
+PROBE, PROBED = "probe.request", "probe.json"  # in the notify folder: the install asks, the next tick of the job answers
+PROBE_WAIT = 90  # seconds
 BAKED_ENV = ("TEMPO_CACHE", "TEMPO_MACHINE_FILE", "TEMPO_LOCK_DIR", "TEMPO_CHECKOUT_STORE", "XDG_CONFIG_HOME",
-             "TEMPO_NOTIFY_FILE", "TEMPO_PUSHOVER_API", "TEMPO_SLACK_API", "TEMPO_NOTIFY_NOW")
+             "TEMPO_NOTIFY_FILE", "TEMPO_PUSHOVER_API", "TEMPO_SLACK_API", "TEMPO_NOTIFY_NOW", "TEMPO_LAND")
 SECRET_VARS = ("TEMPO_PUSHOVER_USER_KEY", "TEMPO_PUSHOVER_APP_TOKEN", "TEMPO_SLACK_WEBHOOK_URL", "TEMPO_SLACK_BOT_TOKEN")
 NO_CRONTAB_CMD = "(exit 127)"
 SCRIPT = os.path.join(os.path.dirname(os.path.abspath(__file__)), "tempo_notify.py")
@@ -58,6 +64,7 @@ import os
 import subprocess
 import sys
 
+ENV = %(env)s
 HERE = os.path.dirname(os.path.abspath(__file__))
 BAKED = (%(script)s, %(python)s)
 
@@ -75,7 +82,9 @@ def main():
         if os.path.exists(script):
             if not os.path.exists(python):
                 python = sys.executable
-            return subprocess.call([python, script, "tick"], stdin=subprocess.DEVNULL)
+            quiet = {} if sys.stdout else {"stdout": subprocess.DEVNULL, "stderr": subprocess.DEVNULL}  # pythonw has none
+            return subprocess.call([python, script, "tick"], stdin=subprocess.DEVNULL, env={**os.environ, **ENV},
+                                   creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0), **quiet)
     try:
         with open(os.path.join(HERE, "tick.log"), "a", encoding="utf-8") as f:
             f.write("%%s runner: %%s missing\\n" %% (datetime.datetime.now().strftime("%%Y-%%m-%%d %%H:%%M"), BAKED[0]))
@@ -95,7 +104,7 @@ def run(cmd, timeout=60, **kw):
     try:
         if "input" not in kw:
             kw["stdin"] = subprocess.DEVNULL
-        return subprocess.run(cmd, capture_output=True, text=True, timeout=timeout, **kw)
+        return subprocess.run(cmd, capture_output=True, text=True, errors="replace", timeout=timeout, **kw)
     except (OSError, subprocess.TimeoutExpired) as e:
         return subprocess.CompletedProcess(cmd, 127, "", str(e))
 
@@ -276,7 +285,7 @@ def job_env():
     uv = shutil.which("uv")
     parts = []
     here = [x for x in os.environ.get("PATH", "").split(os.pathsep) if os.path.isabs(x)]  # a stub or tool folder on PATH stays
-    for p in here[:1] + ([os.path.dirname(uv)] if uv else []) + [os.path.dirname(sys.executable)] + here[1:] + ["/usr/local/bin", "/usr/bin", "/bin"]:
+    for p in here[:1] + ([os.path.dirname(uv)] if uv else []) + [os.path.dirname(sys.executable)] + here[1:] + ([] if host().startswith("win") else ["/usr/local/bin", "/usr/bin", "/bin"]):
         if p and p not in parts:
             parts.append(p)
     env = {"PATH": os.pathsep.join(parts), "HOME": str(Path.home())}
@@ -300,7 +309,9 @@ def interpreter_problem():
 
 
 def shim_text():
-    return SHIM % {"script": repr(SCRIPT), "python": repr(sys.executable)}
+    """The Windows task gives a process no environment of its own, so there the shim holds the job's."""
+    env = {k: v for k, v in job_env().items() if k != "HOME"} if host().startswith("win") else {}
+    return SHIM % {"script": repr(SCRIPT), "python": repr(sys.executable), "env": repr(env)}
 
 
 def host():
@@ -326,7 +337,7 @@ def pick_scheduler(given):
         return "launchd"
     if host().startswith("linux"):
         return "systemd" if run(["systemctl", "--user", "show-environment"]).returncode == 0 else "cron"
-    return None
+    return "schtasks" if host().startswith("win") else None
 
 
 def candidates(given):
@@ -336,10 +347,10 @@ def candidates(given):
         return ["launchd", "cron"]  # `install --scheduler cron` works here too: look for every job that can exist
     if host().startswith("linux"):
         return ["systemd", "cron"]
-    return []
+    return ["schtasks"] if host().startswith("win") else []
 
 
-# ---------------------------------------------------------------- the three schedulers
+# ---------------------------------------------------------------- the four schedulers
 
 def launchd_plist(label, minutes):
     return {"Label": label, "ProgramArguments": [sys.executable, str(shim_path())], "StartInterval": minutes * 60,
@@ -404,6 +415,118 @@ def is_ours(line):
     return line.rstrip().endswith(CRON_MARK)
 
 
+def windowless_python():
+    """pythonw.exe beside this interpreter, so that no console window opens at each tick."""
+    w = os.path.join(os.path.dirname(sys.executable), "pythonw.exe")
+    return w if os.path.exists(w) else sys.executable
+
+
+def task_xml(minutes):
+    """The Task Scheduler definition: this user's own task while logged on, on battery too, never two at once."""
+    user = "\\".join(x for x in (os.environ.get("USERDOMAIN"), os.environ.get("USERNAME")) if x)
+    who = f"<UserId>{escape(user)}</UserId>" if user else ""
+    return f"""<?xml version="1.0" encoding="UTF-16"?>
+<Task version="1.2" xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task">
+  <RegistrationInfo><Description>TEMPO notifier tick</Description></RegistrationInfo>
+  <Triggers>
+    <TimeTrigger>
+      <Repetition><Interval>PT{minutes}M</Interval><StopAtDurationEnd>false</StopAtDurationEnd></Repetition>
+      <StartBoundary>2024-01-01T00:00:00</StartBoundary>
+      <Enabled>true</Enabled>
+    </TimeTrigger>
+  </Triggers>
+  <Principals>
+    <Principal id="Author">{who}<LogonType>InteractiveToken</LogonType><RunLevel>LeastPrivilege</RunLevel></Principal>
+  </Principals>
+  <Settings>
+    <MultipleInstancesPolicy>IgnoreNew</MultipleInstancesPolicy>
+    <DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries>
+    <StopIfGoingOnBatteries>false</StopIfGoingOnBatteries>
+    <StartWhenAvailable>true</StartWhenAvailable>
+    <ExecutionTimeLimit>PT30M</ExecutionTimeLimit>
+    <Enabled>true</Enabled>
+  </Settings>
+  <Actions Context="Author">
+    <Exec><Command>{escape(windowless_python())}</Command><Arguments>{escape(subprocess.list2cmdline([str(shim_path())]))}</Arguments></Exec>
+  </Actions>
+</Task>
+"""
+
+
+def task_exists(label):
+    return run(["schtasks", "/Query", "/TN", label]).returncode == 0
+
+
+# ---------------------------------------------------------------- the test from the job itself
+
+def ask_probe():
+    """Ask the next tick to say what it can reach. Before the job starts: launchd runs it at once."""
+    import tempo_notify
+    tempo_notify.write_runner()  # the shim runs the script this names
+    (ndir() / PROBED).unlink(missing_ok=True)
+    nonce = f"{os.getpid()}-{time.time()}"
+    write(ndir() / PROBE, nonce)
+    return nonce
+
+
+def answer_probe():
+    """For a tick of the job: what it can reach, when an install asked."""
+    try:
+        nonce = (ndir() / PROBE).read_text(encoding="utf-8")
+    except OSError:
+        return
+    r = run([sys.executable, os.path.join(os.path.dirname(SCRIPT), "tempo_land.py"), "probe"], timeout=PROBE_WAIT)
+    try:
+        said = json.loads(r.stdout)
+    except ValueError:
+        said = {"gh": (r.stderr.strip().splitlines() or ["the test gave no answer"])[-1], "tickets": {}}
+    import tempo_notify
+    tempo_notify.write_json(ndir() / PROBED, {**said, "nonce": nonce})
+    tempo_notify.write_json(ndir() / "land.json", {"at": time.time(), "gh": said["gh"]})
+    (ndir() / PROBE).unlink(missing_ok=True)
+
+
+def start_job(sched, label):
+    """Run the job now, as its scheduler does. cron cannot, so its own line's environment is used."""
+    if sched == "launchd":
+        return run(["launchctl", "kickstart", f"gui/{os.getuid()}/{label}"])
+    if sched == "systemd":
+        return run(["systemctl", "--user", "start", "--no-block", f"{UNIT}.service"])
+    if sched == "schtasks":
+        return run(["schtasks", "/Run", "/TN", label])
+    return run([sys.executable, str(shim_path())], timeout=PROBE_WAIT, env=linux_env())
+
+
+def show_probe(sched, label, nonce):
+    """Start the job and print what it could reach."""
+    r = start_job(sched, label)
+    end, said = time.monotonic() + (0 if r.returncode else PROBE_WAIT), None
+    while said is None:
+        try:
+            got = json.loads((ndir() / PROBED).read_text(encoding="utf-8"))
+            said = got if got.get("nonce") == nonce else None
+        except (OSError, ValueError):
+            pass
+        if said is None:
+            if time.monotonic() >= end:
+                break
+            time.sleep(0.5)
+    if said is None:
+        why = (r.stderr or r.stdout).strip()[:200] if r.returncode else f"no answer in {PROBE_WAIT} s"
+        say(f"WARN: the job could not be tested ({why or 'it did not start'}). Look at `status`; until its last tick shows a "
+            f"time, run /tempo:cleanup after a merge")
+        return
+    if said["gh"] == "ok":
+        say("JOB: OK gh works from the job")
+    else:
+        say(f"WARN: gh does not work from the job ({said['gh']}): it sees no merge, so run /tempo:cleanup after each one. "
+            f"A login kept in a shell variable is not there; `gh auth login` stores one the job can use")
+    for repo, got in sorted((said.get("tickets") or {}).items()):
+        say(f"JOB: OK the ticket tool works from the job for {repo}" if got.startswith("ok") else
+            f"WARN: the ticket tool does not work from the job for {repo} ({got}): its tickets do not move at the merge; "
+            f"run /tempo:cleanup there")
+
+
 # ---------------------------------------------------------------- commands
 
 def write(path, text, mode=None):
@@ -442,7 +565,7 @@ def cmd_install(a):
         say(f"WARN: notify settings could not be read ({s['error']}): the job is installed with the defaults")
     for w in warnings(s) + settings_notes(s, warnings(s)) + destination_warnings():
         say(w)
-    uid = os.getuid()
+    uid = os.getuid() if hasattr(os, "getuid") else None
     dry = a.dry_run
     shim = shim_text()
     say(f"{'would write' if dry else 'writing'} {shim_path()}")
@@ -450,6 +573,7 @@ def cmd_install(a):
         say(shim)
     else:
         write(shim_path(), shim, 0o755)
+        nonce = ask_probe()
     if sched == "launchd":
         plist = plist_path(a.label)
         data = plistlib.dumps(launchd_plist(a.label, minutes)).decode("utf-8")
@@ -467,6 +591,24 @@ def cmd_install(a):
             print(f"launchctl bootstrap failed: {(r.stderr or r.stdout).strip()[:300]}")
             return 1
         say(f"installed {a.label}: tick every {minutes} min ({plist})")
+        show_probe(sched, a.label, nonce)
+        return 0
+    if sched == "schtasks":
+        xml = task_xml(minutes)
+        path = ndir() / "task.xml"
+        cmd = ["schtasks", "/Create", "/TN", a.label, "/XML", str(path), "/F"]
+        say(f"{'would write' if dry else 'writing'} {path}")
+        if dry:
+            say(xml)
+            say("would run: " + subprocess.list2cmdline(cmd))
+            return 0
+        path.write_text(xml, encoding="utf-16")
+        r = run(cmd)
+        if r.returncode != 0:
+            print(f"schtasks /Create failed: {(r.stderr or r.stdout).strip()[:300]}")
+            return 1
+        say(f"installed the task {a.label}: tick every {minutes} min, while you are logged on")
+        show_probe(sched, a.label, nonce)
         return 0
     if sched == "systemd":
         svc, tim = systemd_units(minutes)
@@ -488,6 +630,7 @@ def cmd_install(a):
                     print(f"{' '.join(c)} failed: {(r.stderr or r.stdout).strip()[:300]}")
                     return 1
             say(f"installed {UNIT}.timer: tick every {minutes} min")
+            show_probe(sched, a.label, nonce)
         say(f'run "loginctl enable-linger {os.environ.get("USER") or "$USER"}" so reminders run while you are logged out')
         return 0
     line = cron_line(minutes)
@@ -501,6 +644,7 @@ def cmd_install(a):
         print(f"crontab write failed: {(r.stderr or r.stdout).strip()[:300]}")
         return 1
     say(f"installed the crontab line: tick every {minutes} min")
+    show_probe(sched, a.label, nonce)
     return 0
 
 
@@ -521,7 +665,14 @@ def shim_users():
         out.append("systemd user timer")
     if any(is_ours(x) for x in read_crontab()[0]):
         out.append("cron")
+    if host().startswith("win") and task_exists(LABEL):
+        out.append("Windows task")
     return out
+
+
+def installed():
+    """What runs the tick on this machine, whatever its label; [] when nothing does."""
+    return shim_users()
 
 
 def cmd_uninstall(a):
@@ -534,6 +685,15 @@ def cmd_uninstall(a):
             if plist.exists():
                 plist.unlink()
                 did.append(f"removed {plist}")
+        elif sched == "schtasks":
+            if task_exists(a.label):
+                r = run(["schtasks", "/Delete", "/TN", a.label, "/F"])
+                if r.returncode != 0:
+                    say(f"cannot remove the task {a.label}: {(r.stderr or r.stdout).strip()[:200]}")
+                    failed = True
+                    continue
+                (ndir() / "task.xml").unlink(missing_ok=True)
+                did.append(f"removed the task {a.label}")
         elif sched == "systemd":
             sp, tp = unit_dir() / f"{UNIT}.service", unit_dir() / f"{UNIT}.timer"
             if sp.exists() or tp.exists():
@@ -593,6 +753,8 @@ def cmd_status(a):
             found.append(f"launchd ({a.label}{'' if loaded else ', not loaded'})")
         elif sched == "systemd" and (unit_dir() / f"{UNIT}.timer").exists():
             found.append(f"systemd user timer ({UNIT}.timer)")
+        elif sched == "schtasks" and task_exists(a.label):
+            found.append(f"Windows task ({a.label})")
         elif sched == "cron" and any(is_ours(x) for x in read_crontab()[0]):
             found.append("cron")
     say(f"installed: {'yes' if found else 'no'}")

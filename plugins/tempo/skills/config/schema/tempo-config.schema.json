@@ -50,22 +50,22 @@
         },
         "test_one": {
           "$ref": "#/$defs/command",
-          "description": "Runs one test or pattern. Use {pattern}, and {module} for multi-module builds."
+          "description": "Runs one test file. {pattern} or {tests} is the file (a class name in a Maven or Gradle command, the test names after go test -run, a dotted module after python -m unittest); {package} or {module} is its package folder, and the file is then relative to it. Without {package}, the file is relative to the folder a leading cd names."
         },
         "test_local": {
           "$ref": "#/$defs/command",
-          "description": "The local tier's test-one command, with the same placeholders as test_one, pointed at a runner that skips what only CI runs (widget or browser tests, for example). Under gates.full_bars: ci, `cmd test_one` prints it. null: test_one."
+          "description": "The test-one command for this machine, with the same placeholders as test_one, pointed at a runner that skips what only CI can run (browser tests, for example). When set, `cmd test_one` prints it. null: test_one."
         },
         "test_related": {
           "$ref": "#/$defs/command",
-          "description": "Runs the tests related to the changed files, named by {files}. Read by the next version of TEMPO; this one checks it and does not use it."
+          "description": "The test runner's own related-tests feature, with {files}: the changed source files (jest --findRelatedTests {files} --passWithNoTests). When set, an integrate runs it in place of the tests found by import for the files it is given: those in its cd folder and in the runner's language. The other tests still run. A file more than 20 test files import is left out of it. It must pass when it finds no test. null: TEMPO finds the importing tests itself."
         },
         "build": {
           "$ref": "#/$defs/command"
         },
         "build_scoped": {
           "$ref": "#/$defs/command",
-          "description": "build for one package, with {package} (its folder from the repo root, . for the root). Under NARROW and LOCAL bars the integrator runs it per touched package and per package that depends on a touched shared module, in place of build. null: build, repo-wide. FULL bars always run build."
+          "description": "build for one package, with {package} (its folder from the repo root, . for the root). When an integrate runs the build, it runs this per touched package and per package that depends on one, in place of build. null: build, repo-wide."
         },
         "typecheck": {
           "$ref": "#/$defs/command"
@@ -75,7 +75,7 @@
         },
         "lint_scoped": {
           "$ref": "#/$defs/command",
-          "description": "lint for one package, with {package}, as build_scoped. Under NARROW and LOCAL bars builders and the integrator run it per touched package in place of lint. null: lint, repo-wide. FULL bars always run lint."
+          "description": "lint for one package, with {package}, as build_scoped. Builders and the integrate run it per touched package in place of lint. null: lint, repo-wide."
         },
         "run_app": {
           "$ref": "#/$defs/command"
@@ -180,10 +180,20 @@
           "type": "string",
           "description": "Path to a markdown file used as the PR body layout, relative to the repo root. Default: .github/pull_request_template.md when present."
         },
+        "review_max_lines": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "Changed lines above which TEMPO says that the PR is too large to review well and advises a split, in the progress line, the PR body and the final message. It never stops a run. Tests count, lockfiles and generated files do not. 0: off. Default 2000."
+        },
+        "review_max_files": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "The same for changed files. 0: off. Default 100."
+        },
         "required_checks": {
           "type": "array",
           "items": {"type": "string", "pattern": "^[^;&|`$()<>\\s,\"']+$"},
-          "description": "Checks CI-WAIT waits for before it reads a round (limits.ci_rounds above 0): until one reports it counts as pending. Name the ones that appear late, such as a commit status posted when its run ends (ai-review). No shell characters, parentheses, spaces or commas: the spawn guard allows the watcher only with plain arguments, and the watcher splits a --require value on commas and spaces, so require a gate check such as ci-gate rather than a matrix job named 'flutter (core)'."
+          "description": "Checks CI-WAIT waits for before it reads a round or calls a PR green: until one reports it counts as pending. Name the ones that appear late, such as a commit status posted when its run ends (ai-review). No shell characters, parentheses, spaces or commas: the spawn guard allows the watcher only with plain arguments, and the watcher splits a --require value on commas and spaces, so require a gate check such as ci-gate rather than a matrix job named 'flutter (core)'."
         },
         "ignored_checks": {
           "type": "array",
@@ -275,40 +285,40 @@
       "additionalProperties": false,
       "properties": {
         "full_bars": {
-          "type": "string",
-          "enum": ["on_demand", "integrate", "verify", "ci"],
-          "description": "When TEMPO runs the full suite. on_demand: Integrate runs NARROW bars; the full suite runs for critical changes and on /tempo:verify. integrate: every task's final integrate runs it. verify: never inside a task, critical or not; bars prints a DEFERRED line, targets print scoped runs only, and the full suite runs on the branch the task merges into or on /tempo:verify. ci: the light local tier for a repo whose PR checks run the suites: every integrate runs only the touched tests and their mirrors (test_local when set), one typecheck of the touched packages and lint; the final integrate alone adds each touched package's whole unit folder, once per task, and fix rounds never do; no build, no platform target; bars prints BARS: LOCAL and DEFERRED: ci. Pair it with limits.ci_rounds, so the task waits for those checks."
+          "deprecated": true,
+          "x-removed": true,
+          "description": "Not used any more, whatever its value: a task runs only the tests its change affects, and /tempo:verify runs the whole suite. check prints a NOTE; remove it."
         },
         "full_paths": {
           "type": "array",
           "items": {"type": "string"},
-          "description": "Globs. A change to a matching file runs FULL bars even when full_bars is on_demand."
+          "description": "Globs: lockfiles, toolchain pins and build files. A change to a matching file runs the build at the integrate too, not only the typecheck."
         },
         "no_code_paths": {
           "type": "array",
           "items": {"type": "string"},
-          "description": "Globs added to the built-in no-code set (*.md; .rst, .txt and .adoc under docs/; images; LICENSE). Any other file under docs/ (a docs site's config, components, .mdx) is code. When every changed path matches one and none matches full_paths, bars prints BARS: NONE: the integrate merges and runs no build, lint or test command, whatever full_bars says."
+          "description": "Globs added to the built-in no-code set (*.md; .rst, .txt and .adoc under docs/; images; LICENSE). Any other file under docs/ (a docs site's config, components, .mdx) is code. When every changed path matches one and none matches full_paths, bars prints BARS: NONE: the integrate merges and runs no build, lint or test command."
         },
         "fast_lane": {
           "type": "boolean",
-          "description": "Whether small changes take a shorter path. Read by the next version of TEMPO; this one checks it and does not use it."
+          "description": "Whether every small, clear request takes the fast lane: no triage agent and no architect, one builder, one reviewer, criteria checked by script. A request that does not fit takes the normal route. --fast and --no-fast on a request win over it."
         }
       }
     },
     "tests": {
       "type": "object",
       "additionalProperties": false,
-      "description": "Test files that need their own handling, as repo-relative paths. bars --paths prints them as ALWAYS: and SLOW: lines.",
+      "description": "Test files that need their own handling, as repo-relative paths. A folder is refused: no step of a task runs one. bars --paths prints them as ALWAYS:, WHEN: and SLOW: lines.",
       "properties": {
         "always": {
           "type": "array",
           "items": {"type": "string"},
-          "description": "Files the integrator runs at every NARROW integrate, from their own package, whatever packages the change touches (a guard test that must never be skipped)."
+          "description": "Files every integrate of a code change runs, whatever it touches (a guard test that must never be skipped)."
         },
         "slow": {
           "type": "array",
           "items": {"type": "string"},
-          "description": "Files too slow to run whole on every change. Builders and QA run them filtered to the groups a change touches; the integrate after the last wave runs each one the change touches or mirrors whole, once."
+          "description": "Files too slow to run whole on every change. Builders and QA run them filtered to the groups a change touches; the integrate after the last wave runs each one the change affects whole, once."
         },
         "when": {
           "type": "array",
@@ -319,7 +329,7 @@
             "properties": {
               "paths": {"type": "array", "minItems": 1, "items": {"type": "string", "minLength": 1}, "description": "Globs. The entry counts for a change to a matching file."},
               "run": {
-                "description": "The test files to run then: one, or a list.",
+                "description": "The test files to run then: one, or a list. Not a folder.",
                 "anyOf": [
                   {"type": "string", "minLength": 1},
                   {"type": "array", "minItems": 1, "items": {"type": "string", "minLength": 1}}
@@ -327,7 +337,7 @@
               }
             }
           },
-          "description": "Test files to run when a change touches given paths. Read by the next version of TEMPO; this one checks it and does not use it."
+          "description": "Test files to run when a change touches given paths. For tests an import search cannot find: contract tests, end-to-end tests, tests that start a program."
         }
       }
     },
@@ -532,7 +542,7 @@
         "delivery": {
           "type": "string",
           "enum": ["stack", "per-node"],
-          "description": "How a campaign delivers. stack (default): at the end the nodes' branches are combined into one PR per repo. per-node: each node's PR is merged on its own."
+          "description": "How PRs that build on each other are delivered. stack (default): they are linked into one GitHub stack as they open, and merging the top one merges those below. per-node: they are not linked, and each is merged on its own."
         },
         "max_weight": {
           "type": "integer",
@@ -554,7 +564,7 @@
           "type": "object",
           "propertyNames": {"enum": ["S", "M", "L"]},
           "additionalProperties": {"type": "number", "exclusiveMinimum": 0},
-          "description": "The time estimate per node by lane, used while the fleet ledger has fewer than 3 DONE rows for that lane. Default {S: 0.75, M: 2, L: 4}."
+          "description": "The middle of the estimated range per node by lane, used while the fleet ledger has fewer than 3 DONE rows for that lane. Default {S: 0.75, M: 2, L: 4}."
         },
         "retries": {
           "type": "integer",
@@ -783,12 +793,12 @@
           "type": "integer",
           "minimum": 0,
           "maximum": 10,
-          "description": "Above 0, the task waits on the PR after SHIP (stage CI-WAIT): it fixes red checks and blocking review findings in plain commits, at most this many rounds, and ends only when the PR is merged. TEMPO never merges. 0 (default): the task ends when the PR opens."
+          "description": "After SHIP the task watches its PR (stage CI-WAIT) and ends when it is green and quiet: no check runs or fails because of this change, and every comment and reviewer answer is handled. It fixes red checks, conflicts and review comments in plain commits, at most this many rounds (default 3). It never waits for the merge, and TEMPO never merges. 0: the task ends when the PR opens."
         },
         "merge_wait_minutes": {
+          "x-removed": true,
           "type": "integer",
-          "minimum": 0,
-          "description": "Workspace tasks with limits.ci_rounds above 0: the watch of a child PR that is green, approved (or needing no review), mergeable and not behind its base ends `TIMEOUT: green` after this many minutes, and the parent then parks WAITING-ON-JORGE at pr.md until the merge (orchestrator 6.8.1). A repo whose auto-merge takes longer than this raises a merge alert the bot then answers. 0 turns it off: the watch runs to its 60-minute limit. Default 10."
+          "description": "Not used any more: no task waits for a merge."
         },
         "order_check": {
           "type": "boolean",
@@ -833,7 +843,7 @@
                   "assign": {"type": "boolean", "description": "Assign the ticket to the signed-in account (atl.py me, gh @me) when the task starts building. By design: Jorge owns the work, never an agent."},
                   "start": {"type": "string", "description": "Status (Jira: transition or target status name) when the task starts building."},
                   "pr": {"type": "string", "description": "Status when the task's PR opens."},
-                  "merged": {"type": "string", "description": "Status when CI-WAIT sees the PR merged (limits.ci_rounds above 0). Leave it out when the repo's CI moves the ticket on merge."},
+                  "merged": {"type": "string", "description": "Status when TEMPO lands the merged PR (tempo_land.py). Leave it out when the repo's CI moves the ticket on merge."},
                   "project": {"type": "string", "pattern": "^[^/\\s]+/[0-9]+$", "description": "GitHub only: owner/number of the Projects board whose Status field moves, e.g. my-org/4."},
                   "qa_comment": {"type": "boolean", "description": "Post a short QA summary on the ticket once its PR is open: the result of each of the card's criteria and the link to the QA comment on the PR. Default false: the end-of-run message says it was not posted and where the evidence is."}
                 }
@@ -858,7 +868,7 @@
         },
         "autopilot": {
           "type": "boolean",
-          "description": "Run every task as if --auto were given: TEMPO accepts its own recommendation at each gate and escalation, logs it in decisions.md, and stops only for the questions orchestrator §4.5 keeps. --no-auto on a command turns it off for that task."
+          "description": "Run every task as if --auto were given: TEMPO accepts its own recommendation at each gate and escalation, logs it in decisions.md, and stops only for the critical list (tempo_asks.py critical). --no-auto on a command turns it off for that task."
         },
         "explain": {
           "type": "boolean",
@@ -1308,7 +1318,7 @@
     },
     "targets": {
       "type": "array",
-      "description": "Extra test runs for platforms the main test command does not cover (a web build, a device). The architect adds a target to a Work Order's verification when the order changes a file under its paths; the integrator runs every target the diff touches, scoped to the tests the diff touches when scoped_command is set.",
+      "description": "Extra test runs for platforms the main test command does not cover (a web build, a device). The integrate runs every target the diff touches, scoped to the tests the diff affects. Without scoped_command only /tempo:verify runs it.",
       "items": {
         "type": "object",
         "additionalProperties": false,
@@ -1325,7 +1335,7 @@
           },
           "command": {
             "$ref": "#/$defs/command",
-            "description": "Run from the repo or worktree root, for example: cd flutter-client && melos exec -- flutter test --platform chrome."
+            "description": "The whole run, from the repo or worktree root; only /tempo:verify runs it. For example: cd flutter-client && melos exec -- flutter test --platform chrome."
           },
           "paths": {
             "type": "array",
@@ -1337,12 +1347,12 @@
           },
           "scoped_command": {
             "$ref": "#/$defs/command",
-            "description": "The same run limited to some test files, used whenever the changed files map to tests. {package} is the package directory relative to the repo root ('.' for the root), {tests} the test files relative to it. Example: cd {package} && flutter test --platform chrome {tests}. Without it the full command runs."
+            "description": "The same run limited to some test files, used whenever the changed files map to tests. {package} is the package directory relative to the repo root ('.' for the root), {tests} the test files relative to it. Example: cd {package} && flutter test --platform chrome {tests}. Without it a task never runs the target."
           },
           "run": {
             "type": "string",
             "enum": ["routine", "final", "critical", "ci"],
-            "description": "routine: runs at every integrate, scoped. final: runs once, scoped, at the integrate after the last wave (targets --final); a fix round runs it scoped only (targets --fix). critical: runs only for critical changes and on /tempo:verify. ci: never on this machine, /tempo:verify included; the PR's CI runs it. Default: critical for an advisory target, routine otherwise."
+            "description": "routine: runs at every integrate, scoped. final: runs scoped at the integrate after the last wave (targets --final) and in a fix round (targets --fix). critical: runs only for critical changes and on /tempo:verify. ci: never on this machine, /tempo:verify included; the PR's CI runs it. Default: critical for an advisory target, routine otherwise."
           },
           "advisory": {
             "type": "boolean",

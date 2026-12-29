@@ -30,7 +30,9 @@ class Eta(Base):
         self.assertAlmostEqual(c["eta"], self.clock + 30 * 3600, delta=60)  # B 24 h + C 6 h
         self.assertGreaterEqual(c["eta"], self.clock)
         line = self.run_main("status", "camp-1").splitlines()[0]
-        self.assertIn(f"ETA {tc.when(c['eta'])}", line)
+        self.assertAlmostEqual(c["eta_low"], self.clock + 18 * 3600, delta=60)  # each a guess: 0.6 to 1.6 of its estimate
+        self.assertAlmostEqual(c["eta_high"], self.clock + 48 * 3600, delta=60)
+        self.assertIn(f"ETA {tc.when(c['eta_low'])}-{tc.when(c['eta_high'])}", line)
 
     def test_status_eta_is_a_dash_when_a_pending_node_has_no_estimate(self):
         self.issue_214_plan()

@@ -145,6 +145,8 @@ if method == "GET":
     if m:
         p = S["prs"].get(m.group(1))
         reply(p) if p else fail(404)
+    if path.endswith("/stacks?per_page=1"):
+        reply([shown(s) for s in S["stacks"][:1]])
     m = re.search(r"/stacks\?pull_request=(\d+)$", path)
     if m:
         reply([shown(s) for s in S["stacks"] if int(m.group(1)) in s["pull_requests"]])
@@ -252,6 +254,31 @@ class StubBase(unittest.TestCase):
 
     def sent(self, part):
         return [c for c in self.writes() if any(x.endswith(part) for x in c)]
+
+
+class Check(StubBase):
+    def check(self, code=0):
+        r = self.run_script("check", "--repo", self.tmp)
+        self.assertEqual(r.returncode, code, r.stdout + r.stderr)
+        return r.stdout.splitlines()
+
+    def test_it_says_whether_the_repo_offers_stacks_and_what_there_cannot_handle_them(self):
+        self.assertEqual(self.check(), ["STACKS: OK"])
+        (self.tmp / ".github" / "workflows").mkdir(parents=True)
+        (self.tmp / ".github" / "workflows" / "bot.yml").write_text(
+            "# gh pr merge in a comment\nrun: gh pr merge --auto $PR\nrun: gh api -X PUT repos/o/r/pulls/$N/merge\n"
+            "if: github.event.pull_request.base.ref == 'main'\nrun: gh api repos/o/r/pulls/$N/merge-async\n")
+        git = ["git", "-C", str(self.tmp), "-c", "user.name=t", "-c", "user.email=t@example.com"]
+        for args in (["init", "-q"], ["add", ".github"], ["commit", "-q", "-m", "x"]):
+            subprocess.run([*git, *args], check=True)
+        ok, old, base = self.check()
+        self.assertEqual(ok, "STACKS: OK")
+        self.assertRegex(old, "^WARN: .github/workflows/bot.yml:3 calls the old merge API")
+        self.assertRegex(base, "^WARN: .github/workflows/bot.yml:4 picks pull requests by their base")
+        self.set(stacks_off=True)
+        self.assertRegex(self.check(code=9)[0], "^STACKS: OFF the repository .* does not offer")
+        self.set(stacks_off=False, faults=[{"match": "GET /stacks?", "status": 403, "message": "No"}])
+        self.assertRegex(self.check()[0], "^STACKS: UNKNOWN ")
 
 
 class Status(StubBase):
@@ -567,6 +594,19 @@ class Merge(StubBase):
         self.assertEqual(put[put.index("-X") + 1], "PUT")
         self.assertFalse(any("merge_action" in x or "bypass_rules" in x for x in put))
 
+    def test_a_stack_of_two_merges_from_its_top_and_names_every_draft(self):
+        self.set(stacks=[])
+        self.stacked(101, 102)
+        for n in (101, 102):
+            self.change(n, draft=True)
+        self.assertIn("REFUSED: #101, #102 are drafts", self.merge(code=3).replace("#101 #102", "#101, #102"))
+        for n in (101, 102):
+            self.change(n, draft=False)
+        out = self.merge()
+        self.assertIn(f"WILL MERGE: #101  HEAD: pr-101@{sha(101)}\nWILL MERGE: #102", out)
+        self.assertIn("MERGED:", out)
+        self.assertEqual(len(self.puts()), 1)
+
     def test_merge_method_flag(self):
         self.merge(102, "--method", "rebase")
         self.assertIn("merge_method=rebase", self.puts()[0])
@@ -687,7 +727,8 @@ class Source(StubBase):
     def test_one_call_site(self):
         source = SCRIPT.read_text(encoding="utf-8")
         self.assertEqual(source.count("gh_run("), 1)
-        for banned in ("subprocess.run", "tempo_ci.gh(", "pr_view("):
+        self.assertEqual(source.count("subprocess.run"), source.count('subprocess.run(["git"'))
+        for banned in ("tempo_ci.gh(", "pr_view("):
             self.assertNotIn(banned, source)
 
     def test_no_tempo_state_imports(self):

@@ -28,21 +28,22 @@ description: How TEMPO finds and applies a project's rules files (CLAUDE.md, REV
 | STANDARD | M | correctness, spec; security when 2.2 applies | diff, touched files, direct callers |
 | DEEP | L | correctness, security, spec | diff, touched files, callers, tests, data flow from input to storage |
 | SLICE | a slice of a split task | correctness, with the criteria and READING checks (2.4) | diff, touched files, direct callers |
-| ORDER | M, L (each order) | order (3.4) | the order's diff and touched files |
+| ORDER | L (a sensitive order that a later order builds on, orchestrator 3.8 step 6.2) | order (3.4) | the order's diff and touched files |
 | DOCS-DELIVERY | every lane, UPDATE on (each doc the task made stale) | docs delivery (3.7) | the doc, its stale paths and their diff |
+| HIGH-CHECK | every lane (each round with a HIGH candidate) | the check of the HIGH candidates (3.8) | the cited code and what the scenario runs through |
 
-2.2 Security lens at QUICK and STANDARD (pattern tasks included). Add it when the task is Critical (Task Card §3, orchestrator 3.1), or when the diff touches an entry point's authentication or authorization, parses external input into a query, command, path or template, handles secrets or tokens, moves money, or adds a dependency. SLICE depth never adds it: the parent's review runs it (orchestrator 9.6).
+2.2 Security lens at QUICK and STANDARD (pattern tasks included). Add it when `<sens> --repo <repo> --base <base> --head <head>` (`tempo_sensitive.py`) prints `SENSITIVE: YES`, or exits 2, or when the task is Critical (Task Card §3, orchestrator 3.1). Run the script: whether a change is sensitive is never a judgement. Its codes: DELETE (a plain file write counts: it overwrites), ACCESS, SECRETS, MONEY, MIGRATION, COMMAND, KILL. A task an older TEMPO started keeps the lenses it started with (orchestrator 3.10.4). SLICE depth never adds it: the parent's review runs it (orchestrator 9.6).
 
 2.1 Round kind. Round 1 and every round after a FIX-CHAIN re-spec are FULL: the lenses above review `<base>...<head>`. A fix round is NARROW when the orchestrator says so (orchestrator 3.10). In a NARROW round:
-  - 2.1.1 The lenses are CORRECTNESS plus each lens that raised a confirmed finding in the last round.
-  - 2.1.2 Each reviews only the fix diff `<previous head>..<head>`, at STANDARD depth, plus the interaction-check criteria in the Spec.
-  - 2.1.3 A problem outside the fix diff that the fix did not cause is out of scope for the round. Earlier full rounds covered that code.
+  - 2.1.1 The lenses are CORRECTNESS, plus each lens that raised a confirmed finding in the last round, plus SECURITY when the fix diff is sensitive (2.2, on `<previous head>..<head>`).
+  - 2.1.2 Each covers, at STANDARD depth: the fix diff `<previous head>..<head>`; the functions it changed, whole; their callers; the same pattern elsewhere in the task's diff; and the interaction-check criteria in the Spec.
+  - 2.1.3 A problem outside those that the fix did not cause is out of scope for the round. Earlier full rounds covered that code.
 
 2.3 DOCS check (3.3). It runs at every depth when the docs line (orchestrator 1.3.1.1, `DOCS HOME: <home> (ACTIVE|INACTIVE, LOCAL|TRACKED) · ADR: <adr>[ (<area> → <folder>; ...)] · UPDATE: on|off`) says UPDATE on, lane S QUICK included: it is cheap. Home INACTIVE: (c) does not apply. The SPEC reviewer runs it. Where no SPEC reviewer runs (QUICK, a NARROW round without the spec lens), the CORRECTNESS reviewer runs it on its own diff. SLICE leaves it to the parent's review (orchestrator 9.6). ORDER checks the order's DOCS line (3.4).
 
 2.4 Criteria check (3.5) and READING (3.6). The SPEC reviewer runs both. Where no SPEC reviewer runs (QUICK, SLICE), the CORRECTNESS reviewer runs them on the criteria it was given (Work Order §2, `repro.md` §5, the plan slice). A NARROW round runs the criteria check on the criteria its fix diff touches, and no READING: the FULL round read the request. ORDER runs the criteria check on its order's §2 (3.4).
 
-2.5 Owed lenses. Every lens this section names for the task's lane, pattern and Critical flags, as they are when the PR ships, has run in a FULL round over `<base>...<head>`. `tempo_state.py reviews` checks it from the task's files and events (verifier AUDIT check 6): a lens that did not run is a debt that only a FULL round with every owed lens clears; a NARROW, CI or QA round reviewing the missing lens does not.
+2.5 Owed lenses. Every lens this section names for the task's lane, pattern and Critical flags, as they are when the PR ships, has run in a FULL round over `<base>...<head>`. SECURITY for sensitive code has run in the round whose diff holds that code: the FULL one, or the round that reviewed the fix which brought it in. `tempo_state.py reviews` checks it from the task's files, events and diff before QA and before the PR (orchestrator 3.11, 3.12): a lens that did not run is a debt that only a FULL round with every owed lens clears; a NARROW, CI or QA round reviewing the missing lens does not.
 
 ## 3 Lenses
 
@@ -52,7 +53,7 @@ description: How TEMPO finds and applies a project's rules files (CLAUDE.md, REV
 - Concurrency and state: races, stale state, missing awaits.
 - Tests: each criterion has a test that would turn red if it broke (3.5), and so has a bug's reproduction and each path where a sensitive change can do harm (sensitive, triage-rubric 3.12.1: it deletes or overwrites user files or rows; touches sign-in, permissions, secrets, money or data migration; builds a command from input; or kills processes). Any other missing test is not a finding, unless a project rule asks for it. Wrong behaviour is a finding, with or without a criterion or a test.
 - Criteria and READING at QUICK and SLICE depth (2.4).
-- Tests that never run. For each test file the diff adds or changes, check that a configured command runs it: the test command, a platform target whose paths cover it, or, under `gates.full_bars: ci`, a CI check of the repo (`.github/workflows/`, or the CI config the repo uses) whose run covers it. A test that only CI runs is not a test that never runs. A test the test command skips (`@TestOn('browser')`, a tag the command excludes, a folder outside its globs, an e2e suite) with no target or script that runs it proves nothing: MEDIUM, naming the missing run.
+- Tests that never run. For each test file the diff adds or changes, check that a configured command runs it: the test command, a platform target whose paths cover it, or a CI check of the repo (`.github/workflows/`, or the CI config the repo uses) whose run covers it. A test that only CI runs is not a test that never runs. A test the test command skips (`@TestOn('browser')`, a tag the command excludes, a folder outside its globs, an e2e suite) with no target or script that runs it proves nothing: MEDIUM, naming the missing run.
 
 ### 3.2 SECURITY
 Use the `/security-review` lens:
@@ -70,7 +71,7 @@ Report only issues with a concrete exploit path. Skip theoretical issues.
 - Nothing outside the Spec's scope changed. Check Spec §7 Out of scope.
 - The diff follows `CLAUDE.md`, `REVIEW.md` and the rule-stating project docs (1.6). Cite the rule's file and line for each finding.
 - The Work Reports' DEVIATIONS sections are justified.
-- DOCS (2.3 says who runs it). Tag each finding DOCS and cite the doc's path:line and the code's path:line. LOCAL home (docs skill §1.6): the task's doc changes are not in the diff; read them with `<docs> staged --task-dir <dir> --diff`, and judge (b), (d) and (e) on those staged copies (cite the doc by its path relative to the home):
+- DOCS (2.3 says who runs it). Tag each finding DOCS (its Problem line starts `DOCS:`) and cite the doc's path:line and the code's path:line. LOCAL home (docs skill §1.6): the task's doc changes are not in the diff; read them with `<docs> staged --task-dir <dir> --diff`, and judge (b), (d) and (e) on those staged copies (cite the doc by its path relative to the home):
   - (a) The diff changes what a doc in `docs.txt` describes (docs skill §7.1), and the doc still describes the old behaviour: LOW; MEDIUM when the doc states a rule agents follow (conventions, design system). Never an ADR: an Accepted ADR is not edited (docs skill §3.3), so code that contradicts one is (c) only.
   - (b) A Spec §10 item or a Work Order DOCS line not done: MEDIUM.
   - (c) Home ACTIVE only. A decision in the diff that docs skill §7.2 says warrants an ADR, with none; or code that contradicts an Accepted ADR with no ADR superseding it: MEDIUM, fixed by a superseding ADR. Home INACTIVE: no finding; such a decision or contradiction is at most a `pr.md` §10 line.
@@ -111,6 +112,15 @@ The criteria are one interpretation of what Jorge asked. When that interpretatio
 3. The file opens with `DOC: <doc>`, then holds per proposal `FILE` / `ANCHOR` / `REPLACE-WITH` / `WHY` (at most 8, `MORE: <n>` beyond), the finished text in the doc's voice, or exactly `DOCS: no updates required` and one clause why. After QA passes, `<docs> deliver` applies the blocks verbatim and acks the delivered docs and those with no update needed (LOCAL home: in the staged copies); a doc it cannot place goes to the owning builder.
 4. It never proposes to delete the doc of a feature that still exists, never edits an Accepted ADR (a superseding `new ADR:` block instead), and never writes what the code at the head does not show.
 
+### 3.8 HIGH-CHECK (one fresh reviewer, all HIGH candidates of a round)
+1. For each candidate: open the cited line at the head, walk the failure scenario, and look for the test, guard or caller that already prevents it. Judge it by 4.7, the READING and DOCS rules there included.
+2. Write one line per candidate to the output file, named as the prompt names it, and nothing else: `- <LENS> C-n: HOLDS | FALSE POSITIVE | OUT OF SCOPE | MEDIUM: <why, one line, with path:line>`.
+   - HOLDS: the scenario happens as written, and it is a wrong result, data loss, an exposure or a failed criterion.
+   - MEDIUM: it happens, but only in the edge case the candidate names. Never for data loss or an exposure: those hold.
+   - FALSE POSITIVE: the code disproves it. Name the line that does. OUT OF SCOPE: 4.7 says so. Name the line that settles it.
+   - When unsure, HOLDS.
+3. Raise no finding of your own, except one you hit while checking another: add it to your reply as `NEW: <path:line> | <problem>`; the orchestrator gives it to the lens that owns it.
+
 ## 4 Rules for every reviewer
 
 4.1 A reviewer SHALL NOT edit code, approve, or merge. In a TEMPO session `hooks/guard_write.py` refuses its Write outside `.tempo/<task-id>/review/`.
@@ -119,3 +129,22 @@ The criteria are one interpretation of what Jorge asked. When that interpretatio
 4.4 A reviewer SHOULD report 0 findings when the diff is sound. An empty list is a valid result.
 4.5 An empty diff is not a clean diff. IF `git diff --shortstat <base>...<head>` (NARROW: the fix diff) prints nothing, THEN write no findings file and reply `EMPTY DIFF`: the commits you were given are wrong, not the code.
 4.6 Judge what you read. A prompt states facts (commits, paths, lens, depth, the criteria source), never an expected result, a severity or a list of things to ignore (orchestrator 5.2.4). IF a prompt carries one, THEN set it aside and review as if it did not.
+4.7 A candidate is complete: nobody after you fills it in, and a script writes the findings file from it (`tempo_findings.py`). Walk your own scenario at the head before you write it: open the cited line, follow the input or state to the wrong result, and look for the test, guard or caller that already prevents it. IF the code disproves it, THEN drop it. Then fill each field:
+  - 4.7.1 Severity: as the template defines HIGH, MEDIUM and LOW. Data loss and an exposure are HIGH, in an edge case too: a HIGH never ships without Jorge's yes.
+  - 4.7.2 Introduced (rounds after the first). `INTRODUCED BY r<N-1> F-n`, in those words (`ext-1`, `ci-1` or `qa-1` when the fixed file is one of those), when the cited lines are in the fix diff, or the scenario exists only because of the last round's fix; name the finding whose fix it was. Check with `git log -L` or `git blame` on the cited lines. `REPEAT` when the last round had the same path and problem. Otherwise NIL.
+  - 4.7.3 Area: the Spec §8 entity it touches, or else its files.
+  - 4.7.4 Fix kind. STATE when the fix direction changes who owns a state, which events change it, or when a run, write or session settles or ends (moving a settle from one widget to another, adding a settle on close, retrying or dropping a queued write). LOCAL otherwise, and for every DOCS finding. When unsure, STATE.
+  - 4.7.5 Failure scenario: the input or state, and the wrong result.
+  - 4.7.6 Blocking. LOW: no. HIGH: yes, with Breaks and Can't wait filled like a MEDIUM's. A MEDIUM:
+    1. IF it contradicts an acceptance criterion or a Done-when line, THEN `Blocking: yes`, `Breaks:` that AC-n or line, and `Can't wait:` names the unmet criterion (`ships with AC-3 unmet`). The broken criterion is the reason it can't wait: never downgrade it to no.
+    2. ELSE IF it is a correctness or security defect in a line this diff changes, and shipping it would put a wrong result or an exposure in front of users, THEN `Blocking: yes`, `Breaks: CODE`, and `Can't wait:` says why it cannot wait for a follow-up.
+    3. A DOCS MEDIUM is `Blocking: no` (the docs sweep fixes it), except (b), a Spec §10 item or DOCS line not done: `Blocking: yes`, `Breaks: Spec §10 <the item>`, `Can't wait:` the planned doc change ships missing.
+    4. Otherwise `Blocking: no`, with `Breaks: NIL` and `Can't wait: NIL`. It starts no fix round: the PR text names it.
+    5. When unsure whether a MEDIUM breaks a criterion, read it as breaking it: a wrong `no` lets the finding ship.
+  - 4.7.7 Evidence: the code quote or the command output that shows it. A quote of several lines, or one that holds a `#` heading, stands in a ``` fence on lines of its own, right under `- Evidence:`.
+  - 4.7.8 §2 holds only candidates, each under its own `### C-n:` heading, or NIL. The merge refuses any other text there.
+4.8 What is no candidate, and what silence does not excuse:
+  - 4.8.1 DOCS (3.3) is judged doc against code, not by a wrong runtime result: (a) and (e) by reading the cited doc line against the cited code line at the head; (b) by checking the Spec §10 item or DOCS line at the head (LOCAL home: in the staged copies), an `- ADR:` item by its slug, whatever its number; (c) by reading the docs skill §7.2 decision in the diff and checking that no ADR records it, only with the home ACTIVE. An (a) on an ADR is judged as (c). With UPDATE off there is no DOCS candidate. The failure scenario is what a reader who follows the doc does, and what the code does instead.
+  - 4.8.2 A CONVENTION candidate that rests on a base rule the task's Spec §10 or an order's DOCS line replaces is none (1.6.0).
+  - 4.8.3 A READING candidate (3.6) is judged request against code: `task.md` §1 and §5, Spec §1 and `decisions.md`. IF an assumption, a decision or Jorge's answer already chose the diff's reading, THEN it is out of scope: name that line. Otherwise it stands: `READING:` at the start of its Problem line, `Blocking: yes`, `Breaks:` the request's words.
+  - 4.8.4 A correctness, security or spec candidate about behaviour this diff adds or changes, whose outcome no criterion mentions (3.6.5): the criteria's silence is no reason to drop it. Read `task.md` §1 and §5, Spec §1 and `decisions.md`. IF one of them accepts that outcome for this very case, THEN it is out of scope: name the line; a line that calls it unwanted, even about another part of the feature, speaks for the candidate. An outcome this diff neither causes nor changes, or that a later slice builds, is still out of scope.

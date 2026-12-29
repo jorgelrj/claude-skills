@@ -17,9 +17,9 @@ A QA Report also gets rule DONEWHEN: every Done-when step `DW-n` of the Task Car
 `- DW-n:` line in Criteria results, a PASS step names the criteria that prove it (`By: AC-n`) and
 each of them is PASS, no PASS or STAGE step hands the step to Jorge or the owner, and a PASS Result
 has no FAIL or BLOCKED step. A `NOT BUILT` step (one Jorge chose not to build) needs its Task Card line marked
-`NOT BUILT: <why> (Jorge, Q-n or D-n)`, and such a line is walked NOT BUILT, nothing else.
+`NOT BUILT: <why> (Jorge, Q-n, D-n or esc-N.md)`, and such a line is walked NOT BUILT, nothing else.
 Task Cards, Specs and PR Summaries get rule NOTBUILT (#199): a Task Card `DW-n` line set aside in words or per an
-assumption, or `NOT BUILT` without `(Jorge, Q-n or D-n)`, fails; a Spec's Done-when map gives `NOT BUILT` to exactly the
+assumption, or `NOT BUILT` without `(Jorge, Q-n, D-n or esc-N.md)`, fails; a Spec's Done-when map gives `NOT BUILT` to exactly the
 steps the Task Card marks so, and meets no step with criteria held per an assumption (`held ... per A-1`); a PR
 Summary next to a Task Card names every NOT BUILT step in a `- Not built:` line of §1.
 A Work Report, Integration Report or QA Report MAY end with an unnumbered `## Learned` section (before
@@ -33,6 +33,11 @@ An Investigation gets rule ANSWERS: Questions holds 1 to 6 `- Q-n:` lines, each 
 answer for a question Questions lacks.
 A Findings document also gets rule BLOCKING: every confirmed MEDIUM has a Failure scenario and a
 `Blocking: yes|no` line, and a `Blocking: yes` MEDIUM names what it breaks and why it can't wait.
+A Raw Findings document of a diff lens (CORRECTNESS, SECURITY, SPEC) is held to BLOCKING too, HIGH candidates included, and to
+rule CANDIDATE: each candidate names its Introduced, Area, Fix kind, Failure scenario, Blocking and Evidence, which
+tempo_findings.py copies into the findings file.
+An unanswered Escalation gets rule CRITICAL: §2 holds one plain `Critical: <code>` line, which decides whose answer it needs. So
+does each open decision `D-n` of a Spec or Plan, in its own line.
 A Raw Findings document gets rules READING and SETASIDE: a `- Reading:` line sets the reviewer's interpretation of the
 request beside the behaviour the diff ships, and is there for the SPEC lens and for CORRECTNESS at QUICK or SLICE depth; each `## 4 Set aside`
 line is in the three-part form. A raw findings file written before §4 existed passes without it (ADDED_LATER).
@@ -40,6 +45,9 @@ Task Card §5, Spec §1 and PR Summary §2 get rule ASSUMPTION: an assumption th
 (`<chosen> — instead of <other> — if wrong: <what changes>`) finishes it; the older one-part form passes.
 Specs, Work Orders, Plans and Task Cards get rule COSTLY: a `COSTLY:` marker sits on a D-n or Q-n question with a
 recommendation, names DATA, ACCESS or CONTRACT, and a document holds at most 3.
+A Work Order gets rule RUNNABLE: every line of §5 Verification is one command in backticks that runs as it is written (or a
+LIVE, CI or NIL line): no prose, no second command, no placeholder, and nothing that runs a whole test folder, package or
+suite (tempo_affected.py decides).
 With --limit <name> (one per qa.limitations entry), a Spec, Work Order, Plan or QA Criteria document also gets a
 `WARN LIMIT:` line per criterion whose Live line has a real surface and that names the limitation (triage-rubric
 3.11.6). A warning never changes the RESULT line or the exit code.
@@ -54,6 +62,10 @@ if sys.platform == "win32":  # the console code page cannot carry every characte
             _s.reconfigure(encoding="utf-8", errors="replace")
 
 HERE = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, os.path.join(HERE, "..", "..", "orchestrator", "scripts"))
+import tempo_affected  # noqa: E402
+import tempo_fence  # noqa: E402
+
 TEMPLATE_DIR = os.path.normpath(os.path.join(HERE, "..", "..", "artifact-templates", "templates"))
 
 TITLE_RE = re.compile(r"^#\s+([^:#]+?)\s*:")
@@ -69,9 +81,9 @@ QA_LINE_RE = re.compile(r"^\s*-\s+(AC-\d+):\s+(PASS|FAIL|BLOCKED)\.\s+Method:\s+
 QA_DW_RE = re.compile(r"^\s*(?:[-*]|\d+\.)\s+[*\[]*DW-\d+")
 QA_DW_LINE_RE = re.compile(r"^\s*-\s+(DW-\d+):\s+(PASS|FAIL|BLOCKED|STAGE|NOT BUILT)\b(.*)$")
 TASK_DW_RE = re.compile(r"^\s*-\s+(DW-\d+):")
-# A Done-when step Jorge chose not to build (rubric 2.10.3): its Task Card line ends `NOT BUILT: <why> (Jorge, Q-n or D-n)`.
+# A Done-when step Jorge chose not to build (rubric 2.10.3): its Task Card line ends `NOT BUILT: <why> (Jorge, Q-n, D-n or esc-N.md)`.
 NOT_BUILT_RE = re.compile(r"\bNOT BUILT\b")
-NOT_BUILT_OK_RE = re.compile(r"\bNOT BUILT:\s*\S.*\(Jorge,\s*(?:Q|D)-\d+\)")
+NOT_BUILT_OK_RE = re.compile(r"\bNOT BUILT:\s*\S.*\(Jorge,\s*((?:Q|D)-\d+|esc-\d+\.md)\)")
 # A step set aside some other way (#199), in the two forms triage writes when it does: "is not built as written" and a
 # trailing "; see assumption A-1 (...)." marker that gives an assumption as the reason. Narrow on purpose: a ticket's
 # own words ("Index not built yet", "the delimiter (per A-1).", "skipped per A-2's calendar") are not set-asides, and a
@@ -88,8 +100,8 @@ HANDED_OFF_RE = re.compile(r"\b(?:left to|leaves? (?:it|this|the \w+) to|for (?:
 QA_EVIDENCE_RE = re.compile(r"Evidence:\s*(.*?)(?:\s+Supporting:|$)")
 QA_PATH_RE = re.compile(r"qa/[^\s,;`'\")]+")
 QA_REPRO_RE = re.compile(r"\bReproduced:\s*(\d+)\s*/\s*(\d+)(\s+INTERMITTENT\b)?")
-FINDING_RE = re.compile(r"^###\s+(F-\d+):\s*(HIGH|MEDIUM|LOW)\b", re.IGNORECASE)
-FINDING_HEAD_RE = re.compile(r"^###\s+(F-\d+)\b")
+FINDING_RE = re.compile(r"^###\s+([FC]-\d+):\s*(HIGH|MEDIUM|LOW)\b", re.IGNORECASE)
+FINDING_HEAD_RE = re.compile(r"^###\s+([FC]-\d+)\b")
 SCENARIO_RE = re.compile(r"^\s*[-*]\s+Failure scenario:[ \t]*(.*)$", re.IGNORECASE)
 BLOCKING_RE = re.compile(r"^\s*[-*]\s+Blocking:\s*(yes|no)\b(.*)$", re.IGNORECASE)
 NIL_RE = re.compile(r"^(?:nil|none|n/a)?\.?$", re.IGNORECASE)
@@ -100,6 +112,8 @@ THREE_PART_START = re.compile(r"[\u2014\u2013]\s*instead of\b|\s--?\s+instead of
 THREE_PART_RE = re.compile(r"\binstead of\b.+\bif wrong:\s*\S", re.IGNORECASE)
 COSTLY_RE = re.compile(r"\bCOSTLY:")
 COSTLY_OK_RE = re.compile(r"^\s*-\s+(?:D|Q)-\d+:.*\bRecommended:\s*(?!NIL\b)\S.*\bCOSTLY:\s*(?:DATA|ACCESS|CONTRACT)\b")
+DECISIONS = {"spec": 1, "plan": 7}  # the section of the open decisions
+DECISION_RE = re.compile(r"^(\s*)[-*]\s+\[?\**(D-\d+)\b")
 COSTLY_TYPES = {"spec", "work order", "plan", "task card"}
 ASSUMPTION_SECTIONS = {"task card": "assumptions", "spec": "assumptions and open decisions", "pr summary": "assumptions"}
 
@@ -151,11 +165,9 @@ def check_file(path, templates):
         return findings, False
 
     # Collect ## sections, skipping fenced code.
-    found, in_fence, current = [], False, None
+    found, current, (hidden, left_open) = [], None, tempo_fence.fences(lines)
     for i, line in enumerate(lines, start=1):
-        if line.startswith("```"):
-            in_fence = not in_fence
-        if in_fence:
+        if hidden[i - 1]:
             if current:
                 current["body"].append(line)
             continue
@@ -181,6 +193,9 @@ def check_file(path, templates):
     for n, t in expected:
         if (n, norm(t)) not in got and (n, norm(t)) not in later:
             add(1, "SECTION", f"missing section '## {n} {t}' (template {spec['template']})")
+            if left_open:
+                add(left_open, "SECTION", "the ``` fence opened here is not closed: everything under it is read as quoted text")
+                left_open = None
     order = [g for g in got if g in {(n, norm(t)) for n, t in expected}]
     if order != sorted(order, key=lambda g: g[0]):
         add(1, "ORDER", "sections are not in template order")
@@ -212,10 +227,22 @@ def check_file(path, templates):
     kind = norm(m.group(1))
     if kind == "raw findings":
         check_raw(found, add)
+        if re.search(r"^- Lens:\s*(?:CORRECTNESS|SECURITY|SPEC)\s*$", "\n".join(lines), re.M):
+            check_findings(lines, add, raw=True)
     if kind in ASSUMPTION_SECTIONS:
         check_assumptions(found, ASSUMPTION_SECTIONS[kind], kind == "spec", add)
     if kind in COSTLY_TYPES:
         check_costly(lines, add)
+    if kind == "escalation":
+        check_critical(found, add)
+    if kind in DECISIONS:
+        check_decisions(found, DECISIONS[kind], add)
+    if kind == "work order":
+        for i, what, text in tempo_affected.order_lines("\n".join(lines)):
+            if what == "BAD":
+                add(i, "RUNNABLE", "a §5 line holds one runnable command in backticks, or starts with LIVE, CI or NIL")
+            elif what in ("RUN", "SLOW") and (why := tempo_affected.not_runnable(text)):
+                add(i, "RUNNABLE", f"`{text[:80]}`: {why}")
     if kind in ("task card", "spec", "pr summary"):
         check_not_built(kind, lines, found, os.path.dirname(os.path.abspath(path)), add)
     if norm(m.group(1)) == "qa criteria":
@@ -234,9 +261,32 @@ def task_steps(folder):
         return {m.group(1): x for x, m in ((x, TASK_DW_RE.match(x)) for x in fh.read().splitlines()) if m}
 
 
+def answered_by_jorge(path):
+    """Whether an escalation file is there and its §6 holds an answer of Jorge's own, not TEMPO's or a session's."""
+    try:
+        with open(path, encoding="utf-8", errors="replace") as f:
+            lines = f.read().split("\n")
+    except OSError:
+        return False
+    said, inside = [], False
+    for line, hidden in zip(lines, tempo_fence.quoted(lines)):
+        if not hidden and re.match(r"##\s", line):
+            inside = not said and bool(re.match(r"##\s+6\b", line))
+        elif inside:
+            said.append(line)
+    said = "\n".join(said).strip()
+    return bool(said) and not re.fullmatch(r"[-*\s]*(?:NIL\.?|\{\{.*\}\})", said, re.S | re.I) and not re.search(r"Autopilot: accepted|\bsession pick\b", said, re.I)
+
+
+def set_aside(line, folder):
+    """Jorge's answer that sets a Done-when step aside (Q-n, D-n, or an esc-N.md he answered), or None."""
+    m = NOT_BUILT_OK_RE.search(line)
+    return m[1] if m and (not m[1].startswith("esc-") or answered_by_jorge(os.path.join(str(folder or ""), m[1]))) else None
+
+
 def check_not_built(kind, lines, found, folder, add):
     """Rule NOTBUILT (#199): only Jorge sets aside a Done-when step the ticket states (rubric 2.10.3). The Task Card marks
-    it `NOT BUILT: <why> (Jorge, Q-n or D-n)`, never by an assumption; the Spec maps it `DW-n -> NOT BUILT` and no other step so,
+    it `NOT BUILT: <why> (Jorge, Q-n, D-n or esc-N.md)`, never by an assumption; the Spec maps it `DW-n -> NOT BUILT` and no other step so,
     and never meets a step with criteria held per an assumption; the PR Summary names each one in a `- Not built:` line."""
     if kind == "task card":
         for i, line in enumerate(lines, start=1):
@@ -244,15 +294,15 @@ def check_not_built(kind, lines, found, folder, add):
             if not d:
                 continue
             if NOT_BUILT_RE.search(line):
-                if not NOT_BUILT_OK_RE.search(line):
+                if not set_aside(line, folder):
                     add(i, "NOTBUILT", f"{d.group(1)} is NOT BUILT only on Jorge's answer: end the line "
-                        "'NOT BUILT: <why> (Jorge, Q-n or D-n)' (rubric 2.10.3)")
+                        "'NOT BUILT: <why> (Jorge, Q-n, D-n or esc-N.md)' (rubric 2.10.3)")
             elif SET_ASIDE_DW_RE.search(line):
                 add(i, "NOTBUILT", f"{d.group(1)} is set aside without Jorge: an assumption or a rule never drops a "
                     "Done-when step. Ask the rubric 2.10.3 question, ending 'NEEDS-JORGE DONE-WHEN DW-n'")
         return
     steps = task_steps(folder)
-    marked = {t for t, x in (steps or {}).items() if NOT_BUILT_OK_RE.search(x)}
+    marked = {t for t, x in (steps or {}).items() if set_aside(x, folder)}
     if kind == "spec":
         for i, line in enumerate(lines, start=1):
             mp = re.match(r"^\s*-\s+Done-when map:\s*(.*)$", line)
@@ -263,9 +313,9 @@ def check_not_built(kind, lines, found, folder, add):
                 if entry.startswith("NOT BUILT"):
                     if steps is not None and tag not in marked:
                         add(i, "NOTBUILT", f"{tag} maps to NOT BUILT but its Task Card line is not marked "
-                            "'NOT BUILT: <why> (Jorge, Q-n or D-n)': only Jorge's answer sets a step aside (architect SPEC 5.4)")
+                            "'NOT BUILT: <why> (Jorge, Q-n, D-n or esc-N.md)': only Jorge's answer sets a step aside (architect SPEC 5.4)")
                 elif tag in marked:
-                    add(i, "NOTBUILT", f"{tag} is NOT BUILT in the Task Card: map it 'DW-n \u2192 NOT BUILT: <why> (Jorge, Q-n or D-n)'")
+                    add(i, "NOTBUILT", f"{tag} is NOT BUILT in the Task Card: map it 'DW-n \u2192 NOT BUILT: <why> (Jorge, Q-n, D-n or esc-N.md)'")
                 elif HELD_BY_ASSUMPTION_RE.search(entry):
                     add(i, "NOTBUILT", f"{tag} is met 'per' an assumption: an assumption never meets a Done-when step. "
                         "Map criteria that do it, or a D-n DONE-WHEN for Jorge (architect SPEC 5.4)")
@@ -286,8 +336,25 @@ def body_lines(sec):
     return [(sec["line"] + k, x) for k, x in enumerate(sec["body"], start=1)]
 
 
+def loose(body):
+    """[(index, line)] of a §2 Candidate findings that would be lost: text before the first `### C-n` heading that is not
+    NIL, and a candidate written as a bullet or another heading. Fenced quotes after a heading are left out."""
+    out, started, hidden = [], False, tempo_fence.fences(body)[0]
+    for i, line in enumerate(body):
+        if hidden[i] and started or not line.strip():
+            continue
+        if not hidden[i] and re.match(r"###\s+C-\d+\b", line):
+            started = True
+        elif re.match(r"\s*(?:[-*+]|\d+\.|#+)?\s*[*`\[]*C-\d+\b[*`\]]*\s*[:\u00b7(]", line) or not (started or NIL_RE.match(re.sub(r"^\s*[-*]\s+", "", line).strip())):
+            out.append((i, line.strip()))
+    return out
+
+
 def check_raw(found, add):
-    """Raw Findings: the READING line (review-rules §3.6) and the Set aside lines (§4)."""
+    """Raw Findings: the candidates' headings, the READING line (review-rules §3.6) and the Set aside lines (§4)."""
+    second = next((f for f in found if f["num"] == 2), None)
+    for i, line in loose(second["body"]) if second else []:
+        add(second["line"] + 1 + i, "CANDIDATE", f"`{line[:80]}`: §2 holds only candidates under a heading '### C-n: HIGH|MEDIUM|LOW · `path:line`', or NIL")
     scope = next((f for f in found if f["num"] == 1), None)
     aside = next((f for f in found if f["num"] == 4 and norm(f["title"]) == "set aside"), None)
     text = "\n".join(scope["body"]) if scope else ""
@@ -328,12 +395,10 @@ def check_assumptions(found, title, spec_only_tagged, add):
 
 
 def check_costly(lines, add):
-    """COSTLY marks a question that stops even on autopilot (orchestrator 4.5.1): kept rare and well formed."""
-    hits, in_fence = [], False
+    """COSTLY marks a question that is costly to reverse (orchestrator 4.5.1): kept rare and well formed."""
+    hits, hidden = [], tempo_fence.fences(lines)[0]
     for i, line in enumerate(lines, start=1):
-        if line.startswith("```"):
-            in_fence = not in_fence
-        if in_fence or not COSTLY_RE.search(line):
+        if hidden[i - 1] or not COSTLY_RE.search(line):
             continue
         hits.append(i)
         if not COSTLY_OK_RE.match(line):
@@ -343,46 +408,94 @@ def check_costly(lines, add):
         add(hits[3], "COSTLY", f"{len(hits)} COSTLY questions: at most 3, each passing the three conditions on its own")
 
 
+def critical_codes():
+    with open(os.path.join(TEMPLATE_DIR, "escalation.md"), encoding="utf-8") as fh:
+        return re.findall(r"[A-Z-]{2,}", re.search(r"^Critical: \{\{([^:]*):", fh.read(), re.M).group(1))
+
+
+def check_decisions(found, section, add):
+    """Each open decision of a Spec or Plan says whether its recommendation touches the critical list: on autopilot nobody
+    else looks (orchestrator 4.5.1)."""
+    codes, open_ = critical_codes(), []
+    for i, line in [x for f in found if f["num"] == section for x in body_lines(f)]:
+        m = DECISION_RE.match(line)
+        if m:
+            open_.append([i, m.group(2), len(m.group(1)), line])
+        elif open_ and open_[-1][3] is not None:
+            if not line.strip() or re.match(r"\s*[-*]\s", line) and len(line) - len(line.lstrip()) <= open_[-1][2]:
+                open_.append([0, None, 0, None])  # the decision ended
+            else:
+                open_[-1][3] += "\n" + line
+    for i, tag, _, text in open_:
+        said = re.findall(r"\bCritical:\W*([A-Z-]+)\b(?!\s*\|)", text or "")
+        if tag and (len(said) != 1 or said[0] not in codes):
+            add(i, "CRITICAL", f"{tag} needs one 'Critical: <code>' after its recommendation, the code one of {', '.join(codes)}")
+
+
+def check_critical(found, add):
+    """An open escalation says whether its recommendation touches the critical list; an answered one (it may be from an
+    older TEMPO) is not held to it. The codes are the template's."""
+    part = {f["num"]: f for f in found}
+    answer = "\n".join(part[6]["body"]).strip() if 6 in part else ""
+    if 2 not in part or answer and not NIL_RE.match(answer):
+        return
+    codes = critical_codes()
+    said = [m.group(1) for x in part[2]["body"] for m in [re.match(r"Critical:\s*([A-Z-]+)(?!\s*\|)\b", x)] if m]
+    if len(said) != 1 or said[0] not in codes:
+        add(part[2]["line"], "CRITICAL", f"§2 needs one plain line 'Critical: <code>', the code one of {', '.join(codes)}")
+
+
 def blank(text):
     """NIL or too short to be a scenario (the board treats under 10 characters as missing)."""
     text = text.strip()
     return len(text) < 10 or bool(NIL_RE.match(text))
 
 
-def check_findings(lines, add):
-    """Findings: a confirmed MEDIUM says whether it blocks and how it fails, so the board's bar can read it."""
-    section, in_fence, blocks = None, False, []
+CANDIDATE_FIELDS = {"Introduced": r"INTRODUCED BY \S+ F-\d+|REPEAT\b|NIL\b", "Area": r"\S", "Fix kind": r"(?:LOCAL|STATE)\b", "Evidence": r"\S"}
+
+
+def check_findings(lines, add, raw=False):
+    """Findings: a confirmed MEDIUM says whether it blocks and how it fails, so the board's bar can read it. `raw`: a
+    reviewer's candidates, which hold every field the findings file needs; a HIGH one too, since its check may make it MEDIUM."""
+    section, blocks, hidden = None, [], tempo_fence.fences(lines)[0]
+    wanted = "candidate findings" if raw else "confirmed findings"
     for i, line in enumerate(lines, start=1):
-        if line.startswith("```"):
-            in_fence = not in_fence
-        if in_fence:
+        if hidden[i - 1]:  # an Evidence line may be empty when its quote stands in a fence right under it (review-rules 4.7.7)
+            if blocks and section == wanted and line.strip() and not tempo_fence.MARK.match(line) and re.match(r"\s*[-*]\s+Evidence:\s*$", next((x for x in reversed(blocks[-1]["body"]) if x.strip()), "")):
+                blocks[-1]["body"].append("- Evidence: in the fence")
             continue
         if line.startswith("## "):
             s = SECTION_RE.match(line)
             section = norm(s.group(2)) if s else None
             continue
-        if section != "confirmed findings":
+        if section != wanted:
             continue
         f = FINDING_RE.match(line)
         if not f and FINDING_HEAD_RE.match(line):
             add(i, "SEVERITY", f"{FINDING_HEAD_RE.match(line).group(1)} needs a severity of HIGH, MEDIUM or LOW, "
                 "in English whatever the project language (document-standard §1.5)")
         if f:
-            blocks.append({"id": f.group(1), "severity": f.group(2).upper(), "line": i, "scenario": None, "blocking": None})
+            blocks.append({"id": f.group(1), "severity": f.group(2).upper(), "line": i, "scenario": None, "blocking": None, "body": []})
         elif blocks:
+            blocks[-1]["body"].append(line)
             sc, bl = SCENARIO_RE.match(line), BLOCKING_RE.match(line)
             if sc and blocks[-1]["scenario"] is None:
                 blocks[-1]["scenario"] = sc.group(1)
             if bl and blocks[-1]["blocking"] is None:
                 blocks[-1]["blocking"] = (bl.group(1).lower(), bl.group(2), i)
-    for b in blocks:
-        if b["severity"] != "MEDIUM":
-            continue
+    for k, b in enumerate(blocks):
         tag = b["id"]
+        if raw and any(x["id"] == tag for x in blocks[:k]):
+            add(b["line"], "CANDIDATE", f"two candidates are numbered {tag}: give each its own number")
+        for name, form in CANDIDATE_FIELDS.items() if raw else ():
+            if not any(re.match(rf"\s*[-*]\s+{name}:\s*(?:{form})", x) for x in b["body"]):
+                add(b["line"], "CANDIDATE", f"{tag} needs a '- {name}:' line as review-rules §4.7 says")
+        if b["severity"] == "LOW" or b["severity"] == "HIGH" and not raw:
+            continue
         if b["scenario"] is None or blank(b["scenario"]):
-            add(b["line"], "BLOCKING", f"{tag} is MEDIUM but has no '- Failure scenario:' with a concrete input and wrong result")
+            add(b["line"], "BLOCKING", f"{tag} is {b['severity']} but has no '- Failure scenario:' with a concrete input and wrong result")
         if b["blocking"] is None:
-            add(b["line"], "BLOCKING", f"{tag} is MEDIUM but has no '- Blocking: yes|no' line")
+            add(b["line"], "BLOCKING", f"{tag} is {b['severity']} but has no '- Blocking: yes|no' line")
             continue
         answer, rest, at = b["blocking"]
         if answer != "yes":
@@ -397,11 +510,9 @@ def check_findings(lines, add):
 
 def sections(lines):
     """[(lineno, section title in lower case or None, line)] outside fenced code, for the lines under a ## heading."""
-    out, section, in_fence = [], None, False
+    out, section, hidden = [], None, tempo_fence.fences(lines)[0]
     for i, line in enumerate(lines, start=1):
-        if line.startswith("```"):
-            in_fence = not in_fence
-        if in_fence:
+        if hidden[i - 1]:
             continue
         if line.startswith("## "):
             s = SECTION_RE.match(line)
@@ -514,11 +625,9 @@ def check_investigation(lines, add):
 
 def check_qa(lines, folder, add):
     """QA Report: each criterion line names a result and a Method, and a PASS cites its own saved qa/ file."""
-    section, in_fence, crit_line, results, not_pass, result_pass = None, False, None, 0, [], None
+    section, crit_line, results, not_pass, result_pass, hidden = None, None, 0, [], None, tempo_fence.fences(lines)[0]
     for i, line in enumerate(lines, start=1):
-        if line.startswith("```"):
-            in_fence = not in_fence
-        if in_fence:
+        if hidden[i - 1]:
             continue
         if line.startswith("## "):
             s = SECTION_RE.match(line)
@@ -586,11 +695,9 @@ def check_repro(i, tag, line, add):
 
 def check_done_when(lines, folder, crit_line, add):
     """QA Report: each Done-when step of the Task Card is walked, and only criteria or a later stage do it."""
-    section, in_fence, steps, ac_result = None, False, {}, {}
+    section, steps, ac_result, hidden = None, {}, {}, tempo_fence.fences(lines)[0]
     for i, line in enumerate(lines, start=1):
-        if line.startswith("```"):
-            in_fence = not in_fence
-        if in_fence:
+        if hidden[i - 1]:
             continue
         if line.startswith("## "):
             s = SECTION_RE.match(line)
@@ -610,11 +717,11 @@ def check_done_when(lines, folder, crit_line, add):
         steps[d.group(1)] = (i, d.group(2), d.group(3))
     not_pass = []
     task = task_steps(folder)
-    marked = {t for t, x in (task or {}).items() if NOT_BUILT_OK_RE.search(x)}
+    marked = {t for t, x in (task or {}).items() if set_aside(x, folder)}
     for tag, (i, result, rest) in steps.items():
         if result == "NOT BUILT":
             if task is not None and tag not in marked:
-                add(i, "DONEWHEN", f"{tag} is NOT BUILT but its Task Card line is not marked 'NOT BUILT: <why> (Jorge, Q-n or D-n)': "
+                add(i, "DONEWHEN", f"{tag} is NOT BUILT but its Task Card line is not marked 'NOT BUILT: <why> (Jorge, Q-n, D-n or esc-N.md)': "
                     "a step set aside without Jorge is walked like any other, FAIL when not done (qa 4.2)")
                 not_pass.append(tag)
             continue

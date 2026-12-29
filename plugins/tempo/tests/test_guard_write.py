@@ -36,7 +36,7 @@ class Denied(unittest.TestCase):
 
     def test_each_role_writes_only_its_own_documents(self):
         ok = [("tempo:reviewer", ".tempo/T-001/review/correctness-r1.md"), ("tempo:reviewer", ".tempo/T-001/review/spec-precheck.md"),
-              ("tempo:verifier", ".tempo/T-001/findings-r2.md"), ("tempo:verifier", ".tempo/AV-1-s2/findings-ci-1.md"),
+              ("tempo:reviewer", ".tempo/T-001/review/check-r1.md"),
               ("tempo:qa", ".tempo/T-001/qa-r1.md"), ("tempo:qa", ".tempo/T-001/qa/AC-1.png"), ("tempo:qa", ".tempo/W-3/qa-joint-r1.md"),
               # builders, the main session and other plugins' agents are not this guard's business
               ("tempo:builder", "src/app.py"), ("tempo:architect", ".tempo/T-001/spec.md"), (None, "src/app.py"),
@@ -44,8 +44,8 @@ class Denied(unittest.TestCase):
         for agent, rel in ok:
             self.assertIsNone(self.no(agent, rel), (agent, rel))
         bad = [("tempo:reviewer", "src/app.py"), ("tempo:reviewer", ".tempo/T-001/findings-r1.md"), ("tempo:reviewer", ".tempo/rules.md"),
-               ("tempo:reviewer", ".tempo/T-001/review/../../../src/app.py"), ("tempo:verifier", ".tempo/T-001/review/x.md"),
-               ("tempo:verifier", "tests/test_x.py"), ("tempo:qa", "src/app.py"), ("tempo:qa", ".tempo/T-001/spec.md"),
+               ("tempo:reviewer", ".tempo/T-001/review/../../../src/app.py"),
+               ("tempo:reviewer", "tests/test_x.py"), ("tempo:qa", "src/app.py"), ("tempo:qa", ".tempo/T-001/spec.md"),
                ("tempo:scout", ".tempo/T-001/context.md"), ("tempo:reviewer", "review/x.md")]
         for agent, rel in bad:
             self.assertEqual(self.no(agent, rel), agent.split(":")[1], (agent, rel))

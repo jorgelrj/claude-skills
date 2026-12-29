@@ -34,15 +34,15 @@ With uv, the script installs PyYAML and jsonschema by itself. Without it, run it
 | Group | What it sets |
 |---|---|
 | `language` | The language TEMPO writes in for the project (BCP 47, default `en`): handoff prose, PRs, the QA comment, review replies, issues, tracker comments, commits. `git.commit.language` and `pr.language` override it. Headings, tags and result words in `.tempo/` stay English, since the checker reads them. TEMPO keeps talking to you in the language you write in. |
-| `commands` | `test`, `test_one`, `test_local`, `build`, `build_scoped`, `typecheck`, `lint`, `lint_scoped`, `run_app`. Detected when unset. `{package}`, `{tests}` and similar placeholders are filled per run. |
+| `commands` | `test` (only `/tempo:verify` runs it), `test_one`, `test_local`, `test_related`, `build`, `build_scoped`, `typecheck`, `lint`, `lint_scoped`, `run_app`. Detected when unset. `{package}`, `{tests}` and similar placeholders are filled per run. |
 | `targets` | Extra platform test runs (Flutter on Chrome, say), with the paths they cover, a `scoped_command`, `advisory` for one that is red on the base, and `run: routine \| critical \| final \| ci`. |
-| `tests` | `always`: guard tests every narrow integrate runs. `slow`: files run name-filtered until the final integrate. |
+| `tests` | `always`: guard tests every integrate of a code change runs. `when`: a list of `{paths, run}`, test files to run when a change touches those paths, for tests no import leads to. `slow`: files run name-filtered until the integrate after the last wave. |
 | `qa` | `live`, `surfaces` (what QA starts: API, web, emulator), `accounts` (secrets as `${env:NAME}`, real values in `config.local.yaml`), `seed`, and `limitations` (`[{name, why}]`: what QA on this machine cannot reach; a criterion that needs one is written `Live: NONE (external: <name>)`). |
-| `gates` | `full_bars`: when the whole suite runs (`on_demand` default, `integrate`, `verify`, `ci`). `full_paths`: changes wide enough for the whole suite (lockfiles, toolchain pins). `no_code_paths`: globs added to the doc-only set that runs no bars. |
+| `gates` | `full_paths`: files whose change also runs the build (lockfiles, toolchain pins). `no_code_paths`: globs added to the doc-only set that runs nothing. |
 | `git` | `base_branch`, `branch` (default `{type}/{ticket}`, or the repo's own convention read from its remote branches), `branch_types`, local work-order and repro branch names under `tempo/`, `worktree_root`, `fold_fixes`, commit message and language. |
-| `pr` | `draft` (default true), `tool`, `title`, `language`, `qa_comment`, `required_checks`, and what CI-WAIT reads beside the checks: `ignored_checks`, `reviewers`, `reviewer_wait_minutes` (default 30), `open_findings` ([CI-WAIT](review-and-qa.md#ci-wait)). |
+| `pr` | `draft` (default true), `tool`, `title`, `language`, `qa_comment`, `review_max_lines` (default 2000) and `review_max_files` (default 100), above which TEMPO says that the PR is too large to review well and advises a split (0 = off; lockfiles and generated files do not count; it never stops a run), `required_checks`, and what CI-WAIT reads beside the checks: `ignored_checks`, `reviewers`, `reviewer_wait_minutes` (default 30), `open_findings` ([CI-WAIT](review-and-qa.md#ci-wait)). |
 | `worktree` | `copy`, `link`, `setup`, `teardown`, `before_run` and `env`: what makes a fresh worktree usable (an SDK link, an `.env`, an install from the lockfile). `tempo_config.py setup` also turns sparse-checkout off and fills submodules in a new worktree when the checkout needs it, and `check` warns on a sparse checkout. |
-| `limits` | Builders and children at once, review, QA and CI rounds, the split thresholds, the per-order check, the narrow-fix size, and the heavy-run limits (`heavy_slots`, `heavy_max_load`, `heavy_min_free_mb`, `heavy_load_wait_minutes`). `max_parallel_tasks` (default 3): fleet workers of this repo at once ([machine-wide cap](#machine-wide-cap)). `merge_wait_minutes` (default 10, 0 = off): a workspace child PR that is green and approved and only waits on a merge this long ends its watch `TIMEOUT: green`, and the workspace parent parks WAITING at `pr.md` until the merge (orchestrator 6.8.1); in a repo whose auto-merge takes longer, raise it or set 0, or you get a merge alert the bot then answers. |
+| `limits` | Builders and children at once, review, QA and CI rounds, the split thresholds, the per-order check (L lane: a sensitive order that a later order builds on), the narrow-fix size, and the heavy-run limits (`heavy_slots`, `heavy_max_load`, `heavy_min_free_mb`, `heavy_load_wait_minutes`). `max_parallel_tasks` (default 3): fleet workers of this repo at once ([machine-wide cap](#machine-wide-cap)). `ci_rounds` (default 3, 0 = no watch): how many times a task may fix its PR before it asks ([CI-WAIT](review-and-qa.md#ci-wait)). |
 | `task` | `id`, `trackers` with their `ticket_pattern` and opt-in `sync`, `standing_decisions` (answers you already gave, applied instead of asking), `autopilot`, `explain`. |
 | `docs` | Where the project's docs live, the docs home (default `.tempo/docs` at the git toplevel, local and out of git; `docs.home: docs`, or a tracked `.tempo/docs` that `.gitignore` re-includes, for a tracked one), the ADR folder, and whether tasks keep them current ([project-docs.md](project-docs.md)). |
 | `distill` | `suggest_after`, `abandoned_after_days`, `stale_after_days` (idle days before `/tempo:stale` counts a task as idle, 0 = off), `archive_days`. |
@@ -51,7 +51,7 @@ With uv, the script installs PyYAML and jsonschema by itself. Without it, run it
 | `campaign` | How `/tempo:campaign` schedules its nodes: weights, machine holds, retries and caps ([below](#campaign)). |
 | `state` | `db`: where the control state database lies ([below](#state-database)). |
 
-Three settings belong to the next version: `tests.when` (a list of `{paths, run}`: test files to run when a change touches those paths), `commands.test_related` (a command with `{files}`) and `gates.fast_lane` (true or false). This version checks their shape, says so with a `NOTE:` line in `check`, and does not use them.
+`gates.fast_lane: true` sends every small, clear request through the [fast lane](flows.md#the-fast-lane); the default is false, and `--fast` or `--no-fast` decides for one request. `gates.full_bars` is gone: tasks run only affected tests. `check` prints a `NOTE:` line for it, and it changes nothing.
 
 ## Fleet
 
@@ -132,11 +132,11 @@ Read by `tempo_campaign.py` from the campaign's repo at `start`, and kept in the
 | `campaign.max_weight` | 6 | the weight the campaign's running nodes, and those waiting for your answer, may hold together |
 | `campaign.lane_weight` | `{S: 1, M: 2, L: 3}` | a node's weight by lane |
 | `campaign.heavy_weight` | 1 | added for a node that needs an emulator, a simulator or live QA |
-| `campaign.lane_hours` | `{S: 0.75, M: 2, L: 4}` | the estimate per node until the fleet ledger has 3 DONE runs of its lane |
+| `campaign.lane_hours` | `{S: 0.75, M: 2, L: 4}` | the middle of the estimated range per node until the fleet ledger has 3 DONE runs of its lane |
 | `campaign.retries` | 1 | automatic retries of a failed node (none for `run ended with no task folder`) |
 | `campaign.max_usd`, `max_hours` | unset | caps on the campaign's USD (a node's headless runs' cost, else the session cost its hc or tmux worker's status line keeps) and wall-clock hours |
 | `campaign.poll_seconds`, `pr_poll_seconds` | 60, 120 | how often the supervisor looks, and how often it reads one node's PRs |
-| `campaign.min_free_pct`, `swap_growth_mb`, `max_load` | 10, 512, 2.0 | hold new starts under this free memory (on macOS the share of free + inactive + speculative pages), over this swap growth in 5 minutes, or over this load per CPU (0 turns each off) |
+| `campaign.min_free_pct`, `swap_growth_mb`, `max_load` | 10, 512, 2.0 | hold new starts under this free memory (on macOS the share of free + inactive + speculative pages, on Windows the available physical memory), over this swap growth in 5 minutes, or over this load per CPU (0 turns each off; Windows has no swap or load reading, so only `min_free_pct` holds there) |
 | `campaign.max_swap_pct`, `critical_swap_pct` | 60, 100 | used swap as a percent of installed memory: at the first, hold new starts; at the second, also pause heavy and QA nodes until swap is back under the first, or has stayed under the second for `hold_max_minutes` (0 turns each off) |
 | `fleet.preflight` | `list` | the process sweep before a campaign or fleet launches: `off`, `list` or `stop-leftovers` |
 | `campaign.max_emulators` | 1 | hold heavy nodes while this many emulators or simulators are in use, the campaign's heavy nodes at work at BUILD, INTEGRATE, QA or JOINT-QA included, not at CI-WAIT, in review or waiting on you (0 turns it off) |
@@ -174,7 +174,7 @@ Put the database on a local disk, never on a network share or a cloud-synced fol
 
 `task.trackers` lists every tracker a project takes tickets from (GitHub issues and Jira in one repo, say), each with its own `ticket_pattern`. The ticket the request names first picks the tracker and becomes the task id. Jira goes through the atlassian-multi plugin's `atl.py`, found in the plugin cache; GitHub through `gh`.
 
-A tracker's `sync:` is opt-in: `assign: true` assigns the ticket to the signed-in account (yours), `start:` moves it when the task starts building (a campaign or a fleet moves it, and its open sub-tasks, when the batch starts), `pr:` when the PR opens, `merged:` when CI-WAIT sees the merge, and `qa_comment: true` posts a short QA summary on the ticket when the PR opens. A tracker that refuses prints a warning and the task goes on. With a due `sync:`, the state refuses to enter BUILD until the start sync is recorded.
+A tracker's `sync:` is opt-in: `assign: true` assigns the ticket to the signed-in account (yours), `start:` moves it when the task starts building (a campaign or a fleet moves it, and its open sub-tasks, when the batch starts), `pr:` when the PR opens, `merged:` once the PR merged (the scheduled job or `/tempo:cleanup`), and `qa_comment: true` posts a short QA summary on the ticket when the PR opens. A tracker that refuses prints a warning and the task goes on. With a due `sync:`, the state refuses to enter BUILD until the start sync is recorded.
 
 ## Upgrade order
 

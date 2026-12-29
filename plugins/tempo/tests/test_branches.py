@@ -12,6 +12,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import state_seed  # noqa: E402
 import tempo_state  # noqa: E402
@@ -26,6 +27,8 @@ import os, sys, pathlib
 p = pathlib.Path(os.environ["STUB"]) / "pr.json"
 if sys.argv[1:3] == ["pr", "view"] and p.exists():
     sys.stdout.write(p.read_text()); sys.exit(0)
+if sys.argv[1:3] == ["pr", "list"]:
+    print("[]"); sys.exit(0)
 sys.stderr.write("no pull requests found\\n"); sys.exit(1)
 """
 
@@ -165,6 +168,8 @@ if (stub / "gh_fail").exists():
 prs = json.loads((stub / "prs.json").read_text())
 a = sys.argv[1:]
 if a[:2] == ["pr", "list"]:
+    if "--base" in a:
+        print(json.dumps([p for p in prs if p["state"] == "OPEN" and p.get("baseRefName") == a[a.index("--base") + 1]])); sys.exit(0)
     head = a[a.index("--head") + 1]
     print(json.dumps([p for p in prs if p["headRefName"] == head])); sys.exit(0)
 if a[:2] == ["pr", "view"]:
@@ -415,14 +420,16 @@ class Finish(unittest.TestCase):
     def test_finish_names_the_ignored_files_a_worktree_takes_with_it(self):
         """keel port: git worktree remove deletes ignored files without asking, so finish names them first."""
         with open(self.repo / ".git" / "info" / "exclude", "a") as f:
-            f.write("build/\n.env.local\nsdk\n")
+            f.write("build/\n.env.local\nsdk\nlocal/\n")
         (self.wt["int"] / "build").mkdir()
         (self.wt["int"] / "build" / "app.bin").write_text("x")
         (self.wt["int"] / ".env.local").write_text("TOKEN=1")
+        (self.wt["int"] / "local").mkdir()
+        (self.wt["int"] / "local" / "big.db").write_text("x" * 100)
         (self.wt["int"] / "sdk").symlink_to(self.tmp)  # a link setup made: nothing is lost with it
         dry = self.finish("--dry-run")
         line = next(l for l in dry.splitlines() if l.startswith(f"IGNORED {self.wt['int']} "))
-        self.assertEqual(line, f"IGNORED {self.wt['int']} (3 git-ignored paths go with it: .env.local, build/, node_modules/)")
+        self.assertEqual(line, f"IGNORED {self.wt['int']} (4 git-ignored paths go with it: .env.local, build/, local/, node_modules/)")
         self.assertLess(dry.index(line), dry.index(f"WOULD-REMOVE {self.wt['int']} "))
         self.assertNotIn(f"IGNORED {self.wt['wo']}", dry)  # nothing ignored there
         for n in range(10):
@@ -430,9 +437,34 @@ class Finish(unittest.TestCase):
             (self.wt["int"] / f"node_modules{n}").mkdir()
         with open(self.repo / ".git" / "info" / "exclude", "a") as f:
             f.write("node_modules*\n")
+        self.assertFalse((self.repo / ".tempo" / "T-001" / "worktree-files").exists())
+        with mock.patch.object(tempo_branches, "SAVE_BYTES", 50), mock.patch("builtins.print") as said:
+            why = tempo_branches.save_ignored(self.repo, self.wt["int"], [".env.local", "build/", "local/"], self.tmp / "x", False)
+        self.assertEqual((why, said.called), ("2 git-ignored files that no build made are too many to copy: .env.local, local/big.db", False))
         o = self.finish()
-        self.assertRegex(o, rf"IGNORED {re.escape(str(self.wt['int']))} \(13 git-ignored paths go with it: (?:[^,]+, ){{7}}[^,]+, and 5 more\)")
+        saved = self.repo / ".tempo" / "T-001" / "worktree-files" / self.wt["int"].name
+        self.assertEqual(sorted(p.relative_to(saved).as_posix() for p in saved.rglob("*") if p.is_file()), [".env.local", "local/big.db"])
+        self.assertRegex(o, rf"IGNORED {re.escape(str(self.wt['int']))} \(14 git-ignored paths go with it: (?:[^,]+, ){{7}}[^,]+, and 6 more\)")
         self.assertIn(f"REMOVED {self.wt['int']} (feat/PD-1)", o)
+
+    def test_an_ignored_file_with_an_accent_is_saved_and_a_removal_has_no_time_limit(self):
+        with open(self.repo / ".git" / "info" / "exclude", "a", encoding="utf-8") as f:
+            f.write("*.local\nnotas-*/\n")
+        (self.wt["int"] / "configuração.local").write_text("x")
+        (self.wt["int"] / "notas-ação").mkdir()
+        (self.wt["int"] / "notas-ação" / "a.txt").write_text("x")
+        limits, real = {}, subprocess.run
+
+        def run(cmd, *a, **k):
+            if cmd[0] == "git":
+                limits[" ".join(cmd[3:5])] = k.get("timeout")
+            return real(cmd, *a, **k)
+        with mock.patch.object(tempo_branches, "GIT_MAX", 60), mock.patch.object(tempo_branches.subprocess, "run", run):
+            o = self.finish()
+        self.assertIn(f"REMOVED {self.wt['int']} (feat/PD-1)", o)
+        saved = self.repo / ".tempo" / "T-001" / "worktree-files" / self.wt["int"].name
+        self.assertEqual(sum(p.is_file() for p in saved.rglob("*")), 2, o)
+        self.assertEqual((limits["worktree remove"], limits["worktree list"]), (None, 60))
 
     def test_qa_and_inv_tasks_never_delete_the_branch_they_looked_at(self):
         """/tempo:qa records the PR author's head as task_branch (orchestrator 12.4): it is not TEMPO's to delete,
@@ -620,6 +652,20 @@ class Finish(unittest.TestCase):
         self.assertIn("KEPT origin/feat/PD-1-s1 (gh failed: HTTP 502: Bad Gateway)", o)
         self.assertIn("KEPT origin/feat/PD-1-s2 (gh failed: HTTP 502: Bad Gateway)", o)
         self.assertEqual(self.remote(), ["feat/PD-1-s1", "feat/PD-1-s2", "main"])
+
+    def test_an_open_pr_or_a_waiting_task_keeps_the_branch(self):  # #354
+        up = {"url": "https://x/pull/30", "state": "OPEN", "headRefName": "feat/PD-9", "headRefOid": "0" * 40,
+              "baseRefName": "feat/PD-1-s2"}
+        (self.tmp / "prs.json").write_text(json.dumps([*self._prs, up]))
+        tempo_state.change(self.repo / ".tempo" / "T-001-2", lambda s: s.update(base_branch="feat/PD-1"))
+        r = _inproc.run_main(tempo_branches.main, ["finish", "--repo", str(self.repo), "--task",
+                                                   str(self.repo / ".tempo" / "T-001")], env=self.env, use_sys_argv=True)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("KEPT feat/PD-1 (task T-001-2 builds on it)", r.stdout)
+        self.assertIn("KEPT feat/PD-1-s2 (PR https://x/pull/30 is open and builds on it)", r.stdout)
+        self.assertIn("KEPT origin/feat/PD-1-s2 (PR https://x/pull/30 is open and builds on it)", r.stdout)
+        self.assertIn("DELETED feat/PD-1-s1 ", r.stdout)  # nothing builds on this one
+
 
 class FinishSubmodules(unittest.TestCase):
     """A repo with a submodule: `<cfg> setup` fills it in the task's worktree, and git then refuses a plain

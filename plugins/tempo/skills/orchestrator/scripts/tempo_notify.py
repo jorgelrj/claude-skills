@@ -9,7 +9,10 @@ Usage: tempo_notify.py <command> [args] [--at "YYYY-MM-DD HH:MM"]
   alert    <task-dir> [--seq N] [--source wait|fleet]   the first message of a wait: one per active channel, once per seq
   close    <task-dir> --seq N                           the wait ended: cancel the Pushover receipt held for seq N only
   tick                                                  reminders (ladder), the emergency step, retries, receipt cancels,
-                                                        the daily digest after quiet hours; one line in tick.log
+                                                        the daily digest after quiet hours; one line in tick.log. Then
+                                                        `tempo_land.py run --scheduled`, which finishes the tasks whose PR
+                                                        merged, with notifications off too, and then the alerts and
+                                                        reminders of the waiting list's other items (tempo_asks.py)
   test     [--repo R]                                   send one test message per active channel; exit 1 when one failed
   preview  <task-dir>                                   print the alert text of the task's open wait
   list     [--json]                                     one row per open wait, and the receipts that could not be cancelled
@@ -18,8 +21,8 @@ Usage: tempo_notify.py <command> [args] [--at "YYYY-MM-DD HH:MM"]
                                                         alert now and end its hold
   hold     <task-dir> --seq N                           the hold timer (started detached): sends the alert of a held
                                                         wait when the hold ends
-  install [--label L] [--every MIN] [--scheduler launchd|systemd|cron] [--dry-run]   schedule `tick` (tempo_notify_install.py)
-  uninstall [--label L] [--scheduler launchd|systemd|cron]                           remove the scheduled job
+  install [--label L] [--every MIN] [--scheduler launchd|systemd|cron|schtasks] [--dry-run]   schedule `tick` (tempo_notify_install.py)
+  uninstall [--label L] [--scheduler launchd|systemd|cron|schtasks]                           remove the scheduled job
   status [--label L]                                    installed or not, last tick, secrets the job cannot see, failed cancels
 Python API (tempo_fleet.py): alert(task_dir, seq=None, source="wait"), event(rec, status, text), failed_cancels().
 
@@ -59,7 +62,7 @@ FMT = "%Y-%m-%d %H:%M"
 STALE_CLAIM = 120      # seconds: a claim older than this belongs to a process that died
 MAX_ATTEMPTS = 3       # sends of one step on one channel, retryable failures included
 REMOTE = ("pushover", "slack")
-KIND_WORDS = {"question": "asks you", "external": "waits on a merge or someone else", "pause": "is paused, as you asked"}
+KIND_WORDS = {"question": "asks you", "external": "waits on someone else", "pause": "is paused, as you asked"}
 LIMITS = {"pushover": 1024, "slack": 3000, "desktop": 240}
 TITLE_LIMIT = 250
 DEFAULT_KINDS = {"question": {"alert": True, "ladder": [15, 60, 240]}, "external": {"alert": True, "ladder": [240]},
@@ -70,6 +73,7 @@ WATCHER_STALE = 300    # seconds: a watcher whose heartbeat is older is gone
 HOLD_POLL = 15.0       # seconds between two looks of a hold timer
 REPEAT_FOR = 60.0      # seconds a refused write is tried again after something went out
 REPEAT_PAUSE = 1.0
+LAND_MAX = 240         # seconds one landing may take, less than a tick: the next one goes on, with the tasks it did not reach first
 READS = ("tasks", "fleet", "campaign", "notify")  # the import groups the notifier reads
 CAMPAIGN_FINAL = ("DONE", "PARTIAL", "STOPPED")
 FALLBACK = {"enabled": True, "session_hold_minutes": 10, "tick_minutes": 5, "quiet_hours": None, "stale_after_days": 3,
@@ -599,6 +603,12 @@ def watched(d, st, limit, campaigns):
     return False
 
 
+def campaign_watched(cid):
+    """A session's watcher covers the campaign `cid` now."""
+    memories = tempo_state.records("watcher", "campaign", unreadable=[])
+    return any(_alive(memories.get(k), FALLBACK["session_hold_minutes"]) for k in ("campaign", f"campaign:{cid}"))
+
+
 def silenced(d, st, led, campaigns):
     """The session answered this question with a pick of its own, and it was not relayed since."""
     seq = _int(st.get("wait_seq"))
@@ -825,7 +835,7 @@ def scan(now, mark=False):
             if mark and st and st.get("status") == "WAITING-ON-JORGE" and st.get("waiting") \
                     and parse_ts(st.get("waiting_since")) is None and event_start(d, st) is None:
                 mark_seen(d, st, now)
-            w = wait_info(d, st, now) if st and not stacked_merge_wait(d, st) else None
+            w = wait_info(d, st, now) if st else None
             if w:
                 w["held"] = held(d, st, settings_for(repo_of(d))["notify"], now)
         except tempo_state.StoreError as e:  # one task that cannot be read never ends the scan of the others
@@ -886,8 +896,7 @@ def queue_line(waits):
 # ---------------------------------------------------------------- text
 
 def section(text, n):
-    m = re.search(rf"^##\s+{n}\b[^\n]*\n(.*?)(?=^##\s|\Z)", text or "", re.M | re.S)
-    return clean(m.group(1)) if m else ""
+    return clean(tempo_state.section(text or "", n))
 
 
 def clean(s):
@@ -929,9 +938,7 @@ def parts(d, st):
         ds = [l.strip() for l in section(text, 1).splitlines() if re.match(r"\s*-\s*D-\d+", l)]
         out["extra"] = "\n".join(ds) if ds else "approve the Spec"
     elif f == "pr.md":
-        if review_wait(st):
-            out["extra"] = "\n".join([str(st.get("next") or ""), pr_url(st)])
-        elif st.get("flow") == "WORKSPACE":  # a parent has no PR of its own: its next line, then each open child PR
+        if st.get("flow") == "WORKSPACE":  # a parent has no PR of its own: its next line, then each open child PR
             out["extra"] = "\n".join(x for x in (str(st.get("next") or ""), workspace_prs(st)) if x)
         else:
             out["extra"] = pr_url(st)
@@ -939,13 +946,6 @@ def parts(d, st):
         body = text.split("\n", 1)[1] if "\n" in text else ""
         out["extra"] = clean(body)[:300].strip()
     return out
-
-
-def review_wait(st):
-    """A pr.md wait at CI-WAIT parked on a standing changes request (orchestrator 3.12.1 step 2.3.1): it waits on the
-    reviewer's re-review, not on a merge."""
-    return (Path(st.get("waiting") or "").name == "pr.md" and st.get("stage") == "CI-WAIT"
-            and str(st.get("next") or "").startswith("CI-WAIT: changes requested"))
 
 
 def workspace_prs(st):
@@ -1017,7 +1017,7 @@ def fit(head, body, tail, limit, rec=""):
 def alert_text(d, st, kind, channel, queue="", age=None):
     """(title, text) of the alert for one channel; `age` (minutes) marks a reminder."""
     task = st.get("task") or Path(d).name
-    title = f"TEMPO {task}: {'waits on a re-review' if review_wait(st) else KIND_WORDS.get(kind, KIND_WORDS['question'])}"
+    title = f"TEMPO {task}: {KIND_WORDS.get(kind, KIND_WORDS['question'])}"
     if age is not None:
         title += f" (waiting {fmt_age(age)})"
     p = parts(d, st)
@@ -1198,28 +1198,6 @@ def _off():
     return os.environ.get("TEMPO_NOTIFY") == "0"
 
 
-def stacked_merge_wait(d, st):
-    """A campaign worker's green PR in a live campaign that delivers one stacked PR: nobody has to merge it, so its
-    wait sends nothing (#274, #240). Unreadable records send as before."""
-    if not (st and st.get("fleet") and st.get("stage") == "CI-WAIT" and Path(st.get("waiting") or "").name == "pr.md"
-            and not str(st.get("next") or "").startswith("CI-WAIT: changes requested")):
-        return False
-    for rec in tempo_state.records("campaign", unreadable=[]).values():
-        try:
-            # a day past its end too: the session is still building the stacked PR
-            if rec["state"] == "STOPPED" or (rec.get("ended") and time.time() - float(rec["ended"]) > 86400):
-                continue
-            plan = rec["plan"]
-            merged_by_you = {e["from"] for e in plan.get("edges") or [] if e.get("kind") == "after-merge"}
-            if (plan.get("delivery") or rec["settings"].get("delivery")) == "stack" and any(
-                    n.get("task_dir") and Path(n["task_dir"]).resolve() == Path(d).resolve() and i not in merged_by_you
-                    for i, n in rec["nodes"].items()):
-                return True
-        except (OSError, ValueError, KeyError, TypeError):
-            continue
-    return False
-
-
 def cmd_alert(d, seq=None, source="wait", say=print, step="alert", only=None):
     if _off() or (source == "fleet" and os.environ.get("TEMPO_FLEET_NOTIFY") == "0"):
         return 0
@@ -1242,9 +1220,6 @@ def cmd_alert(d, seq=None, source="wait", say=print, step="alert", only=None):
         return 1
     now = clock()
     c = context(d, st, now, seq)
-    if stacked_merge_wait(d, st):
-        say("alert: a campaign's stacked delivery covers this merge wait")
-        return 0
     if not kind_policy(c["notify"], c["kind"])["alert"]:
         say(f"alert: kind {c['kind']} sends no alert")
         return 0
@@ -1412,6 +1387,146 @@ def cmd_tick(say=print):
     log(f"tick: {len(waits)} waits, {sent} sent")
     say(f"tick: {len(waits)} waits, {sent} sent")
     return 0
+
+
+def _fleet_told(a):
+    """Fleet's own event told this item when it came up (`event`), so only its reminders are left to send."""
+    return a["source"] == "fleet" and a["kind"] != "orphaned" \
+        or a["source"] == "campaign" and a["kind"] in ("question", "gate-pr", "blocked", "stalled", "failed")
+
+
+def _muted(a):
+    """The fleet's kill switches cover the item: `fleet.notify: false` of its worker, or TEMPO_FLEET_NOTIFY=0."""
+    return bool(a["item"].get("muted")) or os.environ.get("TEMPO_FLEET_NOTIFY") == "0" and (
+        _fleet_told(a) or a["source"] in ("fleet", "campaign") and a["kind"] == "orphaned")
+
+
+def _ask_due(a, pol, t):
+    """The step of the ask `a` that is due: 0 its first alert, then the minutes of the last reminder reached; None: none."""
+    if a["item"].get("who") == "session":  # it has the hold's time to act, then a person hears of it
+        since = (a["sent"].get("session") or {}).get("at")
+        if since is None:
+            tempo_state.change_ask(a["key"], lambda value, state: value.setdefault("sent", {}).update(session={"at": t}) or state)
+        if since is None or t - since < FALLBACK["session_hold_minutes"] * 60:
+            return None
+    none = None if _fleet_told(a) or not pol["alert"] else 0
+    if none is None or a["item"].get("told"):
+        first = a["asked"]  # told in another way, or no alert is wanted: the reminders count from then
+    else:  # the first try, sent or not: when every try of the alert failed, the next reminder gets new ones
+        first = min((x["first"] for x in a["sent"].values() if x.get("first")), default=t)
+    return max([m for m in pol["ladder"] if m * 60 <= t - first], default=none)
+
+
+def _claim_ask(a, channel, step, t):
+    """Mark the ask's step on the channel as being sent; whether this process sends it."""
+    got = []
+
+    def take(value, state):
+        sent = value.setdefault("sent", {})
+        e = sent.get(channel) or {}
+        if state != "OPEN" or (e.get("step") or 0) > step:
+            return None
+        if e.get("step") == step:
+            if e["state"] == "sent" or e["tries"] >= MAX_ATTEMPTS or (e["state"] == "sending" and t - e["at"] < STALE_CLAIM):
+                return None
+        else:
+            e = {"first": t, **e, "step": step, "tries": 0}
+        sent[channel] = {**e, "state": "sending", "tries": e["tries"] + 1, "at": t}
+        got.append(True)
+        return state
+
+    tempo_state.change_ask(a["key"], take)
+    return bool(got)
+
+
+def asks_due(say=print):
+    """Send what is due for the asks that no task's wait covers: one alert each on every channel (fleet sends that of its
+    workers itself), then the reminders of its kind (question, or external for a PR to merge) until it is closed. What is due for one destination at once is one
+    message. Quiet hours hold the remote channels. The rows must be fresh (tempo_dash.waiting). Returns how many went out."""
+    if _off():
+        return 0
+    now, t, batches = clock(), time.time(), {}
+    quiet_now = {}
+    for a in tempo_state.asks():
+        i = a["item"]
+        if a["source"] == "task" or _muted(a) or not i.get("where") or i.get("unsure"):
+            continue
+        s = settings_for(repo_of(i.get("in") or os.getcwd()))
+        n = s["notify"]
+        if n.get("enabled") is False or t - (a["asked"] or t) > float(n.get("stale_after_days") or FALLBACK["stale_after_days"]) * 86400:
+            continue
+        step = _ask_due(a, kind_policy(n, "external" if a["kind"] in ("merge", "blocked-pr") else "question"), t)
+        if step is None:
+            continue
+        quiet = in_quiet(now, n.get("quiet_hours"))
+        for ch in channels.active(n):
+            if ch in REMOTE and quiet or not step and ch in (i.get("told") or ()):
+                continue
+            dest = (ch, slack_key(s) if ch == "slack" else "")
+            batches.setdefault(dest, []).append((a, step, n))
+            quiet_now[dest] = quiet
+    out = 0
+    for (ch, _), found in batches.items():
+        mine = [(a, n) for a, step, n in found if _claim_ask(a, ch, step, t)]
+        if not mine:
+            continue
+        lines = [f"{a['id']} {a['item']['where']}: {cut(a['item']['what'], 300)}" for a, _ in mine]
+        n = mine[0][1]
+        what = "1 thing waits on you" if len(mine) == 1 else f"{len(mine)} things wait on you"
+        tail = [f"Answer: {mine[0][0]['item']['answer']}"] if len(mine) == 1 and mine[0][0]["item"].get("answer") else ["The list: /tempo:waiting"]
+        text = fit([], ("\n".join(lines), []), tail, LIMITS.get(ch, 1024))
+        res = channels.send(ch, n, base_msg(n, ch, f"TEMPO: {what}", text, quiet_now[(ch, _)]))
+        for a, _n in mine:
+            def end(value, state):
+                e = value["sent"][ch]
+                e["state"] = "sent" if res["ok"] else "failed"
+                if not res["ok"] and res["final"]:
+                    e["tries"] = MAX_ATTEMPTS
+                return state
+            repeated(lambda: tempo_state.change_ask(a["key"], end), f"the end of {ch} for {a['id']}")
+        out += bool(res["ok"])
+        said_ = f"asks: {ch} {', '.join(a['id'] for a, _n in mine)} {result_text(res, n)}"
+        log(f"notify: {said_}")
+        say(said_)
+    return out
+
+
+def tick_asks(say=print):
+    """Bring the waiting list up to date and send what is due for it. What goes wrong here stops nothing else."""
+    if _off():
+        return
+    try:
+        tempo_state.require_import(*READS)
+        import tempo_dash
+        tempo_dash.waiting()
+        asks_due(say)
+    except tempo_state.NotImported:
+        pass  # the tick said it
+    except Exception as e:  # noqa: BLE001 - the next tick tries again
+        log(f"notify: the waiting list: {type(e).__name__}: {str(e)[:200]}")
+
+
+def land(say=print):
+    """Finish the tasks whose PR merged, in a process of its own and after the reminders went out: what goes wrong there
+    delays the next ones by LAND_MAX at most."""
+    try:
+        import tempo_notify_install
+        tempo_notify_install.answer_probe()
+        p = tempo_os.spawn([sys.executable, str(Path(__file__).resolve().with_name("tempo_land.py")), "run", "--scheduled"],
+                           stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
+                           encoding="utf-8", errors="replace")
+    except OSError as e:
+        return log(f"land: {e}")
+    try:
+        out = p.communicate(timeout=LAND_MAX)[0]
+    except subprocess.TimeoutExpired:
+        tempo_os.kill(p.pid, force=True, group=True)  # the next tick goes on where it was
+        p.communicate()
+        return log(f"land: stopped after {LAND_MAX} s; the next tick goes on")
+    for line in out.splitlines():
+        say(line)
+        if not line.startswith(("OPEN:", "CLOSED:", "HOLD:", "LAND: 0 landed")):
+            log(f"land: {line}")
 
 
 def said(say, c, step, outcome, text, prefix=""):
@@ -1763,10 +1878,9 @@ def cmd_dismiss(arg, say=print):
     return 0
 
 
-def event(rec, status, text, title=None):
+def event(rec, status, text):
     """For tempo_fleet.py: a fleet event. The desktop banner always, Pushover and Slack for the statuses of
-    notify.fleet.remote_statuses. The title is `TEMPO fleet <KEY>` unless the caller gives one (the park on a
-    re-review: `TEMPO <task>: waits on a re-review`). Never raises."""
+    notify.fleet.remote_statuses. Never raises."""
     try:
         if _off() or os.environ.get("TEMPO_FLEET_NOTIFY") == "0" or not (rec.get("fleet") or {}).get("notify", True):
             return
@@ -1785,7 +1899,7 @@ def event(rec, status, text, title=None):
         for ch in channels.active(n):
             if ch in REMOTE and (not remote or quiet):
                 continue
-            channels.send(ch, n, base_msg(n, ch, title or f"TEMPO fleet {rec['key']}", str(text), quiet))
+            channels.send(ch, n, base_msg(n, ch, f"TEMPO fleet {rec['key']}", str(text), quiet))
     except Exception:
         pass
 
@@ -1822,7 +1936,10 @@ def main(argv=None):
         if a.cmd == "close":
             return cmd_close(a.dir, a.seq)
         if a.cmd == "tick":
-            return cmd_tick()
+            code = cmd_tick()
+            land()
+            tick_asks()
+            return code
         if a.cmd == "test":
             return cmd_test(a.repo)
         if a.cmd == "preview":

@@ -52,7 +52,8 @@ MISSING_PACKAGE = re.compile(r"pyyaml|jsonschema|cannot be imported", re.I)
 # setUpModule needs the whole file listed; one read in setUpClass, the whole class.
 FAST = (
     "test_agent_scratch_rule", "test_agents", "test_check_doc", "test_docs_reference", "test_pr_blockers",
-    "test_prompt", "test_relay_wiring", "test_reorient", "test_repro_guard", "test_repro_rules", "test_stale_commands",
+    "test_prompt", "test_relay_wiring", "test_reorient", "test_repro_guard", "test_repro_rules", "test_skill_refs",
+    "test_stale_commands",
     "test_run_tests.Affected",
     "test_campaign.Docs",
     "test_config.Config.test_init_covers_every_schema_key_in_its_table",
@@ -60,6 +61,8 @@ FAST = (
     "test_config.Config.test_triage_and_orchestrator_never_skip_a_ticket_body_silently",
     "test_config.Notify.test_mention_is_described_as_a_member_id",
     "test_config.Notify.test_no_criterion_tags_in_the_files_this_part_ships",
+    "test_fast_lane.Routes", "test_fast_lane.Criteria.test_the_documented_command_runs_from_the_main_checkout",
+    "test_findings.Merge.test_the_raw_files_of_an_older_round_have_a_way_on",
     "test_docs.OfferText", "test_docs.StampConflictText", "test_docs.Templates",
     "test_fleet.Backend.test_a_fleet_worker_text_never_opens_the_dialog",
     "test_fleet.Backend.test_resume_reads_a_retry_note_as_no_answer",

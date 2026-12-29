@@ -21,6 +21,7 @@ from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import test_campaign  # noqa: E402
+import _skill  # noqa: E402
 import test_fleet  # noqa: E402
 import test_fleet_scope_repro as repro  # noqa: E402
 import tempo_fleet  # noqa: E402
@@ -424,7 +425,7 @@ sys.exit(subprocess.call([{shutil.which("git")!r}] + [x for x in a if x not in o
         out = self.fleet_from(api, "status", "WS-1", sid="Z", code=1)
         self.assertEqual(out.strip(), f"tempo_fleet: WS-1 belongs to another project: run this from {ws}")
         self.assertIn("WS-1  RUNNING", self.fleet_from(ws, "status", "WS-1", sid="Z"))
-        skill = (test_fleet.PLUGIN / "skills" / "orchestrator" / "SKILL.md").read_text(encoding="utf-8")
+        skill = _skill.orchestrator()
         self.assertIn("IF it exits 1 with `belongs to another project: run this from <folder>`, THEN read it once "
                       "from there, `(cd <folder> && <fleet> status <KEY>)`, and judge that line the same way; IF that "
                       "fails too, THEN stop and tell Jorge that fleet worker <KEY> may still drive the task. This is "
