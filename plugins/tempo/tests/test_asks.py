@@ -289,20 +289,37 @@ class Asks(unittest.TestCase):
         self.assertNotIn("blocked", self.sent[-1])
 
     def test_whose_question_it_is(self):
-        def esc(n, kind, recommend="Take (a).", context="", header="Raised by: architect"):
+        def esc(n, kind, recommend="(a), because it is smaller.", context="", header="Raised by: architect", critical="", a="keep it", ask="Which?"):
+            for old in self.tmp.glob("esc-*.md"):
+                if int(old.stem[4:]) >= n:
+                    old.unlink()
             p = self.tmp / f"esc-{n}.md"
-            p.write_text(f"# Escalation\n{header}\n\n## 1 Question\nWhich?\n\n## 2 Kind\n{kind}\n\n## 3 Context\n{context}\n\n"
-                         f"## 4 Options\n(a) (b)\n\n## 5 Recommendation\n{recommend}\n")
+            p.write_text(f"# Escalation\n{header}\n\n## 1 Question\n{ask}\n\n## 2 Kind\n{kind}\n{critical and 'Critical: ' + critical}\n\n"
+                         f"## 3 Context\n{context}\n\n## 4 Options\n- (a) {a}\n- (b) leave it\n\n## 5 Recommendation\n{recommend}\n")
             return str(p)
-        self.assertEqual(tempo_asks.audience(esc(1, "BEHAVIOUR-CHANGE")), "session")
-        self.assertEqual(tempo_asks.audience(esc(1, "BEHAVIOUR-CHANGE"), refused="no"), "person")
-        self.assertEqual(tempo_asks.audience(esc(2, "BEHAVIOUR-CHANGE")), "person")  # the second of its kind
-        self.assertEqual(tempo_asks.audience(esc(3, "COSTLY")), "person")
-        self.assertEqual(tempo_asks.audience(esc(4, "CI-STUCK", recommend="NIL")), "person")
-        self.assertEqual(tempo_asks.audience(esc(5, "FIX-CHAIN", context="a DATA risk stays")), "person")
-        self.assertEqual(tempo_asks.audience(esc(6, "LOOP-LIMIT", header="Raised by: QA")), "person")
-        self.assertEqual(tempo_asks.audience(esc(7, "OUT-OF-ORDER-DECISION")), "session")
+
+        def code(*a, refused=None, **kw):
+            return (tempo_asks.critical(esc(*a, **kw), refused) or (None,))[0]
+        for kind in ("BEHAVIOUR-CHANGE", "OUT-OF-ORDER-DECISION", "CI-STUCK", "LOOP-LIMIT"):
+            self.assertIsNone(code(1, kind), kind)
+        for kind in ("COSTLY", "HARD-TO-UNDO", "ASK", "AUDIT", "REPRO-TEST", "CHILD-STOPPED"):
+            self.assertEqual((code(1, kind), code(1, kind, critical="NO"), code(1, kind, critical="DATA")), ("NO-RECOMMENDATION", None, "DATA"), kind)
+        self.assertEqual(code(1, "BEHAVIOUR-CHANGE", refused="no"), "NO-RECOMMENDATION")
+        self.assertEqual(code(1, "CI-STUCK", recommend="NIL"), "NO-RECOMMENDATION")
+        self.assertEqual((code(1, "GATE-PR"), code(1, "MISSING-SOURCE"), code(1, "NO-REPRO")), ("HIGH", "SOURCE", "SOURCE"))
+        self.assertIsNone(code(2, "FIX-CHAIN", context="F-2 MEDIUM, no HIGH finding is open"))
+        esc(1, "CI-STUCK")
+        self.assertEqual(code(2, "CI-STUCK"), "NO-RECOMMENDATION")  # its recommendation was taken once
+        # what the recommended choice does, whatever the file claims
+        for want, a in (("DATA", "delete the old rows"), ("DATA", "migrate the production database"), ("SECRETS", "ask for the API key"),
+                        ("ACCESS", "open the export without a login"), ("SCOPE", "drop AC-3"), ("HIGH", "ship F-1 (HIGH) as a known risk"),
+                        ("SOURCE", "use a stand-in icon"), (None, "add a column; no row is lost"), (None, "remove the unused helper")):
+            self.assertEqual(code(1, "HARD-TO-UNDO", critical="NO", a=a), want, a)
+        self.assertEqual(code(1, "FIX-CHAIN", context="a DATA risk stays", critical="NO"), "DATA")
+        (self.tmp / "plan.md").write_text("# Plan\n\n## 7 Open decisions\n- D-1: Which name? Options: (a) x (b) y. Recommended: a.\n")
         self.assertEqual(tempo_asks.audience(str(self.tmp / "plan.md")), "session")
+        (self.tmp / "plan.md").write_text("# Plan\n\n## 7 Open decisions\n- D-1: Which name? Recommended: NIL\n")
+        self.assertEqual(tempo_asks.audience(str(self.tmp / "plan.md")), "person")
         self.assertEqual(tempo_asks.audience(str(self.tmp / "esc-9.md")), "person")  # it cannot be read
 
     def test_an_export_loads_again_after_the_person_wrote_and_more_was_asked(self):

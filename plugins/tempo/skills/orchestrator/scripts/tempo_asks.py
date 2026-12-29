@@ -17,6 +17,9 @@ Usage: tempo_asks.py <command> [args]
   close  A-n [--answer W] [--why W]
                          the question is answered or no longer needed. For a PR to merge, or a session that ended:
                          leave it off the list from now on. Any other ask is refused: it ends when its wait does.
+  critical [FILE]        the critical list, the only questions a person still answers once a campaign or batch was approved.
+                         With FILE (an esc-N.md, spec.md or plan.md): `CRITICAL: <code> <why>`, exit 3, or `CRITICAL: NO`,
+                         exit 0: the session that runs the campaign or batch takes its recommendation.
   check  [--repo DIR]    ask GitHub now about every PR that TEMPO records as open for this repo: one `OPEN: <url> ...` line for
                          each that is, `UNVERIFIED: <url> ...` for one GitHub did not answer for, then `CHECK: ...`
   sync   [--alert]       bring the rows in line with what waits now, and with --alert send what is due (tempo_notify.py). The
@@ -44,12 +47,48 @@ DERIVED = ("task", "campaign", "fleet", "pr", "gone")  # the sources tempo_dash.
 SESSION_HOLD_MIN = 10  # minutes a session that watches its workers has to answer what is its own to answer
 AWAY_S = 1800  # a person who wrote nothing for this long comes back: the whole list is shown
 
-# Whose word a question needs, by its kind (escalation.md section 2). Every kind that is not here is the session's.
-PERSON_KINDS = {"HARD-TO-UNDO", "COSTLY", "MISSING-SOURCE", "NO-REPRO", "REPRO-TEST", "AUDIT", "GATE-PR", "GATE-EXPLAIN",
-                "CHILD-STOPPED", "ASK"}
-FILE_KINDS = {"spec.md": "GATE-SPEC", "plan.md": "GATE-PLAN"}
+FREES_AFTER_S = 600  # a task that waited longer than this for an answer no longer takes a place or weight (tempo_procs, fleet, campaign)
+
+# THE CRITICAL LIST. After the yes that starts a campaign or a batch, only these need a person; every other question takes
+# its recommendation. This is the one place that says so: the skill and the commands point here (`critical`).
+CRITICAL = {
+    "DATA": "real data lost or migrated",
+    "SECRETS": "secrets, accounts or money",
+    "ACCESS": "permissions opened",
+    "HIGH": "a HIGH finding shipped",
+    "SCOPE": "scope added, or a ticket line dropped (a deploy, a force-push or a deleted remote branch is added scope)",
+    "SOURCE": "a missing source: only a person has it",
+    "NO-RECOMMENDATION": "a question with no recommendation, or whose recommendation was taken once and did not settle it",
+}
+KIND_CRITICAL = {"GATE-PR": "HIGH", "MISSING-SOURCE": "SOURCE", "NO-REPRO": "SOURCE"}  # whatever the file says
+# These can hide any of the list: without the `Critical:` line of escalation.md (a file of 0.54.0 or older) a person answers
+UNMARKED = {"HARD-TO-UNDO", "COSTLY", "ASK", "AUDIT", "REPRO-TEST", "CHILD-STOPPED"}
+RETRIES = {"CI-STUCK", "CHILD-STOPPED"}  # and a LOOP-LIMIT from QA or an integrate: a second one says that trying again did not help
+GATES = {"spec.md": 1, "plan.md": 7, "GATE-SPEC": ("spec.md", 1), "GATE-PLAN": ("plan.md", 7)}  # the section of its decisions
 KIND_WORD = re.compile(r"\b[A-Z][A-Z-]+[A-Z]\b")
-RISK = re.compile(r"\b(?:DATA|ACCESS|CONTRACT) risk\b|NEEDS-JORGE|\b(?:money|secret|password|test account)s?\b", re.I)
+MARK = re.compile(r"^[-*\s]*Critical:\s*([A-Z-]+)", re.M)
+SURE = re.compile(r"\b(DATA|ACCESS) risk\b|NEEDS-JORGE|\b(?:cannot|can't|can not) be undone\b|\birreversibl[ey]\b")
+_LOSE = (r"(?<![-\w])(?:delet\w+|drop(?:s|ped|ping)?|eras\w+|wip(?:e|es|ed|ing)|purg\w+|truncat\w+|overwrit\w+|destroy\w*|los(?:e|es|t|ing|s)|"
+         r"remov(?:e|es|ed|ing)|migrat\w+|backfill\w*)\b")
+_DATA = r"\b(?:data|rows?|records?|tables?|columns?|databases?|production|histor(?:y|ies)|backups?|user files?|uploads?)\b"
+WORDS = (
+    ("DATA", re.compile(rf"{_LOSE}[^.;\n]{{0,60}}{_DATA}|{_DATA}[^.;\n]{{0,60}}{_LOSE}", re.I)),
+    ("SECRETS", re.compile(r"\b(?:secrets?|passwords?|credentials?|(?:api|private)[- ]keys?|money|billing|refunds?|purchas\w+|paid (?:plan|tier|service)s?|"
+                           r"test accounts?|LIVE-ACCESS)\b", re.I)),
+    ("ACCESS", re.compile(r"\b(?:open|grant|widen|loosen|relax|lift|remov|skip|drop)\w*\b[^.;\n]{0,40}\b(?:permissions?|access|roles?|auth|authentication|authorization|sign-?in|login)\b|"
+                          r"\bwithout (?:an? )?(?:permission|role|auth|authentication|authorization|sign(?:ing)?[- ]?in|log(?:ging)?[- ]?in)\b|"
+                          r"\b(?:public|anonymous|everyone|anyone|any user)\b[^.;\n]{0,40}\b(?:access|read|writ|edit|export|delet)\w*", re.I)),
+)
+ACTS = (  # judged on the recommended choice alone: what happens when it is taken
+    ("SCOPE", re.compile(r"\bdrop\w*\b[^.;\n]{0,50}\b(?:criteri\w+|scope|items?|AC-\d+|DW-\d+|ticket lines?|orders?|child|children|slices?|dependents|repos?)\b|"
+                         r"\bout of scope\b|\b(?:widen|add|extend)\w*\b[^.;\n]{0,20}\bscope\b|\bDONE-WHEN\b", re.I)),
+    ("SOURCE", re.compile(r"\bstand-?in\b", re.I)),
+)
+OUTWARD = re.compile(r"\bdeploy\w*|\bforce[- ]push\w*|\bdelet\w+[^.;\n]{0,30}\bbranch", re.I)
+NOT_SO = re.compile(  # "no row is lost", "does not delete": says that it does not happen
+    rf"\b(?:not|never)\s+(?:be\s+)?{_LOSE}|\b(?:nothing|no\s+(?:\w+\s+)?{_DATA})\s+(?:is|are|was|were|will be|gets?)\s+{_LOSE}|\bwithout\s+{_LOSE}", re.I)
+NO_HIGH = re.compile(r"\b(?:no|not|0|zero|without(?: an?)?)\s+(?:\w+\s+)?HIGH\b|\bHIGH:?\s+0\b")
+SHIPS = re.compile(r"\bship\w*\b|\bknown risks?\b|\bopen the PR\b|\baccept\w* the (?:branch|head|risk)", re.I)
 
 
 def _read(path):
@@ -69,30 +108,147 @@ def _kind_in(text):
     return m.group(0) if m else None
 
 
-def audience(file, refused=None):
-    """`person` or `session`: whose answer the question in `file` needs, once a person approved the campaign or batch. A
-    question that cannot be read, that has no recommendation or names a risk is a person's, and so is the second one of
-    its kind from the same task, and one whose last answer the worker did not take (`refused`)."""
+def _recommended(text):
+    """What the recommendation of an escalation does: its section 5, and the option of section 4 that it names."""
+    said = _section(text, 5)
+    if not said or said.upper().startswith("NIL"):
+        return ""
+    m = re.search(r"\(([a-z])\)", said) or re.match(r"\W*([a-zA-Z])\s*[,.:]", said)
+    option = re.search(rf"^\s*[-*]?\s*\({m.group(1).lower()}\)(.*(?:\n(?!\s*[-*]?\s*\([a-z]\)).*)*)", _section(text, 4), re.M) if m else None
+    return said + (f"\n{option.group(1)}" if option else "")
+
+
+def _words(text, rules=WORDS):
+    """(code, the words) of the first rule that `text` matches, else None."""
+    plain = NOT_SO.sub(" ", text)
+    for code, rule in rules:
+        m = rule.search(plain)
+        if m:
+            return code, f"it says \"{' '.join(m.group(0).split())}\""
+    return None
+
+
+def _gate_decisions(path, section):
+    """critical() of the open decisions a Spec or plan stops on: those with no recommendation and the COSTLY ones."""
+    text = _read(path)
+    if text is None:
+        return "NO-RECOMMENDATION", f"{Path(path).name} cannot be read"
+    for m in re.finditer(r"^\s*[-*]\s*(D-\d+)\b(.*(?:\n(?!\s*[-*]\s|#|\s*$).*)*)", _section(text, section) or text, re.M):
+        name, said = m.groups()
+        costly = re.search(r"\bCOSTLY:\s*([A-Z]+)(?::\s*(CRITICAL\b)?)?", said)
+        if "LIVE-ACCESS" in said:
+            return "SECRETS", f"{name} needs an access only a person has"
+        if re.search(r"Recommended:\s*NIL\b", said):
+            return "NO-RECOMMENDATION", f"{name} recommends nothing"
+        if costly:
+            code = costly.group(1) if costly.group(1) in CRITICAL else "DATA"
+            if costly.group(1) == "ACCESS" or costly.group(2):
+                return code, f"{name} is COSTLY {costly.group(1)}"
+            sure = SURE.search(said)
+            if sure:
+                return sure.group(1) or code, f"{name} says \"{sure.group(0)}\""
+            choice, pick = said[:said.index("COSTLY:")], re.search(r"Recommended:\W*([a-z])\b", said)
+            if pick:  # not what the options that are not taken would do
+                choice = re.sub(r"\(([a-z])\)[^()\n]*?(?=\([a-z]\)|\.?\s*Recommended:)", lambda x: x.group(0) if x.group(1) == pick.group(1) else " ", choice)
+            found = _words(choice) or _words(choice, ACTS)
+            if found:
+                return found[0], f"{name}: {found[1]}"
+    return None
+
+
+def critical(file, refused=None):
+    """(code of CRITICAL, why) when the question in `file` needs a person's word though a person approved the campaign or
+    batch, else None: its recommendation may be taken. In doubt it is a person's: a file that cannot be read or judged, and
+    an answer that the worker did not take (`refused`)."""
     if refused:
-        return "person"
+        return "NO-RECOMMENDATION", f"the worker did not take the last answer: {refused}"
     path = Path(file or "")
-    if path.name in FILE_KINDS:
-        return "session"
+    if path.name in GATES:
+        return _gate_decisions(path, GATES[path.name])
     text = _read(path) if re.fullmatch(r"esc-\d+\.md", path.name) else None
     kind = _kind_in(text) if text else None
-    if not kind or kind in PERSON_KINDS:
-        return "person"
-    recommended = _section(text, 5)
-    if not recommended or recommended.upper().startswith("NIL") or RISK.search(_section(text, 1) + "\n" + _section(text, 3)):
-        return "person"
-    if kind == "LOOP-LIMIT" and re.search(r"\bqa\b", text.split("\n## ", 1)[0], re.I):
-        return "person"
-    mine = int(re.search(r"\d+", path.name).group(0))
-    for other in path.parent.glob("esc-*.md"):
-        n = re.fullmatch(r"esc-(\d+)\.md", other.name)
-        if n and int(n.group(1)) < mine and _kind_in(_read(other) or "") == kind:
-            return "person"
-    return "session"
+    if not kind:
+        return "NO-RECOMMENDATION", f"{path.name or 'the question'} cannot be judged"
+    if kind in KIND_CRITICAL:
+        return KIND_CRITICAL[kind], f"kind {kind}"
+    mark = MARK.search(_section(text, 2))
+    mark = mark and mark.group(1)
+    if mark and mark not in ("NO", "NONE"):
+        return (mark if mark in CRITICAL else "NO-RECOMMENDATION"), f"marked Critical: {mark}"
+    pick, asks, context = _recommended(text), _section(text, 1), _section(text, 3)
+    if not pick:
+        return "NO-RECOMMENDATION", "it recommends nothing"
+    if not mark and kind in UNMARKED:
+        return "NO-RECOMMENDATION", f"kind {kind} without a `Critical:` line"
+    everything = "\n".join((asks, context, pick))
+    sure = SURE.search(everything)
+    if sure:
+        return (sure.group(1) or ("DATA" if "NEEDS" not in sure.group(0) else "NO-RECOMMENDATION")), f"it says \"{sure.group(0)}\""
+    # the writer said that nothing critical is in it: the facts of the context may name such words, the choice may not
+    found = _words(f"{asks}\n{pick}" if mark else everything) or _words(pick, ACTS)
+    if not found and kind == "HARD-TO-UNDO":
+        found = _words(f"{asks}\n{pick}", (("SCOPE", OUTWARD),))
+    if found:
+        return found
+    if kind in GATES:
+        inner = _gate_decisions(path.with_name(GATES[kind][0]), GATES[kind][1])
+        if inner:
+            return inner
+    earlier = [t for p in path.parent.glob("esc-*.md") for m in [re.fullmatch(r"esc-(\d+)\.md", p.name)]
+               if m and int(m.group(1)) < int(re.search(r"\d+", path.name).group(0)) for t in [_read(p) or ""] if _kind_in(t) == kind]
+    retry = lambda t: bool(re.search(r"\bqa\b|integrat", t.split("\n## ", 1)[0], re.I))  # noqa: E731
+    if kind in RETRIES and earlier or kind == "LOOP-LIMIT" and retry(text) and any(map(retry, earlier)):
+        return "NO-RECOMMENDATION", f"the second {kind}: the first recommendation did not settle it"
+    if kind in ("FIX-CHAIN", "LOOP-LIMIT") and not retry(text) or SHIPS.search(pick):
+        ships, high = SHIPS.search(pick), re.search(r"\bHIGH\b", NO_HIGH.sub(" ", everything))
+        if (ships or earlier) and high:
+            return "HIGH", "a HIGH finding is open"
+        if kind in ("FIX-CHAIN", "LOOP-LIMIT") and (ships or earlier) and not re.search(r"\b(?:HIGH|MEDIUM|LOW)\b", everything):
+            return "HIGH", "it does not say how severe the open findings are"
+    return None
+
+
+def audience(file, refused=None):
+    """`person` or `session`: whose answer the question in `file` needs, once a person approved the campaign or batch."""
+    return "person" if critical(file, refused) else "session"
+
+
+def gave_place(st, now=None):
+    """The task waits for an answer for more than FREES_AFTER_S: it takes no place, no weight and none of the machine cap."""
+    try:
+        since = time.mktime(time.strptime(str(st.get("waiting_since")), "%Y-%m-%d %H:%M"))
+    except (ValueError, OverflowError):
+        return False
+    return st.get("status") == "WAITING-ON-JORGE" and (time.time() if now is None else now) - since > FREES_AFTER_S
+
+
+def pick_refused(task_dir):
+    """Why a session's own pick may not answer what the worker in `task_dir` waits on, else None."""
+    import tempo_notify
+    for folder, _ in tempo_notify.question_waits(task_dir):
+        st = tempo_notify.read_state(folder) or {}
+        found = critical(Path(folder) / st["waiting"], st.get("refused")) if st.get("waiting") else None
+        if found:
+            return f"only a person answers this one ({CRITICAL[found[0]]}: {found[1]}): {Path(folder) / st['waiting']}"
+    return None
+
+
+def asked_of(task_dir):
+    """`<kind>, <the question>` of what the worker in `task_dir` waits on, one line; "" when nothing can be read."""
+    import tempo_notify
+    for folder, _ in tempo_notify.question_waits(task_dir):
+        name = str((tempo_notify.read_state(folder) or {}).get("waiting") or "")
+        text = _read(Path(folder) / name) or ""
+        said = " ".join(_section(text, 1).split())[:200] if name.startswith("esc-") else name
+        if said:
+            return f"{_kind_in(text)}, {said}" if name.startswith("esc-") else said
+    return ""
+
+
+def risks_of(text):
+    """[(code, the words)] of a request that may lead to a critical or costly choice: what to ask before the start."""
+    plain = NOT_SO.sub(" ", text)
+    return [(code, " ".join(m.group(0).split())) for code, rule in (*WORDS, ("SCOPE", OUTWARD)) for m in [rule.search(plain)] if m]
 
 
 # ---------- the lines ----------
@@ -319,6 +475,7 @@ def main(argv=None):
     x.add_argument("id")
     x.add_argument("--answer")
     x.add_argument("--why")
+    sp.add_parser("critical").add_argument("file", nargs="?")
     sp.add_parser("check").add_argument("--repo", default=".")
     sp.add_parser("sync").add_argument("--alert", action="store_true")
     a = p.parse_args(argv)
@@ -337,6 +494,13 @@ def main(argv=None):
             done, said = close(a.id, a.answer, a.why)
             print(("CLOSED: " if done else "REFUSED: ") + said)
             return 0 if done else 1
+        if a.cmd == "critical":
+            if not a.file:
+                print("\n".join(f"{code}: {what}" for code, what in CRITICAL.items()))
+                return 0
+            found = critical(a.file)
+            print(f"CRITICAL: {found[0]} {CRITICAL[found[0]]} ({found[1]})" if found else "CRITICAL: NO")
+            return 3 if found else 0
         if a.cmd == "check":
             return check(a.repo)
         import tempo_dash

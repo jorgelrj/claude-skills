@@ -697,7 +697,7 @@ def waiting_body(found, unread=(), check=False):
             elif status in ("BLOCKED", "STALLED"):
                 add(status.lower(), f"fleet {key}", f"{status}: {rec.get('reason') or 'the session went quiet'}",
                     f"/tempo:fleet resume {key}", rec["repo"], since=quiet, **row)
-            elif tempo_fleet.answer_hold(rec, st):
+            elif rec.get("held_answer") or tempo_fleet.answer_hold(rec, st):
                 continue  # your answer is on its way
             else:
                 own = st and st.get("status") == "WAITING-ON-JORGE"

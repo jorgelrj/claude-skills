@@ -66,6 +66,11 @@ Commands:
   dupes   --ticket KEY --branch B ...    list open PRs and remote branches that already carry the ticket
                                          (DUPE: pr|branch <ref> <url>), other than the task's own branches
                                          and branches whose PRs all merged or closed; exit 3 when any. WARN and exit 0 when gh or the remote cannot answer
+  landed  --item LABEL=TEXT ... [--skip B]  is the ticket each TEXT names merged already? `LANDED: <label> <key> ...` and exit 3
+                                         when a merged PR (title or branch) or a commit on the base names it and the
+                                         ticket is closed, in QA or cannot be read; a NOTE and exit 0 when it is still
+                                         open (one ticket can take several PRs). --skip: the task's own branch.
+                                         Nothing without a remote or a ticket; a WARN when gh cannot answer
   setup   --worktree PATH                print the shell steps that prepare a new worktree: first add the
                                          worktree.link and worktree.copy paths to the repo's info/exclude, so
                                          git add -A in a worktree never stages them; then, when the checkout
@@ -186,7 +191,7 @@ Commands:
   machine [--format lines|json]          this machine's CPUs, memory and load, and the concurrency to suggest
                                          for config.local.yaml (SUGGEST: lines) plus TEST_WORKERS per test run
 Common option: --repo PATH (default: current directory).
-Exit codes: 0 ok, 1 invalid config or usage error, 2 missing dependency or a tracker that cannot be read, 3 dupes found,
+Exit codes: 0 ok, 1 invalid config or usage error, 2 missing dependency or a tracker that cannot be read, 3 dupes or a landed ticket found,
 4 (sync --task, ticket-news) old task files are not imported into the store: a NOT IMPORTED: line names the command.
 """
 import argparse
@@ -739,6 +744,45 @@ def find_dupes(ticket, own, prs, heads):
     return out
 
 
+IN_QA = {"qa", "in qa"}  # merged and handed to QA: open on the tracker, yet nothing left to build
+
+
+def landed(cfg, cwd, key, skip=()):
+    """(word, text) of a ticket that a merged PR or a commit on the base names: LANDED when the ticket is not open any
+    more (or cannot be read), NOTE when it is; WARN when gh cannot answer; None when nothing names it."""
+    number = key.lstrip("#")
+    named = re.compile(rf"(?:#|\bgh-|\bissues?[-/]){number}(?![0-9])" if number.isdigit()
+                       else r"(?<![A-Za-z0-9])" + re.escape(key) + r"(?![0-9])", re.I)
+    where = warn = None
+    try:
+        prs = json.loads(_run(["gh", "pr", "list", "--state", "merged", "--limit", "200", "--search", number,
+                               "--json", "headRefName,url,title,mergedAt"], cwd) or "[]")
+        hits = [p for p in prs if p.get("headRefName") not in skip
+                and (named.search(p.get("title") or "") or named.search(p.get("headRefName") or ""))]
+        hits.sort(key=lambda p: p.get("mergedAt") or "")
+        if hits:
+            if (hits[-1].get("title") or "").lower().startswith("revert"):
+                return None  # its change was taken out again
+            where = f"PR {hits[-1].get('url')}"
+    except (OSError, RuntimeError, ValueError, subprocess.TimeoutExpired) as e:
+        warn = f"merged PRs of {key} not checked: gh did not answer ({' '.join(str(e).split())})"
+    base = (cfg.get("git") or {}).get("base_branch") or (cfg.get("pr") or {}).get("base")
+    if not where and base:
+        try:
+            log = _run(["git", "log", "-n", "2000", "--format=%h %s", f"origin/{base}", "--"], cwd).splitlines()
+        except (OSError, RuntimeError, subprocess.TimeoutExpired):
+            log = []
+        hit = next((x for x in log if named.search(x.split(" ", 1)[-1])), None)
+        if hit and not hit.split(" ", 1)[-1].lower().startswith("revert"):
+            where = f"commit {hit.split(' ', 1)[0]} on origin/{base}"
+    if not where:
+        return ("WARN", warn) if warn else None
+    said = ticket_state(cfg, cwd, key).removeprefix("TICKET-STATE: ")
+    if said.startswith(f"{key} OPEN") and said.split(" OPEN ", 1)[-1].strip().lower() not in IN_QA:
+        return "NOTE", f"{key} has merged work ({where}) and is still open: build only what is left"
+    return "LANDED", f"{key} is merged already ({where}); ticket: {said.removeprefix(key).strip() or 'unknown'}"
+
+
 def atl_script():
     """The newest installed atlassian-multi atl.py, or None."""
     cache = Path(os.environ.get("CLAUDE_CONFIG_DIR") or Path.home() / ".claude") / "plugins" / "cache"
@@ -800,7 +844,7 @@ def ticket_state(cfg, cwd, task_id):
     for form in dict.fromkeys([plain, re.sub(r"-\d+$", "", plain)]):
         for text in (form, "#" + form):  # a capture-group pattern drops the # it matched with
             k, t = find_ticket(cfg, text)
-            if k == form:  # a hit for another key (a longer id, a digit inside) is no match
+            if k and k.lstrip("#") == form:  # a hit for another key (a longer id, a digit inside) is no match
                 key, tr = k, t
                 break
         if key:
@@ -3181,6 +3225,8 @@ def main(argv=None):
     tl.add_argument("--json", action="store_true", help="print a JSON array of tickets")
     du = add("dupes"); du.add_argument("--ticket", required=True)
     du.add_argument("--branch", action="append", required=True, help="the task's own branch; repeat for a split task's slices")
+    la = add("landed"); la.add_argument("--item", action="append", required=True, metavar="LABEL=TEXT")
+    la.add_argument("--skip", action="append", default=[], metavar="BRANCH")
     sy = add("sync"); sy.add_argument("event", choices=["start", "pr", "merged"]); sy.add_argument("--text", required=True)
     sy.add_argument("--task", help="the task folder: record in its state that this event's sync ran (tempo_state.py synced)")
     sy.add_argument("--forward", action="store_true", help="move the card only from a status TEMPO gave it")
@@ -3470,6 +3516,21 @@ def main(argv=None):
                     if f in hit:
                         print(f"SLOW: {f}")
             return 0
+
+        if a.cmd == "landed":
+            cwd = info.get("repo") or a.repo
+            items = [(label, find_ticket(cfg, text)[0]) for label, _, text in (i.partition("=") for i in a.item)]
+            items = [(label, key) for label, key in items if key]
+            try:
+                items = items if _run(["git", "remote"], cwd).strip() else []
+            except (OSError, RuntimeError, subprocess.TimeoutExpired):
+                items = []  # a workspace root: its repos are named by no ticket
+            with concurrent.futures.ThreadPoolExecutor(4) as pool:
+                found = [(label, got) for (label, _), got in
+                         zip(items, pool.map(lambda x: landed(cfg, cwd, x[1], a.skip), items)) if got]
+            for label, (word, text) in found:
+                print(f"{word}: {label} {text}")
+            return 3 if any(word == "LANDED" for _, (word, _) in found) else 0
 
         if a.cmd == "dupes":
             cwd = info.get("repo") or a.repo
