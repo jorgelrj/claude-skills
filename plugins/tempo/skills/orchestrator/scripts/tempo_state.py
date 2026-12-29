@@ -79,8 +79,8 @@ Usage: tempo_state.py <command> <task-dir> [args]
                                                   and `pr` stays its URL. `add` is an upsert by URL; `merged` and
                                                   `closed` record what CI-WAIT saw and print each follow-up that became
                                                   ready. `list` prints one `PR:` line each. Orchestrator 3.12.3)
-  pr        <dir> watches | quiet URL --data JSON
-                                                 (for tempo_ci.py --task, as JSON: `prs`, the OPEN ones with their checkout
+  pr        <dir> watches [all] | quiet URL --data JSON
+                                                 (for tempo_ci.py --task, as JSON: `prs`, the OPEN ones, or `all`, with their checkout
                                                   and CI files, and `config`, how to run tempo_config.py;
                                                   `quiet` records what a green and quiet PR showed: at,
                                                   head, notes, base_red)
@@ -421,9 +421,32 @@ def find_pr(s, url):
     return hit[0] if len(hit) == 1 else None
 
 
+CLOSED_AGAIN, CLOSED_FOR = 6 * 3600, 14 * 86400  # seconds: how often, and for how long, a closed PR is looked at again
+
+
+def note_closed(s, e, state):
+    """Keep in `landing.closed` when tempo_land.py looks again at a PR that closed unmerged: it may be opened again and
+    merge. Called before its new state is written. Whether anything changed."""
+    seen, now_, url = dict((s.get("landing") or {}).get("closed") or {}), time.time(), e["url"]
+    had = seen.pop(url, None)
+    if state == "CLOSED":
+        if had and now_ < had["next"] or not had and e.get("state") == "CLOSED":  # not due, or closed under an older TEMPO
+            return False
+        seen[url] = {"next": now_ + CLOSED_AGAIN, "until": had["until"] if had else now_ + CLOSED_FOR}
+    elif not had:
+        return False
+    here = {k: v for k, v in (s.get("landing") or {}).items() if k != "closed"} | ({"closed": seen} if seen else {})
+    if here:
+        s["landing"] = here
+    else:
+        s.pop("landing", None)
+    return True
+
+
 def record_pr(s, e, state):
     """Record that the PR entry merged or closed. A new merge is pending until tempo_land.py landed it, so the scheduled
     run finishes what a session that died after this left."""
+    note_closed(s, e, state)
     if state == "MERGED" and e.get("state") != "MERGED":
         s["landing"] = {**{k: v for k, v in (s.get("landing") or {}).items() if k != "done"}, "pending": True}
     e["state"] = state
@@ -653,9 +676,7 @@ def pr_after(f):
 def landing_lines(s):
     """What tempo_land.py finished after the merge, for `show`."""
     here = s.get("landing") or {}
-    if not here.get("done"):
-        return []
-    return [f"Landed: {here['done']}"] + [f"Left after the merge: {x}" for x in here.get("left") or []]
+    return ([f"Landed: {here['done']}"] if here.get("done") else []) + [f"Left after the merge: {x}" for x in here.get("left") or []]
 
 
 def render(s):
@@ -3936,8 +3957,8 @@ ASK_FLAP_S = 1800  # an ask that is back so soon after it was closed is the same
 
 
 def ask_dismissed(key, why):
-    """Whether a person took this PR or ended session off the list for good (tempo_asks.close)."""
-    return bool(why) and key.startswith(("pr|", "gone|"))
+    """Whether a person took this PR, ended session or thing left after a merge off the list for good (tempo_asks.close)."""
+    return bool(why) and key.startswith(("pr|", "gone|", "landing|"))
 
 
 def _put_ask(db, key, source, kind, item, task_uid=None, seq=None, asked=None, again=False):
@@ -5515,7 +5536,7 @@ def _lists(a, d, st):
         return 0
     if a.cmd == "pr" and a.action == "watches":
         import tempo_fleet  # only here: it knows where each PR's CI files are
-        prs = [{"url": u, "checkout": c, "files": str(f)} for u, _, c, f in tempo_fleet.pr_watches(d, st, str(d.parent.parent))]
+        prs = [{"url": u, "checkout": c, "files": str(f)} for u, _, c, f in tempo_fleet.pr_watches(d, st, str(d.parent.parent), over=a.url == "all")]
         print(json.dumps({"prs": prs, "config": [*tempo_procs.config_python(), str(tempo_procs.CONFIG)]}, ensure_ascii=False))
         return 0
     if a.cmd == "pr" and a.action == "list":

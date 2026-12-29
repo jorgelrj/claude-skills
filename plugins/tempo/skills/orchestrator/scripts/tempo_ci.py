@@ -1652,10 +1652,10 @@ def task_state(*args):
                           capture_output=True, text=True, encoding="utf-8", errors="replace", stdin=subprocess.DEVNULL)
 
 
-def task_pr(folder, pr=None):
+def task_pr(folder, pr=None, over=False):
     """(url, checkout, files dir, how to run tempo_config.py) of the task's OPEN PR to work on: `pr` (a URL or number),
-    else the only open one."""
-    r = task_state("pr", folder, "watches")
+    else the only open one. over: one given with `pr` may have merged or closed since."""
+    r = task_state("pr", folder, "watches", *(["all"] if over and pr else []))
     if r.returncode != 0:
         raise ValueError(((r.stderr or r.stdout).strip().splitlines() or [f"--task {folder} cannot be read"])[-1])
     got = json.loads(r.stdout)
@@ -1684,7 +1684,7 @@ def write_rules(config, checkout, path):
 
 def fill_from_task(a):
     """--task: what a watch, collect, reviewers, ack or base-red of a task's PR needs, each flag given by hand kept."""
-    url, checkout, files, config = task_pr(a.task, a.pr)
+    url, checkout, files, config = task_pr(a.task, a.pr, over=a.cmd == "reviewers")
     a.pr = url
     if a.cmd == "ack":
         a.file = a.file or str(files / "reviews-read.txt")

@@ -219,6 +219,16 @@ class Asks(unittest.TestCase):
         [_, line] = self.lines()
         self.assertTrue(line.startswith("SESSION: "), line)
         self.assertIn("/tempo:campaign retry camp-1 A --rebuild", line)
+        def chain(r):  # another node builds on it: a rebuild would cut that one off
+            r["plan"]["nodes"].append({**r["plan"]["nodes"][0], "id": "B", "key": "T-2"})
+            r["plan"]["edges"].append({"from": "A", "to": "B", "kind": "code", "on": "green", "reason": "x"})
+            r["nodes"]["B"] = {**tempo_campaign.new_node(), "status": "DONE", "prs": [{"url": URL.format(2), "state": "OPEN", "ci": "green"}]}
+        tempo_state.change_record("campaign", "camp-1", chain)
+        [line] = [x for x in self.lines() if URL.format(1) in x]
+        self.assertTrue(line.startswith("WAITS: "), line)
+        self.assertIn("answer: /tempo:feature --onto T-1 bring the PR up to date", line)
+        self.assertNotIn("--rebuild", line)
+        tempo_state.change_record("campaign", "camp-1", lambda r: r["nodes"]["B"].update(status="SKIPPED"))
         tempo_state.forget_record("watcher", "campaign:camp-1")
         self.assertTrue(self.lines()[0].startswith("WAITS: "))  # nobody watches: it is the person's again
 
@@ -254,6 +264,20 @@ class Asks(unittest.TestCase):
         self.run_asks(*again)  # asked anew: told anew
         self.due(60)
         self.assertEqual(len(self.sent), 2, self.sent)
+
+    def test_a_question_about_a_pr_hides_no_merge(self):
+        self.done("T-1", 1)
+        self.looks = {URL.format(1): GREEN}
+        self.run_asks("add", "--kind", "scope", "--text", "Split it?", "--pr", URL.format(1), "--repo", str(self.root))
+        self.assertIn("waits on your merge", "\n".join(self.lines()))
+
+    def test_a_question_at_the_checks_stays_when_its_pr_is_over(self):
+        self.done("T-1", 1, stage="CI-WAIT", status="WAITING-ON-JORGE", waiting="esc-1.md", wait_seq=1)
+        for state, words in (("CLOSED", "answer: /tempo:resume T-1 <answer>"), ("MERGED", "(its PR merged: resume the task to finish it)")):
+            self.looks = {URL.format(1): {**GREEN, "state": state}}
+            [line] = self.lines()
+            self.assertIn(words, line)
+        self.assertIn("answer: /tempo:resume T-1 its PR merged", line)
 
     def test_a_question_about_a_pr_closes_when_it_merged(self):
         self.run_asks("add", "--kind", "merge", "--text", "Merge it?", "--pr", URL.format(5), "--repo", str(self.root))
@@ -353,7 +377,7 @@ class Asks(unittest.TestCase):
         self.assertNotIn("blocked", self.sent[-1])
 
     def test_whose_question_it_is(self):
-        def esc(n, kind, recommend="(a), because it is smaller.", context="", header="Raised by: architect", critical="", a="keep it", ask="Which?"):
+        def esc(n, kind, recommend="(a), because it is smaller. Reply \"yes\" to accept.", context="", header="Raised by: architect", critical="", a="keep it", ask="Which?"):
             for old in self.tmp.glob("esc-*.md"):
                 if int(old.stem[4:]) >= n:
                     old.unlink()
@@ -389,12 +413,20 @@ class Asks(unittest.TestCase):
         self.assertIsNone(code(1, "LOOP-LIMIT", critical="NO", a="one extension round", context="F-1 HIGH: token leak",
                                recommend="(a), because F-1 leaves AC-1 unmet and a HIGH finding must not ship."))
         self.assertEqual(code(1, "LOOP-LIMIT", critical="NO", a="one extension round", context="F-1 HIGH: token leak", recommend="(a), and leave F-1 open."), "HIGH")
-        esc(1, "CI-STUCK")
-        self.assertEqual(code(2, "CI-STUCK", critical="NO"), "NO-RECOMMENDATION")  # its recommendation was taken once
+        for kind in ("CI-STUCK", "AUDIT", "REPRO-TEST"):
+            esc(1, kind)
+            self.assertEqual(code(2, kind, critical="NO"), "NO-RECOMMENDATION", kind)  # its recommendation was taken once
+        self.assertIsNone(code(1, "AUDIT", critical="NO", a="go back: QA runs again on the head", recommend="(a), then the audit continues."))
         # what the recommended choice does, whatever the file claims
         for want, a in (("DATA", "delete the old rows"), ("DATA", "migrate the production database"), ("SECRETS", "ask for the API key"),
                         ("ACCESS", "open the export without a login"), ("SCOPE", "drop AC-3"), ("HIGH", "ship F-1 (HIGH) as a known risk"),
-                        ("SOURCE", "use a stand-in icon"), (None, "add a column; no row is lost"), (None, "remove the unused helper")):
+                        ("SOURCE", "use a stand-in icon"), (None, "add a column; no row is lost"), (None, "remove the unused helper"),
+                        ("DATA", "delete customers without orders"), ("DATA", "convert the stored values in place"), ("ACCESS", "disable RLS on the invoices table"),
+                        ("ACCESS", "allow every origin"), ("SECRETS", "upgrade the subscription to Pro"), ("SCOPE", "deploy the function"),
+                        ("SCOPE", "leave AC-4 for a follow-up"),
+                        (None, "remove the old button from the table toolbar"), (None, "show the login error under the password field"),
+                        (None, "add a migration with an index on the orders table"), (None, "drop unsaved form data, as today"),
+                        (None, "open the access log in a new tab")):
             self.assertEqual(code(1, "HARD-TO-UNDO", critical="NO", a=a), want, a)
         self.assertEqual(code(1, "FIX-CHAIN", context="a DATA risk stays", critical="NO"), "DATA")
         spec = self.tmp / "spec.md"
@@ -403,15 +435,28 @@ class Asks(unittest.TestCase):
                 ("ACCESS", "Who reads? Options: (a) anyone without login can read all invoices (b) admins. Recommended: (a)."),
                 ("SCOPE", "Which repos? Options: (a) drop the web repo from scope (b) both. **Recommended:** a."),
                 ("DATA", "Which?\n  - (a) delete every old row\n  - (b) keep\n  Recommended: option a"),
-                ("DATA", "Which? Options: (a) x (b) y. Recommended: a\n2. D-2: Which? Options: (a) delete all rows (b) keep. Recommended: a"),
+                ("DATA", "Which? Options: (a) x (b) y. Recommended: a. Critical: NO\n2. D-2: Which? Options: (a) delete all rows (b) keep. Recommended: a"),
                 ("NO-RECOMMENDATION", "Which? Options: (a) x (b) y."), ("NO-RECOMMENDATION", "Which? Options: (a) x (b) y. Recommended: none."),
                 ("NO-RECOMMENDATION", "Which? Options: (a) x (b) y. **Recommended:** NIL"),
                 (None, "Which? Options: (a) delete all old rows (b) keep them. Recommended: b, because a reader may remain.")):
+            spec.write_text(f"# Spec\n\n## 1 Assumptions and open decisions\n- D-1: {line} Critical: NO\n")
+            self.assertEqual((tempo_asks.critical(spec) or (None,))[0], want, line)
+        # its mark decides: one with a code, with none, or one that cannot be read is the person's; so is a NO that the option contradicts
+        for want, line in (
+                (None, "Which? Options: (a) x (b) y. Recommended: a. Critical: NO."), (None, "Which? Options: (a) x (b) y. Recommended: a. Critical: NO. COSTLY: CONTRACT: w"),
+                (None, "Which rows show when a filter is reset? Options: (a) all rows (b) none. Recommended: a. Critical: NO"),
+                ("ACCESS", "Which? Options: (a) x (b) y. Recommended: a. Critical: ACCESS."), ("NO-RECOMMENDATION", "Which? Options: (a) x (b) y. Recommended: a."),
+                ("NO-RECOMMENDATION", "Which? Options: (a) x (b) y. Recommended: a. Critical: maybe"),
+                ("NO-RECOMMENDATION", "Which? Options: (a) x (b) y. Recommended: a. Critical: NO | DATA"),
+                ("DATA", "Delete the old rows? Options: (a) yes (b) no. Recommended: a. Critical: NO"),
+                ("DATA", "Invoices with no customer? Options: (a) delete them (b) keep. Recommended: a. Critical: NO"),
+                ("ACCESS", "Who can export? Options: (a) everyone (b) admins. Recommended: a. Critical: NO"),
+                ("SCOPE", "Old branch? Options: (a) delete the remote branch (b) leave it. Recommended: a. Critical: NO")):
             spec.write_text(f"# Spec\n\n## 1 Assumptions and open decisions\n- D-1: {line}\n")
             self.assertEqual((tempo_asks.critical(spec) or (None,))[0], want, line)
         # only the recommended option goes without a person
-        spec.write_text("# Spec\n\n## 1 Assumptions and open decisions\n- D-1: Which name? Options: (a) total (b) sum. Recommended: a.\n"
-                        "- D-2: Which side? Options: (a) left (b) right. Recommended: b.\n")
+        spec.write_text("# Spec\n\n## 1 Assumptions and open decisions\n- D-1: Which name? Options: (a) total (b) sum. Recommended: a. Critical: NO.\n"
+                        "- D-2: Which side? Options: (a) left (b) right. Recommended: b. Critical: NO.\n")
         kept = esc(1, "ASK", critical="NO", a="keep them")
         Path(kept).write_text(Path(kept).read_text().replace("leave it", "delete all old rows"))
         for file, words, question, fits in (
@@ -430,7 +475,7 @@ class Asks(unittest.TestCase):
             self.assertEqual(tempo_asks.not_recommended(several, words, question) is None, fits, (words, question))
         several.write_text(several.read_text().replace("D-2: b, because D-1 needs it.", "D-2: NIL"))
         self.assertEqual((tempo_asks.critical(several) or (None,))[0], "NO-RECOMMENDATION")
-        (self.tmp / "plan.md").write_text("# Plan\n\n## 7 Open decisions\n- D-1: Which name? Options: (a) x (b) y. Recommended: a.\n")
+        (self.tmp / "plan.md").write_text("# Plan\n\n## 7 Open decisions\n- D-1: Which name? Options: (a) x (b) y. Recommended: a. Critical: NO.\n")
         self.assertEqual(tempo_asks.audience(str(self.tmp / "plan.md")), "session")
         (self.tmp / "plan.md").write_text("# Plan\n\n## 7 Open decisions\n- D-1: Which name? Recommended: NIL\n")
         self.assertEqual(tempo_asks.audience(str(self.tmp / "plan.md")), "person")

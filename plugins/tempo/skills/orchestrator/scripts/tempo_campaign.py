@@ -77,7 +77,7 @@ Usage: tempo_campaign.py <command> ...
                        blocked-pr: <node> <pr url> <conflicts|behind|review changes-requested|its base is still <branch>|<branch>
                        lacks the last change of <node>'s PR below it: ...>` for an open PR of a
                        DONE node that cannot merge, instead of the merge need (`NEEDS SESSION:` for conflicts, which the session has
-                       rebuilt, and for a node the campaign no longer resumes, `stalled:`); and `CAMPAIGN: <ID>
+                       rebuilt unless the PR is in a chain, and for a node the campaign no longer resumes, `stalled:`); and `CAMPAIGN: <ID>
                        <STATE> <done>/<total> <reason>` when the campaign's state changes into LIMIT (the
                        reason names the window, its percent and the reset), PAUSED, CAPPED, ORPHANED or its end;
                        `summary: <path>` at the end.
@@ -157,7 +157,8 @@ Usage: tempo_campaign.py <command> ...
                        start: the node is READY until the weight cap, the fleet slots, a hold, PAUSED, CAPPED and
                        LIMIT let it run. A queued retry that the fleet never took runs again. Refused while the
                        campaign is STOPPED or a resume of the node is on its way. --rebuild takes a DONE node whose open PR conflicts with its base: a fresh start
-                       that redoes the change on the current base and replaces that PR. --now resumes it at once, past all of those (also a node your own plain
+                       that redoes the change on the current base and replaces that PR. Refused while another node
+                       builds on that PR: its work would stay on the branch that is replaced. --now resumes it at once, past all of those (also a node your own plain
                        retry queued, one gone back to PENDING on an unmet edge included); a fresh start (a closed PR, a fleet record that is gone) still waits for
                        admission.
   skip ID NODE [--stop]
@@ -2285,6 +2286,8 @@ def run_again(cid, nid, why, count=True, reset=False, auto=False, queued=False, 
         if (not m or (m["status"], m.get("moves")) != seen or rec["state"] == "STOPPED" or replanning(rec)
                 or on_its_way(m, m.get("fleet_moves") if moves is None else moves)):
             return False
+        if rebuild and built_on(rec, nid):
+            return False
         if fl is not None and not has_room(rec, nid, fl, sessions)[0]:
             return False
         if auto and rec["state"] != "RUNNING":
@@ -3483,7 +3486,8 @@ def sessions_own(rec, node, kind, text, question):
     if kind in ("question", "gate-pr"):
         refused = (rec["nodes"][node["id"]].get("not_taken") or "").startswith("answer not taken")
         return kind == "question" and tempo_asks.audience(question, refused) == "session"
-    return kind in ("stalled", "campaign-orphaned", "orphaned") or kind == "blocked-pr" and "conflicts" in text
+    return kind in ("stalled", "campaign-orphaned", "orphaned") or (
+        kind == "blocked-pr" and "conflicts" in text and not moves_it(rec, node["id"]))
 
 
 def merge_notes(left):
@@ -3534,6 +3538,28 @@ def left_over(rec, low, up):
     if not n.get("prs") and base not in (None, "?"):  # a retry forgets the PR: the one above still names its branch
         return f"the PR of {base} ({low} is {n['status']})"
     return None
+
+
+def built_on(rec, nid):
+    """The nodes whose work sits on the branch of `nid` and has not merged: a rebuild of `nid` would cut them off."""
+    out = []
+    for e in outgoing(rec["plan"], nid):
+        n = rec["nodes"].get(e["to"]) or {}
+        if kind_of(e) != "code":
+            continue
+        begun = n.get("status") not in NOT_STARTED or n.get("retry_queued") == "resume"
+        if any(p.get("state") not in ("MERGED", "CLOSED") for p in n["prs"]) if n.get("prs") else begun:
+            out.append(e["to"])
+    return out
+
+
+def moves_it(rec, nid):
+    """What to run for the conflicting PR of a node in a chain; "" when the session has `retry --rebuild` redo it. One that
+    builds on another most often conflicts because the PR below it moved or merged, which its rebase settles."""
+    above, n = built_on(rec, nid), rec["nodes"][nid]
+    why = f"{', '.join(above)} {'build' if above[1:] else 'builds'} on it" if above else "it builds on another PR" if n.get("below") else None
+    return why and (f"{why}, so it is moved and not rebuilt: /tempo:feature --onto {n.get('task') or '<task-id>'} "
+                    f"bring the PR up to date with its base") or ""
 
 
 def needs_of(rec, nodes, state):
@@ -3698,7 +3724,7 @@ def needs_of(rec, nodes, state):
                      f"worker's screen first",
                      actions=[act("Resume", f"/tempo:campaign resume {cid} {x['id']} ")])
             elif kind == "orphaned" and st == "ORPHANED":
-                need(kind, x, f"{x['id']}'s fleet supervisor died", actions=[act("Repair", "/tempo:fleet repair")])
+                need(kind, x, f"{x['id']}'s fleet supervisor died; its worker is followed again after /tempo:fleet repair", actions=[act("Repair", "/tempo:fleet repair")])
             elif kind == "failed" and failed_final(rec, n):
                 need(kind, x, f"{x['id']} {st}: {x['reason'] or '-'}", actions=retry_skip(x["id"]))
             elif kind == "closed-pr":
@@ -3714,7 +3740,9 @@ def needs_of(rec, nodes, state):
             elif kind == "blocked-pr" and blockers(x) and st == "DONE":
                 url, words = blockers(x)  # the merge need is dropped for it: say what stops the merge
                 files = n.get("conflicts") or []
-                if "conflicts" in words and files:
+                if "conflicts" in words and moves_it(rec, x["id"]):
+                    words += (f" (in {', '.join(files)})" if files else "") + f"; {moves_it(rec, x['id'])}"
+                elif "conflicts" in words and files:
                     words += (f" (only {', '.join(files)}: a rebase is enough)" if all(Path(f).name == "CHANGELOG.md" for f in files)
                               else f" (in {', '.join(files)}: a rebase may not be enough; retry --rebuild redoes it)")
                 need(kind, x, f"{x['id']}'s PR {url} cannot merge: {words}", pr=url)
@@ -4981,6 +5009,8 @@ def cmd_retry(a):
     if rebuild and not (n["status"] == "DONE" and any(p.get("state") == "OPEN" and p.get("merge") == "conflicts"
                                                       for p in n.get("prs") or [])):
         raise Refused(f"{target} is {n['status']}; retry --rebuild takes a DONE node whose open PR conflicts")
+    if rebuild and built_on(rec, target):
+        raise Refused(f"{target}: {moves_it(rec, target)}")
     queued = n.get("retry_queued") if a.now and n["status"] in ("READY", "PENDING") else None
     if n["status"] == "PENDING" and queued != "resume":  # an unmet edge sent your queued resume back
         queued = None

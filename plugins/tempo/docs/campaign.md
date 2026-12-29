@@ -44,7 +44,7 @@ Each node runs as its own task and opens its own PR; it is finished when that PR
 
 With `per-node`, or in a repo without GitHub stacks, they stay ordinary chained PRs that you merge bottom to top. The plan says so before you approve it. It also names lines in the repo's `.github` that may not handle a stack, such as a job that merges with the old API. A bot that runs elsewhere is not seen.
 
-When GitHub leaves the next one on the branch that just merged, the campaign does not offer its merge: it asks you to move it with `/tempo:feature --onto <task-id>` first. A node on several separate PRs starts on the first with the others merged in, is in no stack, and its PR names the merge order. While a task runs it notices that a PR below it moved or merged, and moves its own commits onto the new base ([flows.md](flows.md)). A DONE node whose PR conflicts can be redone on the current base with `retry <ID> <node> --rebuild`.
+When GitHub leaves the next one on the branch that just merged, the campaign does not offer its merge: it asks you to move it with `/tempo:feature --onto <task-id>` first. A node on several separate PRs starts on the first with the others merged in, is in no stack, and its PR names the merge order. While a task runs it notices that a PR below it moved or merged, and moves its own commits onto the new base ([flows.md](flows.md)). A DONE node whose PR conflicts can be redone on the current base with `retry <ID> <node> --rebuild`. A PR of a chain is moved instead, with `/tempo:feature --onto <task-id>`: a rebuild would cut off the PRs above it, so it is refused while there are any.
 
 Workspace tasks are not stacked in this version, nor is a PR on one of another repo: its text names the PR it depends on.
 

@@ -690,6 +690,25 @@ class Edges(Base):
             tc.look_at_stacks(self.rec())
             self.assertEqual(self.needs(), [("merge", "B")])
 
+    def test_a_conflict_in_a_stack_is_moved_and_never_rebuilt(self):
+        r = self.stack()
+        r["nodes"]["A"]["prs"][0]["merge"] = "conflicts"
+        r["nodes"]["A"]["task"] = "T-1"
+        tc._save(r)
+        [need] = [x for x in tc.status_body()["campaigns"][0]["needs_you"] if x["node"] == "A"]
+        self.assertEqual((need["kind"], need["session"]), ("blocked-pr", False))
+        self.assertIn("cannot merge: conflicts; B builds on it, so it is moved and not rebuilt: /tempo:feature --onto T-1 ", need["text"])
+        self.run_main("retry", "camp-1", "A", "--rebuild", code=1)
+        self.assertEqual((self.st("A"), len(self.rec()["nodes"]["A"]["prs"])), ("DONE", 1))
+        r = self.rec()  # the top one: its base moved under it
+        r["nodes"]["A"]["prs"][0].pop("merge")
+        r["nodes"]["B"].update(below=["feat/A"])
+        r["nodes"]["B"]["prs"][0]["merge"] = "conflicts"
+        tc._save(r)
+        [need] = [x for x in tc.status_body()["campaigns"][0]["needs_you"] if x["node"] == "B"]
+        self.assertFalse(need["session"])
+        self.assertIn("it builds on another PR, so it is moved", need["text"])
+
     def test_the_one_request_names_drafts_and_prs_without_checks(self):
         with mock.patch.object(tc, "contains", lambda *a: (True, "")):
             tc.look_at_stacks(self.stack(draft=True, ci="none"))
@@ -1155,6 +1174,15 @@ class Admission(Base):
         """#223: the node's fleet supervisor died (fleet shows ORPHANED) while its worker keeps running: the record
         still says RUNNING and nothing says the worker ended (its pid, here this test's own, is alive)."""
         self.fleet_set(key, status="RUNNING", shown="ORPHANED", terminal=f"t-{key}", pid=os.getpid())
+
+    def test_the_need_of_an_orphaned_node_names_its_repair(self):
+        self.campaign(self.plan([node("A")]))
+        self.tick()
+        self.orphan_live("A")
+        self.tick()
+        [need] = tc.status_body()["campaigns"][0]["needs_you"]
+        self.assertEqual((need["kind"], need["session"]), ("orphaned", True))
+        self.assertIn("/tempo:fleet repair", need["text"])
 
     def test_an_orphaned_node_whose_worker_lives_keeps_its_weight(self):
         # #223: weight 4 of 4 at work, then every supervisor died; the workers still run

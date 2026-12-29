@@ -2667,8 +2667,8 @@ def wake_after_limit(rec, what="the usage limit reset", by_you=None):
         return rec
 
 
-def pr_watches(d, st, checkout):
-    """The OPEN PRs of one task folder as orchestrator 3.12.1 step 0 watches them, the main PR first: (url, number,
+def pr_watches(d, st, checkout, over=False):
+    """The OPEN PRs (`over`: also those that merged or closed) of one task folder as orchestrator 3.12.1 step 0 watches them, the main PR first: (url, number,
     checkout, files dir). The main PR keeps <dir>/ci/, every other PR uses <dir>/ci/<KEY>/. A state.json written
     before `prs` reads as its one `pr`; a list written before the main flag takes `pr` as the main one."""
     prs = [dict(e) for e in st.get("prs") or [] if isinstance(e, dict) and e.get("url")]
@@ -2680,7 +2680,7 @@ def pr_watches(d, st, checkout):
     out = []
     for e in sorted(prs, key=lambda x: not x.get("main")):
         m = re.search(r"/pull/(\d+)", e["url"])
-        if (e.get("state") or "OPEN") != "OPEN" or not m:
+        if not over and (e.get("state") or "OPEN") != "OPEN" or not m:
             continue
         files = d / "ci" if e.get("main") else d / "ci" / str(e.get("key") or f"pr-{m.group(1)}")
         out.append((e["url"], m.group(1), e.get("checkout") or checkout, files))

@@ -754,7 +754,8 @@ def waiting_body(found, unread=(), check=False):
             if a["source"] not in tempo_asks.DERIVED and i.get("where"):
                 items.append({"file": None, "answer": None, "in": None, "from": "you", "who": "person", "pr": None, **i, "id": a["id"],
                               "kind": a["kind"], "source": a["source"], "key": a["key"], "since": i.get("since") or a["asked"],
-                              **({"settled": "answered"} if a["source"] == "prompt" and tempo_asks.prompt_open(i, looked) is False else {})})
+                              **({"settled": "answered"} if a["source"] == "prompt" and tempo_asks.prompt_open(i, looked) is False else
+                                 {"settled": "its task folder is gone"} if a["source"] == "landing" and not os.path.isdir(i["folder"]) else {})})
 
     def prs():
         """Drop what a merge settled, and list the PRs of finished tasks that no campaign lists."""
@@ -795,7 +796,7 @@ def waiting_body(found, unread=(), check=False):
                 if url in askew:
                     add(*askew[url][0], **askew[url][1])
                 continue
-            if url and i["kind"] != "gate-pr" and not gone and over(url):
+            if url and i["kind"] != "gate-pr" and not gone and over(url) and not (i.get("task") and i["kind"] == "question"):
                 items.remove(i)
                 if i.get("source") == "session":
                     items.append({**i, "settled": f"its PR is {looks[url]['state'].lower()}"})
@@ -804,12 +805,21 @@ def waiting_body(found, unread=(), check=False):
                 if i.get("source") == "campaign":
                     cid, _, node = i["where"].removeprefix("campaign ").partition("/")
                     conflict = "conflict" in i["what"]
-                    i.update(answer=f"/tempo:campaign retry {cid} {node} --rebuild" if conflict else "",
-                             who="session" if conflict and tempo_notify.campaign_watched(cid) else "person")
+                    move = conflict and tempo_campaign.moves_it(tempo_campaign.load(cid), node)
+                    if move:  # one of a chain
+                        i.update(what=f"{i['what']}; {move}", answer="/tempo:feature" + move.rpartition("/tempo:feature")[2], who="person")
+                    else:
+                        i.update(answer=f"/tempo:campaign retry {cid} {node} --rebuild" if conflict else "",
+                                 who="session" if conflict and tempo_notify.campaign_watched(cid) else "person")
             elif url and i["kind"] == "merge" and check and unverified(looks.get(url)):
                 i.update(what=i["what"] + " (GitHub was not read: it may be merged)", unsure=True)
             elif i.get("task") and stuck.get(i["task"][0]) and all(over(e["url"]) for e in stuck[i["task"][0]]):
-                items.remove(i)  # the check it asks about was on a PR that has merged or closed since
+                # its check was on a PR that is over, but the task still waits: only an answer ends it
+                if i["kind"] == "merge":  # an older TEMPO's wait for it, which tempo_land.py ends
+                    items.remove(i)
+                elif all(looks[e["url"]]["state"] == "MERGED" for e in stuck[i["task"][0]]):
+                    i.update(what=f"{i['what']} (its PR merged: resume the task to finish it)",
+                             answer=str(i.get("answer") or "").replace("<answer>", "its PR merged"))
         rows, mine, upper = [], [], {}
         for t in ended:
             st, below, left = t["state"], [], set()  # left: the branches below whose PR merged or closed
@@ -832,7 +842,8 @@ def waiting_body(found, unread=(), check=False):
         def drop(urls):  # merge requests of ended campaigns that no longer hold
             items[:] = [i for i in items if not (i.get("pr") in urls and i["pr"] in last and i["kind"] == "merge" and i.get("source") == "campaign")]
         drop(held)
-        listed = {i.get("pr") for i in items}
+        # a question about a PR does not stand for its merge
+        listed = {i.get("pr") for i in items if i.get("source") != "session" or i["kind"] == "merge"}
         for t, e, words, below in rows:
             st, url = t["state"], e["url"]
             if url in listed and st.get("linked") and not pr_trouble(looks.get(url)):  # those below wait with it, one request per stack

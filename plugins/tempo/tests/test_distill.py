@@ -67,6 +67,8 @@ class Base(unittest.TestCase):
         d.mkdir(parents=True)
         s = {"task": tid, "stage": stage, "status": status, "mode": mode, "pr": pr,
              "children": {k: {"folder": str(v)} for k, v in (children or {}).items()}}
+        if pr:
+            s["landing"] = {"done": "2026-12-01 09:00"}
         if parent:
             s["parent"] = str(parent if isinstance(parent, Path) else self.root / parent)
         state_seed.seed_task(d.parent, d.name, s)
@@ -175,6 +177,17 @@ class Eligibility(Base):
         ok, why = self.verdicts()["T-001"]
         self.assertEqual((ok, why), (False, "PR still OPEN: https://x/pull/5"))
         self.prs["https://x/pull/5"] = "MERGED"; self.write_prs()
+        self.assertIn("not landed yet", self.verdicts()["T-001"][1])  # no landing ran since the merge
+        s["prs"][0]["state"] = "MERGED"  # an older TEMPO recorded it, with no landing record
+        state_seed.seed_task(d.parent, d.name, s)
+        self.assertTrue(self.verdicts()["T-001"][0])
+
+    def test_a_merged_task_waits_for_its_landing(self):
+        d = self.task("T-001", pr="https://x/pull/1", pr_state="MERGED")
+        self.assertTrue(self.verdicts()["T-001"][0])
+        tempo_state.change(d, lambda s: s.update(landing={"next": 1, "prs": {}}))  # its ticket is still to move, say
+        self.assertEqual(self.verdicts()["T-001"], (False, "PR merged, but not landed yet (its ticket, local docs or branches): run /tempo:cleanup"))
+        tempo_state.change(d, lambda s: s.update(flow="QA"))
         self.assertTrue(self.verdicts()["T-001"][0])
 
     def test_slices_of_an_open_pr_are_kept(self):
@@ -264,6 +277,16 @@ class Apply(Base):
         self.assertEqual(code, 0)
         self.assertIn("DELETED T-001", out)
         self.assertFalse(a.exists())
+
+    def test_the_only_copy_of_a_file_is_archived_and_never_deleted(self):
+        d = self.task("T-001", pr="https://x/pull/1", pr_state="MERGED", files=("spec.md",))
+        (d / "worktree-files" / "wt").mkdir(parents=True)
+        (d / "worktree-files" / "wt" / ".env").write_text("KEY=1\n")
+        self.assertIn(f"  SAVED: {d / 'worktree-files/wt/.env'}\n", self.run_cli("list")[1])
+        code, out = self.run_cli("apply", "--task", "T-001", "--delete")
+        dest = self.root / "archive" / "T-001"
+        self.assertEqual((code, out), (0, f"ARCHIVED T-001 -> {dest} (not deleted: it holds the only copy of worktree-files/wt/.env)\n"))
+        self.assertEqual((dest / "worktree-files" / "wt" / ".env").read_text(), "KEY=1\n")
 
     def test_archive_never_overwrites(self):
         (self.root / "archive" / "T-001").mkdir(parents=True)

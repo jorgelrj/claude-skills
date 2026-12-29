@@ -19,6 +19,8 @@ HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE.parent / "skills" / "orchestrator" / "scripts"))
 import _inproc  # noqa: E402
 import state_seed  # noqa: E402
+import tempo_asks  # noqa: E402
+import tempo_dash  # noqa: E402
 import tempo_land as L  # noqa: E402
 import tempo_notify_install  # noqa: E402
 import tempo_state  # noqa: E402
@@ -172,6 +174,44 @@ class Land(unittest.TestCase):
         self.assertEqual(self.branches(), ["main"])
         self.assertTrue(tempo_state.read(d)["landing"]["done"])
 
+    def test_a_merge_into_a_branch_that_had_merged_already_is_left_to_the_person(self):
+        self.task("T-001", "feat/a", 1)
+        d = self.task("T-002", "feat/b", 2, base="feat/a", start="feat/a")
+        self.merge(1, "main")
+        self.git(self.repo, "fetch", "-q", "origin")
+        self.merge(2, "feat/a")
+        out = self.run_land()
+        self.assertIn(f"LEFT: repo/T-002 {PR}2: merged into feat/a after feat/a itself had merged: its work is not in main. "
+                      "Open a new PR from feat/a into main", out)
+        self.assertNotIn("HOLD", out)
+        self.assertTrue(tempo_state.read(d)["landing"]["left"])
+        self.assertTrue([a for a in tempo_state.asks() if a["item"]["where"] == "repo/T-002"])
+
+    def test_a_pr_that_closed_and_was_opened_again_lands(self):
+        d = self.task("T-001", "feat/a", 1)
+        self.prs[0]["state"] = "CLOSED"
+        self.save()
+        self.run_land()
+        self.assertEqual(tempo_state.read(d)["prs"][0]["state"], "CLOSED")
+        again = lambda: tempo_state.change(d, lambda s: s["landing"]["closed"][f"{PR}1"].update(next=0))
+        self.prs[0]["state"] = "OPEN"
+        self.save()
+        self.assertEqual(self.run_land(), "LAND: 0 landed, 0 open, 0 to retry, 0 left\n")  # not due yet
+        again()
+        self.run_land()
+        state = tempo_state.read(d)
+        self.assertEqual((state["prs"][0]["state"], state.get("landing")), ("OPEN", None))
+        self.merge(1, "main")
+        self.assertIn(f"LANDED: repo/T-001 {PR}1 in main", self.run_land())
+        self.assertTrue(tempo_state.read(d)["landing"]["done"])
+        # one that a session recorded as closed is looked at again too, and merges without being seen open
+        e = self.task("T-002", "feat/b", 2)
+        self.assertEqual(_inproc.run_main(tempo_state.main, ["pr", str(e), "closed", f"{PR}2"], cwd=self.repo).returncode, 0)
+        self.git(self.repo, "fetch", "-q", "origin")
+        self.merge(2, "main")
+        tempo_state.change(e, lambda s: s["landing"]["closed"][f"{PR}2"].update(next=0))
+        self.assertIn(f"LANDED: repo/T-002 {PR}2 in main", self.run_land())
+
     def test_cleanup_deletes_nothing_of_a_task_merged_only_into_the_pr_below(self):
         self.task("T-001", "feat/a", 1)
         self.task("T-002", "feat/b", 2, base="feat/a", start="feat/a")
@@ -262,6 +302,22 @@ class Land(unittest.TestCase):
         self.git(self.repo, "switch", "-q", "main")
         self.assertRegex(self.run_land(), r"LEFT: repo/T-001 KEPT feat/a \(")
         self.assertIn("feat/a", self.branches())
+        # the person hears of it, until a run finds it gone or they take it off the list
+        [a] = tempo_state.asks()
+        self.assertEqual((a["item"]["where"], a["item"]["answer"]), ("repo/T-001", "/tempo:cleanup"))
+        self.assertIn("left after the merge: KEPT feat/a (", a["item"]["what"])
+        self.assertIn(a["id"], tempo_dash.waiting_lines(tempo_dash.waiting(check=False))[0])
+        self.assertTrue(tempo_asks.close(a["id"], why="keep it")[0])
+        self.run_land("--repo", str(self.repo))
+        self.assertEqual(tempo_state.asks(), [])
+        self.git(self.repo, "switch", "-q", "feat/a")
+        self.commit("later")
+        self.git(self.repo, "switch", "-q", "main")
+        self.run_land("--repo", str(self.repo))
+        self.assertEqual(len(tempo_state.asks()), 1)  # something else is left now
+        self.git(self.repo, "branch", "-q", "-D", "feat/a")
+        self.run_land("--repo", str(self.repo))
+        self.assertEqual(tempo_state.asks(), [])
 
     def test_a_ticket_that_cannot_move_is_tried_again(self):
         d = self.task("T-001", "feat/a", 1)

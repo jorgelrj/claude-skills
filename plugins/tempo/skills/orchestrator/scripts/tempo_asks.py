@@ -63,15 +63,16 @@ CRITICAL = {
     "NO-RECOMMENDATION": "a question with no recommendation, or whose recommendation was taken once and did not settle it",
 }
 KIND_CRITICAL = {"GATE-PR": "HIGH", "MISSING-SOURCE": "SOURCE", "NO-REPRO": "SOURCE"}  # whatever the file says
-RETRIES = {"CI-STUCK", "CHILD-STOPPED"}  # and a LOOP-LIMIT from QA or an integrate: a second one says that trying again did not help
+RETRIES = {"CI-STUCK", "CHILD-STOPPED", "AUDIT", "REPRO-TEST"}  # and a LOOP-LIMIT from QA or an integrate: a second one says that trying again did not help
 GATES = {"spec.md": 1, "plan.md": 7, "GATE-SPEC": ("spec.md", 1), "GATE-PLAN": ("plan.md", 7)}  # the section of its decisions
 KIND_WORD = re.compile(r"\b[A-Z][A-Z-]+[A-Z]\b")
 MARK = re.compile(r"^[-\s]*Critical\s*:[ \t]*([A-Z-]*)[ \t]*(\|)?", re.M | re.I)
+D_MARK = re.compile(r"\bCritical\s*:[ \t]*([A-Z-]*)[ \t]*(\|)?[^\n]*?(?=\bCOSTLY:|\n|\Z)", re.I)  # of one D-n, in its own line
 SURE = re.compile(r"\b(DATA|ACCESS) risk\b|NEEDS-JORGE|\b(?:cannot|can't|can not) be undone\b|\birreversibl[ey]\b")
 _LOSE = (r"(?<![-\w])(?:delet\w+|drop(?:s|ped|ping)?|eras\w+|reset\w*|wip(?:e|es|ed|ing)|purg\w+|truncat\w+|overwrit\w+|destroy\w*|los(?:e|es|t|ing|s)|"
          r"remov(?:e|es|ed|ing)|migrat\w+|backfill\w*)\b")
 _DATA = r"\b(?:data|rows?|records?|tables?|columns?|databases?|production|histor(?:y|ies)|backups?|user files?|uploads?)\b"
-WORDS = (
+WORDS = (  # broad: what a request may lead to, asked about before the start (risks_of)
     ("DATA", re.compile(rf"{_LOSE}[^.;\n]{{0,60}}{_DATA}|{_DATA}[^.;\n]{{0,60}}{_LOSE}|"
                         r"\b(?:delet|eras|wip|purg|truncat|destroy)\w*\s+(?:all|every|each)\b", re.I)),
     ("SECRETS", re.compile(r"\b(?:secrets?|passwords?|credentials?|(?:api|private)[- ]keys?|money|billing|refunds?|purchas\w+|paid (?:plan|tier|service)s?|"
@@ -80,17 +81,60 @@ WORDS = (
                           r"\bwithout (?:an? )?(?:permission|role|auth|authentication|authorization|sign(?:ing)?[- ]?in|log(?:ging)?[- ]?in)\b|"
                           r"\b(?:public|anonymous|everyone|anyone|any user)\b[^.;\n]{0,40}\b(?:access|read|writ|edit|export|delet)\w*", re.I)),
 )
+# What a choice does when it is taken, though its writer marked it NO. An act and its object, never a noun alone: a label, a
+# column of a screen or an index is no loss. The mark is what decides; this catches one that is plainly wrong.
+_UI = (r"(?:buttons?|links?|icons?|labels?|names?|titles?|headers?|footers?|toolbars?|menus?|dialogs?|modals?|toasts?|tabs?|pages?|screens?|views?|"
+       r"forms?|fields?|inputs?|chips?|badges?|filters?|columns?|cells?|widths?|heights?|layouts?|positions?|logs?|levels?|errors?|messages?|"
+       r"endpoints?|routes?|handlers?|helpers?|flags?|caches?|fixtures?|components?|hooks?|dates?|status|scripts?|workflows?|previews?|steps?)")
+_LOSES = _LOSE.replace(r"migrat\w+", "migrat(?:e|es|ed|ing)")  # not a migration, which may only add
+NO_ACT = re.compile(
+    rf"\b(?:tables?|rows?|columns?|records?|data|histor(?:y|ies)|uploads?|passwords?|credentials?|secrets?|tokens?|billing|refunds?|access|roles?|"
+    rf"permissions?|log-?in|sign-?in|auth\w*|scope|delet(?:e|ion)|deploy(?:ment)?)(?:'s)?\s+{_UI}\b|"
+    r"\bdeleted\s+(?:rows?|records?)\b|\b(?:unsaved|form|test|seed|mock|fixture|sample|cached)\s+(?:\w+\s+)?(?:data|rows?|records?)\b|"
+    r"\b(?:rows?|records?|data)\s+(?:from|in|of)\s+(?:the\s+)?(?:\w+\s+)?(?:fixtures?|cache|seed|mocks?|view|filter)\b|"
+    r"\b(?:no|not|never|without(?: an?)?)\s+(?:be\s+)?(?:re)?deploy\w*|\bdrag[- ]and[- ]drop\b|\b(?:each|the|a|on) drop\b", re.I)
+_RECORDS = (r"\b(?:customers?|users?|accounts?|orders?|invoices?|payments?|subscriptions?|members?|tenants?|profiles?|bookings?|messages?|"
+            r"documents?|attachments?|entries|files? of (?:users|customers))\b")
+CHOICE = (
+    ("DATA", re.compile(
+        rf"{_LOSES}[^.;\n]{{0,60}}{_DATA}|{_DATA}[^.;\n]{{0,60}}{_LOSES}|"
+        rf"\b(?:hard[- ])?(?:delet|eras|wip|purg|truncat|destroy)\w*[^.;\n]{{0,40}}{_RECORDS}|"
+        r"\b(?:delet|eras|wip|purg|truncat|destroy)\w*\s+(?:all|every|each)\b|\bdata migration\b|\bmerg\w+\s+(?:the\s+)?duplicate|"
+        r"\b(?:convert|rewrit|updat|chang|clos|overwrit|migrat|set)\w*[^.;\n]{0,20}\b(?:stored|existing)\s+(?:\w+\s+)?(?:values?|data|rows?|records?|"
+        r"customers?|users?|accounts?|orders?|invoices?|payments?|entries)\b|"
+        r"\b(?:run|execut|writ|appl)\w*\b[^.;\n]{0,40}\b(?:live|production|prod)\s+(?:db|databases?|data)\b", re.I)),
+    ("SECRETS", re.compile(
+        r"\b(?:us|shar|creat|rotat|revok|stor|cop|send|ask|get|need|past|read|expos|print|commit|issu)(?:e|es|ed|ing|s|y|ies|ied|t)?\b[^.;\n]{0,40}"
+        r"\b(?:secrets?|passwords?|credentials?|(?:api|private|access)[- ]keys?|test accounts?)\b|"
+        r"\b(?:production|prod|live|real)\s+(?:\w+\s+){0,2}(?:tokens?|keys?|accounts?)\b|\b(?:pay|buy|spend)(?:s|ing)?\b|\bpurchas\w+|\brefund\w*|"
+        r"\bpaid (?:plan|tier|service)s?\b|\bupgrad\w*[^.;\n]{0,30}\b(?:plan|subscription|tier)\b|\$ ?\d|\b\d+ ?(?:USD|EUR)\b|\bLIVE-ACCESS\b", re.I)),
+    ("ACCESS", re.compile(
+        r"\b(?:open|grant|widen|loosen|relax|lift|remov|skip|drop|disabl|bypass)\w*\b[^.;\n]{0,40}\b(?:permissions?|access|roles?|auth|authentication|"
+        r"authorization|sign-?in|log-?in|RLS|row[- ]level security)\b|"
+        r"\bwithout (?:an? )?(?:permission|role|auth|authentication|authorization|sign(?:ing)?[- ]?in|log(?:ging)?[- ]?in)\b|"
+        r"\b(?:public|anonymous|everyone|anyone|any user)\b[^.;\n]{0,40}\b(?:access|read|writ|edit|export|delet|see|view)\w*|"
+        r"\bgiv(?:e|es|ing)\b[^.;\n]{0,40}\b(?:access|permissions?|roles?)\b|\bmak(?:e|es|ing)\b[^.;\n]{0,40}\bpublic\b(?!\s+\w)|"
+        r"\ballow\w*\s+(?:every|all|any)\s+(?:origin|user|role|client|domain|host)s?\b|"
+        r"\b(?:all|every|any)\s+(?:\S+\s+)?users?\b[^.;\n]{0,20}\bnot (?:only|just)\b", re.I)),
+)
 ACTS = (  # judged on the recommended choice alone: what happens when it is taken
     ("SCOPE", re.compile(r"\bdrop\w*\b[^.;\n]{0,50}\b(?:criteri\w+|scope|items?|AC-\d+|DW-\d+|ticket lines?|orders?|child|children|slices?|dependents|repos?)\b|"
-                         r"\bout of scope\b|\b(?:widen|add|extend)\w*\b[^.;\n]{0,20}\bscope\b|\bDONE-WHEN\b", re.I)),
+                         r"\bout of scope\b|\b(?:widen|add|extend)\w*\b[^.;\n]{0,20}\bscope\b|\bDONE-WHEN\b|"
+                         r"\b(?:leav|mov|defer|postpon|skip)\w*\b[^.;\n]{0,20}\b(?:AC|DW)-\d+[^.;\n]{0,30}\b(?:follow-?up|later|out|another (?:PR|ticket|task))\b|"
+                         r"\b(?:defer|postpon|skip)\w*\s+(?:AC|DW)-\d+|"
+                         r"\babort\w* the (?:\w+ )?task\b|\b(?:ticket|request|card) (?:does not|doesn't|did not|never) (?:name|ask|mention|want)", re.I)),
     ("SOURCE", re.compile(r"\bstand-?in\b", re.I)),
 )
-OUTWARD = re.compile(r"\bdeploy\w*|\bforce[- ]push\w*|\bdelet\w+[^.;\n]{0,30}\bbranch", re.I)
+OUTWARD = re.compile(r"\b(?:re)?deploy\w*|\bforce[- ]push\w*|\bdelet\w+[^.;\n]{0,30}\bbranch", re.I)
+BACK = re.compile(  # an option that says what is done, not to what: "yes", "delete them", "drop"
+    rf"^\W*(?:yes|ok|do (?:it|so|that)|as (?:asked|proposed))\b|^\W*{_LOSE}\W*$|\b(?:it|they)\s+(?:is|are)\s+{_LOSE}|"
+    rf"(?:{_LOSE}|\b(?:convert|merg|updat|deploy|push|disabl|grant|us|buy|pay|open|run)\w*)\s+(?:it|them|those|these|both|all)\b", re.I)
 NOT_SO = re.compile(  # "no row is lost", "does not delete": says that it does not happen
     rf"\b(?:not|never)\s+(?:be\s+)?{_LOSE}|\b(?:nothing|no\s+(?:\w+\s+)?{_DATA})\s+(?:is|are|was|were|will be|gets?)\s+{_LOSE}|\bwithout\s+{_LOSE}", re.I)
 HIGH = re.compile(r"\bHIGH\b|\b[Hh]igh(?=[- ](?:severity|findings?)\b|:|\))")
-NO_HIGH = re.compile(r"\b(?:no|not|0|zero|without(?: an?)?)\s+(?:\w+\s+)?HIGH\b|\bHIGH:?\s+0\b", re.I)
-SHIPS = re.compile(r"\bship\w*\b|\bknown risks?\b|\bopen the PR\b|\baccept\w* the (?:branch|head|risk)", re.I)
+NO_HIGH = re.compile(r"\b(?:no|not|0|zero|none(?: is| are| of them(?: is| are)?)?|without(?: an?)?)\s+(?:\w+\s+)?HIGH\b|"
+                     r"\bHIGH(?:\s+findings?)?\s*(?::\s*(?:0|none|nil)\b|0\b)", re.I)
+SHIPS = re.compile(r"\bship\w*\b|\bknown risks?\b|\bopen the PR\b|\bend the task\b|\baccept\w* the (?:branch|head|risk)", re.I)
 # What a recommendation on open findings may do without a person: another round, or a re-spec. Anything else leaves them open.
 FIXES = re.compile(r"\b(?:one more|another|extension|extra|second|third|further|next)\s+(?:\w+[- ]){0,3}?round\b|\bre-?spec\w*", re.I)
 LEAVES = re.compile(r"\bleft open\b|\bleav\w+|\bstop fixing\b|\b(?:go on|continue|proceed|move on)\b|\bnoted\b|\blisted\b|\bfollow-?ups?\b|"
@@ -183,19 +227,34 @@ def _pick(said, options):
 
 def _recommended(text):
     """_pick() of an escalation: its section 5, and what section 4 says of the options that it names."""
-    said, (before, options) = _plain(_section(text, 5)), _options(_plain(_section(text, 4)))
+    said = re.sub(r"\bReply\s+\W?yes\W?\s+to accept\b\.?", "", _plain(_section(text, 5)), flags=re.I).strip()  # the template's words
+    before, options = _options(_plain(_section(text, 4)))
     found = _pick(said, options)
     return found if options or not found else (found[0], f"{said}\n{before}")
 
 
-def _words(text, rules=WORDS):
+def _words(text, rules):
     """(code, the words) of the first rule that `text` matches, else None."""
-    plain = NOT_SO.sub(" ", text)
+    plain = NO_ACT.sub(" ", NOT_SO.sub(" ", text))
     for code, rule in rules:
         m = rule.search(plain)
         if m:
             return code, f"it says \"{' '.join(m.group(0).split())}\""
     return None
+
+
+def _does(question, options, pick):
+    """_words() of what the recommended choice does, whatever its mark says: the option and its reason, with the question when
+    the option only points back at it ("yes", "delete them")."""
+    act = "\n".join(options[x] for x in sorted(pick[0])) if options else pick[1]
+    text = pick[1]
+    if not options or BACK.search(act):
+        text = f"{act.strip()} {' '.join(question.split())}\n{pick[1]}"
+    found = _words(text, CHOICE) or _words(text, ACTS) or _words(text, (("SCOPE", OUTWARD),))
+    if not found and re.search(r"\b(?:every|all|any|every\w+|any(?:one|body))\b", act, re.I) and re.search(
+            r"\bwho (?:may|can|is allowed|gets? to)\b", question, re.I):
+        return "ACCESS", "it opens to all what the question limits"
+    return found
 
 
 def _decisions(path, section):
@@ -207,24 +266,31 @@ def _decisions(path, section):
     for m in re.finditer(r"^([ \t]*)(?:[-+|]|#{3,}|\d+[.)])?[ \t]*\[?(D-\d+)\b(.*(?:\n(?!\1(?:[-+|]|\d+[.)])\s|\1\[?D-\d|#|[ \t]*(?:\n|\Z)).*)*)",
                          re.sub(r"^([ \t]*)\*(?=\s)", r"\1-", _section(text, section) or text, flags=re.M).replace("*", "").replace("`", ""), re.M):
         said = m.group(3)
-        rec = re.search(r"\bRecommend(?:ed|ation)?\s*:(.*?)(?=\bCOSTLY:|\bOptions:|\Z)", said, re.S | re.I)
+        rec = re.search(r"\bRecommend(?:ed|ation)?\s*:(.*?)(?=\bCOSTLY:|\bCritical\s*:|\bOptions:|\Z)", said, re.S | re.I)
         rest = said if not rec else said[:rec.start()] + "\n" + said[rec.end():]
-        question, options = _options(rest.split("COSTLY:")[0])
+        question, options = _options(D_MARK.sub("", rest).split("COSTLY:")[0])
         out.append((m.group(2), said, question, options, _pick(rec.group(1), options) if rec else None))
     return out
 
 
 def _gate_decisions(path, section):
-    """critical() of the open decisions a Spec or plan stops on. Each is judged, marked COSTLY or not: nobody else looks."""
+    """critical() of the open decisions a Spec or plan stops on. Each is judged by its own `Critical:` mark, COSTLY or not, and a
+    mark that says NO against what the choice does is not believed."""
     found = _decisions(path, section)
     if found is None:
         return "NO-RECOMMENDATION", f"{Path(path).name} cannot be read"
-    for name, said, question, _, pick in found:
+    for name, said, question, options, pick in found:
         costly = re.search(r"\bCOSTLY:\s*([A-Z]+)(?::\s*(CRITICAL\b)?)?", said)
         if "LIVE-ACCESS" in said:
             return "SECRETS", f"{name} needs an access only a person has"
         if not pick:
             return "NO-RECOMMENDATION", f"{name} recommends nothing that can be read"
+        marks = [(m.group(1).upper(), m.group(2)) for m in D_MARK.finditer(said)]
+        for mark, more in marks:
+            if mark in CRITICAL:
+                return mark, f"{name} is marked Critical: {mark}"
+            if mark not in ("NO", "NONE") or more:
+                return "NO-RECOMMENDATION", f"the `Critical:` mark of {name} cannot be read"
         code = costly.group(1) if costly and costly.group(1) in CRITICAL else "DATA"
         if costly and (costly.group(1) == "ACCESS" or costly.group(2)):
             return code, f"{name} is COSTLY {costly.group(1)}"
@@ -232,9 +298,11 @@ def _gate_decisions(path, section):
         sure = SURE.search(said if costly else choice) or re.search("NEEDS-JORGE", said)
         if sure:
             return (sure.group(1) if sure.lastindex else None) or ("NO-RECOMMENDATION" if "NEEDS" in sure.group(0) else code), f"{name} says \"{sure.group(0)}\""
-        found = _words(choice) or _words(choice, ACTS)
-        if found:
-            return found[0], f"{name}: {found[1]}"
+        does = _does(question, options, pick)
+        if does:
+            return does[0], f"{name}: {does[1]}"
+        if not marks:
+            return "NO-RECOMMENDATION", f"{name} has no `Critical:` mark"
     return None
 
 
@@ -263,7 +331,10 @@ def critical(file, refused=None):
     if not found:
         return "NO-RECOMMENDATION", "it recommends nothing that can be read"
     names, pick = found
-    if kind in ("AUDIT", "REPRO-TEST") and re.search(r"\baccept|\bas (?:it )?is\b|\b(?:go on|continue|proceed)\b|\bopen the PR\b", pick, re.I):
+    options = _options(_plain(_section(text, 4)))[1]
+    chosen = "\n".join(options[x] for x in sorted(names)) or pick  # without its reason, which may name what is wrong now
+    if kind in ("AUDIT", "REPRO-TEST") and (re.search(r"\baccept", pick, re.I) or re.search(
+            r"\bas (?:it )?is\b|\b(?:go on|continue|proceed)\b|\bopen the PR\b", chosen, re.I)):
         return "HIGH", f"it would accept what an {kind} stopped on unseen"
     if not marks:  # a file of 0.54.0 or older, or a worker that left it out
         return "NO-RECOMMENDATION", "it has no `Critical:` line"
@@ -272,9 +343,9 @@ def critical(file, refused=None):
     if sure:
         return (sure.group(1) or ("DATA" if "NEEDS" not in sure.group(0) else "NO-RECOMMENDATION")), f"it says \"{sure.group(0)}\""
     # the writer said that nothing critical is in it: the facts of the context may name such words, the choice may not
-    found = _words(f"{asks}\n{pick}") or _words(pick, ACTS)
-    if not found and kind == "HARD-TO-UNDO":
-        found = _words(f"{asks}\n{pick}", (("SCOPE", OUTWARD),))
+    found = _does(asks, options, (names, pick))
+    if not found and kind in ("HARD-TO-UNDO", "COSTLY"):  # an option may say how, and only the question what is lost
+        found = _words(asks, CHOICE)
     if found:
         return found
     if kind in GATES:
@@ -289,8 +360,7 @@ def critical(file, refused=None):
     loop = kind in ("FIX-CHAIN", "LOOP-LIMIT")
     act = re.sub(r"\bbecause\b.*?(?=\.\s|\n|\Z)", " ", pick, flags=re.I) if loop else pick  # "another round, because F-1 leaves AC-1 unmet"
     ships = SHIPS.search(act)
-    does = "\n".join(options[x] for x in names) if (options := _options(_plain(_section(text, 4)))[1]) else pick  # not its reason
-    leaves = ships or loop and (LEAVES.search(act) or not FIXES.search(does))
+    leaves = ships or loop and (LEAVES.search(act) or not FIXES.search(chosen))
     if leaves or loop and earlier and not retry(text):
         if HIGH.search(NO_HIGH.sub(" ", everything)):
             return "HIGH", "a HIGH finding is open"
@@ -326,7 +396,7 @@ def not_recommended(file, words, question=""):
         other = _named(part, options) - (pick[0] if pick else set())
         if other:
             return f"{name} does not recommend ({', '.join(sorted(other))})"
-    found = _words(words) or _words(words, ACTS)
+    found = _words(words, CHOICE) or _words(words, ACTS) or _words(words, (("SCOPE", OUTWARD),))
     return f"{CRITICAL[found[0]]}: {found[1]}" if found else None
 
 

@@ -2162,7 +2162,7 @@ class Costly(Base):
         self.init("--autopilot")
         (self.d / "spec.md").write_text(
             "# Spec: T-001\n\n## 1 Assumptions and open decisions\n"
-            "- D-1: Which label? Options: (a) Save (b) Store. Recommended: a, because the screen says Save.\n"
+            "- D-1: Which label? Options: (a) Save (b) Store. Recommended: a, because the screen says Save. Critical: NO.\n"
             "- D-2: Who may export? Options: (a) admins (b) every member. Recommended: a, because the role table "
             "has export for admins only. COSTLY: ACCESS: the code and ticket leave it open, and a wrong choice exposes data.\n")
         r = self.decide("COSTLY", "--question", "q", "--choice", "c", "--why", "w")
@@ -2182,7 +2182,7 @@ class Costly(Base):
         # A COSTLY choice that touches nothing of the critical list goes through.
         spec = (self.d / "spec.md").read_text()
         (self.d / "spec.md").write_text("# Spec\n\n## 1 Assumptions and open decisions\n- D-1: Which field name? Options: (a) total (b) sum. "
-                                        "Recommended: a, because the client reads it. COSTLY: CONTRACT: other code depends on it.\n")
+                                        "Recommended: a, because the client reads it. Critical: NO. COSTLY: CONTRACT: other code depends on it.\n")
         self.assertEqual(self.decide("GATE-SPEC", "--question", "D-1: Which field name?", "--choice", "(a)", "--why", "w",
                                      "--from", "spec.md §1").returncode, 0)
         (self.d / "spec.md").write_text(spec)
@@ -2191,7 +2191,7 @@ class Costly(Base):
             "# Spec: T-001\n\n## 1 Assumptions and open decisions\n"
             "- Assumption: admins only export — instead of every member — if wrong: AC-3 and the role check change. "
             "(COSTLY ACCESS, taken without words)\n"
-            "- D-1: Which label? Options: (a) Save (b) Store. Recommended: a, because the screen says Save.\n")
+            "- D-1: Which label? Options: (a) Save (b) Store. Recommended: a, because the screen says Save. Critical: NO.\n")
         self.assertEqual(self.decide("GATE-SPEC", "--question", "D-1: Which label?", "--choice", "(a)", "--why", "w",
                                      "--from", "spec.md §1").returncode, 0)
         self.assertEqual(len(self.json()["decisions"]), 2)
@@ -2200,7 +2200,7 @@ class Costly(Base):
         self.init("--autopilot")
         (self.d / "plan.md").write_text(
             "# Plan: T-001\n\n## 1 Assumptions and open decisions\n"
-            "- D-1: Which label? Options: (a) Save (b) Store. Recommended: a, because the screen says Save.\n"
+            "- D-1: Which label? Options: (a) Save (b) Store. Recommended: a, because the screen says Save. Critical: NO.\n"
             "- D-3: Drop the old column? Options: (a) keep (b) drop. Recommended: a, because a reader may remain. "
             "COSTLY: DATA: a drop cannot be undone and no source says who reads it.\n")
         r = self.decide("GATE-PLAN", "--question", "D-1: Which label?", "--choice", "(a)", "--why", "w", "--from", "plan.md")
@@ -2215,7 +2215,7 @@ class Costly(Base):
             "## 6 Questions for Jorge\n"
             "- Q-1: Delete old rows on migrate? Options: (a) keep (b) delete. Recommended: a, because safe. "
             "COSTLY: DATA: rows are stored\n"
-            "- Q-2: Which label? Options: (a) Save (b) Store. Recommended: a, because the screen says Save.\n")
+            "- Q-2: Which label? Options: (a) Save (b) Store. Recommended: a, because the screen says Save. Critical: NO.\n")
         r = self.decide("GATE-CLARIFY", "--question", "Q-1: Delete old rows on migrate?", "--choice", "(a) keep",
                         "--why", "safe", "--from", "task.md")
         self.assertEqual((r.returncode, "Q-1 in task.md is marked COSTLY" in r.stderr), (1, True), r.stderr)

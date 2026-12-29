@@ -1115,6 +1115,10 @@ class TaskForm(StubBase):
         self.assertEqual(r.returncode, code, r.stdout + r.stderr)
         return r.stdout.strip()
 
+    def test_the_reviewers_of_a_merged_pr_are_still_read(self):
+        self.seed([{"url": self.URL, "main": True, "state": "MERGED", "number": 7}])
+        self.assertNotIn("open PR", self.task("reviewers", "--pr", self.URL))
+
     def test_a_watch_of_the_task_ends_green_and_records_it(self):
         self.assertEqual(self.task("watch", "--poll", "0.05", "--max", "5", "--settle", "0"),
                          f"GREEN: {self.URL}; ignored red checks: web")
