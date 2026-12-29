@@ -43,7 +43,7 @@ Only blocks-start orders the work. See `skills/triage-rubric/SKILL.md` §5.
 
 ## Concurrency
 
-Children start together, up to `limits.max_parallel_children` at once (default 2), unless a blocks-start edge orders them. Each child runs up to `limits.max_parallel_builders` builders, so one machine runs up to children × builders at once; `limits.heavy_slots` still caps heavy runs machine-wide.
+Children start together, up to `limits.max_parallel_children` at once (default 2), unless a blocks-start edge orders them. Each child runs up to `limits.max_parallel_builders` builders, so one machine runs up to children × builders at once; `limits.heavy_slots` and `limits.check_slots` still cap heavy runs and checks machine-wide.
 
 ## When a child stops
 

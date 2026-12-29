@@ -20,29 +20,34 @@ Nothing else is reused: no build, target, install or script. A run that failed, 
 reused, nor is a pass that is older than such a failure. So after a shell that died, run the same command again.
 --again always starts a new run: for a flake check or a timing comparison.
 
---heavy takes one of a few machine-wide slots before it starts (default CPUs / 4, at
-least 1; limits.heavy_slots, env TEMPO_HEAVY_SLOTS or --slots). Use it for whole suites, platform targets
-and app builds: too many at once run slower than a queue. The wait happens inside the
-worker and is reported as WAITED. Scoped runs (one package, a few test files) do not
-take a slot, and never wait for load.
+Admission. A run is heavy, a check, or neither, and waits only when it is heavy or a check. Each kind has its
+own machine-wide slots:
+  heavy   whole suites, platform targets and builds: default CPUs / 4, at least 1 (limits.heavy_slots, env
+          TEMPO_HEAVY_SLOTS or --slots)
+  check   typecheck, lint and analyze: default CPUs / 4 or one per 12 GB of memory, the lower, at least 1
+          (limits.check_slots, env TEMPO_CHECK_SLOTS)
+The wait happens inside the worker and is reported as WAITED. Scoped test runs (one package, a few test files) take
+no slot and never wait.
 
 --lock NAME holds a machine-wide lock of that name for the whole run, so runs that write one shared
 place (QA's Playwright install in <git.worktree_root>/.qa-tools) take turns instead of corrupting it.
 The wait is reported as WAITED, like a slot's.
 
-Load. Holding its slot, a heavy run also waits while the machine is busy: the 1-minute load
-average per CPU above limits.heavy_max_load (default 1.5; 0 turns it off), or free memory
-under limits.heavy_min_free_mb (default 0, off). It starts as soon as the machine has room,
-and after limits.heavy_load_wait_minutes (default 20) it starts anyway: a busy machine delays
-a run, never blocks it. Env TEMPO_HEAVY_MAX_LOAD, TEMPO_HEAVY_MIN_FREE_MB and
-TEMPO_HEAVY_LOAD_WAIT_MINUTES override the config. Windows has no load average: there only the memory
-check (GlobalMemoryStatusEx) holds a heavy run.
+Load. Before it takes its slot, a heavy run or a check also waits while the machine is busy: the 1-minute load
+average per CPU above limits.heavy_max_load (default 1.5; 0 turns it off), or free memory under
+limits.heavy_min_free_mb (default 0, off). One waiter passes at a time (the lease `admit`), and one that had to wait
+keeps the next back for the first SETTLE seconds of its command, so the load can catch up. After
+limits.heavy_load_wait_minutes (default 20) with a free slot it starts anyway: a busy machine delays a run, never
+blocks it. Env TEMPO_HEAVY_MAX_LOAD, TEMPO_HEAVY_MIN_FREE_MB and TEMPO_HEAVY_LOAD_WAIT_MINUTES override the config.
+Windows has no load average: there only the memory check (GlobalMemoryStatusEx) holds a run.
 
-With --task and a config that can be read, the script decides for the commands
-the config knows (decide_heavy): the whole test command, a target's whole command, and test-one or a
-target's scoped line with no test file (a whole test folder: `flutter test`, `flutter test test/`, `-j 4`
-alone) always take a slot; test-one with test files only, typecheck and lint never do. For any other command,
-and without --task or a config, the caller's --heavy decides.
+What is what (decide_pool), with or without --task. The command line is read one command at a time, shell scripts
+it runs included. Heavy: the config's whole test command, a target's whole command, commands.build and
+build_scoped, test-one or a target's scoped line with no test file (a whole test folder), and a known build
+command. Check: commands.typecheck and lint (and their scoped lines), and a known typecheck, lint or analyze
+command; a --watch form is neither. test-one with test files only is neither. --heavy makes any other line heavy,
+except a configured typecheck or lint. A wrapper the script cannot read into (`npm run ci`, a script in another
+language) needs --heavy or a config entry. A command run under a slot takes no second one (TEMPO_SLOT).
 
 Leftovers. Every process a run starts carries TEMPO_RUN=<id> (and the task's
 TEMPO_TAG and TEMPO_OWNER, see tempo_procs.py). When the command ends, anything it
@@ -180,29 +185,150 @@ def whole_folder(part, line):
     return bool(m) and not any(names_a_file(a) for a in m.group("tests").split())
 
 
-def decide_heavy(cmd, flag, cfg):
-    """Whether the run takes a heavy slot: yes for the config's whole suites and whole test folders, no for its
-    scoped or cheap commands, else `flag`. Never for tempo_integrate.py and tempo_branches.py: they run their commands
-    through this script or hand them over as arguments, and a slot held around a run that needs one never ends."""
-    if any(os.path.basename(w) in ("tempo_integrate.py", "tempo_branches.py") for w in cmd[:3]):
-        return False
-    every = parts(cmd[0] if len(cmd) == 1 else " ".join(cmd))
+PM = (r"(?:npm|pnpm|yarn|bun)(?: (?:(?:-C|--dir|--prefix|--filter|-F|--cwd|--workspace|workspace) \S+|--filter=\S+|-r|-w|"
+      r"--recursive|--silent|--if-present))*(?: run)?")
+MANY = r"(?:turbo|nx (?:run-many|affected))(?: \S+)*?[ =,]"  # turbo run lint build, nx run-many -t lint,build
+
+
+def tools(*patterns):
+    return re.compile("(?:" + "|".join(patterns) + r")(?=[ ,])")
+
+
+BUILDS = tools(PM + r" build(?::\S+)?", r"(?:next|vite|nx|astro|flutter|cargo|go|swift|dotnet) build", r"webpack|rollup|xcodebuild",
+               r"nx run \S+:build(?::\S+)?", MANY + "build", r"melos (?:run )?build(?::\S+)?", r"make (?:\S*[-_:])?build(?:[-_:]\S*)?",
+               r"mvnw?(?: \S+)*? (?:package|verify|install)", r"gradlew?(?: \S+)*? (?:\S*:)?(?:build|check|assemble\w*|bundle\w*)")
+CHECKS = tools(r"tsc|vue-tsc|tsgo|eslint|knip|mypy|pyright|golangci-lint", r"biome (?:check|lint|ci)", r"python[\d.]* -m (?:mypy|pyright)",
+               PM + r" (?:typecheck|type-check|check-types|lint|tsc|vue-tsc|tsgo|eslint|biome|knip)(?::\S+)?",
+               r"(?:flutter|dart) analyze", r"(?:next|nx) lint", r"cargo (?:clippy|check)", r"go vet",
+               r"nx run \S+:(?:lint|typecheck)(?::\S+)?", MANY + r"(?:lint|typecheck|type-check|check-types)",
+               r"melos (?:run )?(?:analyze|lint|typecheck)(?::\S+)?", r"make (?:\S*[-_:])?(?:lint|typecheck|type-check|analyze|check)(?:[-_:]\S*)?",
+               r"mvnw?(?: \S+)*? (?:compile|test-compile)", r"gradlew?(?: \S+)*? (?:\S*:)?(?:lint\w*|compile\w*)")
+IDLE = re.compile(r" (?:--version|--help|--watch(?:All)?|-w)(?=[ =])")  # nothing to queue for: it does no work, or never ends
+# what comes before the program that runs
+PREFIX = re.compile(r"^(?:(?:if|then|else|elif|do|while|until|!|\{|exec|command|nohup|sudo|time|env|corepack|npx|bunx|--yes|-y|[A-Za-z_]\w*=\S*|"
+                    r"fvm(?: exec)?|pnpm (?:exec|dlx)|yarn (?:exec|dlx)|uv run(?: --\S+)*|poetry run|pipenv run|bundle exec|rbenv exec|"
+                    r"timeout(?: -\S+)* \S+|nice(?: -n \S+| -\S+)?|node(?: -\S+)*|melos exec(?: \S+)*? --) )+")
+
+
+def lines(text):
+    """The words of each logical line of a shell text, operators as words of their own, comments left out."""
+    text = text.replace("\\\n", " ")
+    if tempo_os.WINDOWS:
+        text = text.replace("\\", "/")  # C:\x\tsc.cmd: posix shlex would eat the separators
+    held = ""
+    for line in text.split("\n"):
+        held += line + "\n"
+        lexer = shlex.shlex(held, posix=True, punctuation_chars=";&|()<>")
+        lexer.whitespace_split = True
+        try:
+            words = list(lexer)
+        except ValueError:  # a quote still open: it ends on a later line
+            continue
+        held = ""
+        yield words
+
+
+def commands(text, folder=None, depth=0):
+    """Each command a shell text runs, as `<program> <args>` (a blank inside a word is \\x01): the program's base name,
+    launchers taken off, `cd` and output filters left out, and `bash -c` texts and shell scripts read into (from
+    `folder`; None: no script is read)."""
+    out = []
+    for words in lines(text or ""):
+        one, redirect = [], False
+        for w in [*words, ";"]:
+            if w and set(w) <= set(";&|()<>"):
+                if "<" in w or ">" in w:  # a redirect: neither its number nor its target is an argument
+                    if one and one[-1].isdigit():
+                        one.pop()
+                    redirect = True
+                    continue
+                redirect = False
+                line = PREFIX.sub("", " ".join(x.replace(" ", "\x01").replace("\n", "\x01") or "\x01" for x in one) + " ").split()
+                one = []
+                if not line:
+                    continue
+                program = re.sub(r"(?i)\.(?:cmd|bat|exe|ps1)$", "", re.split(r"[/\\]", line[0])[-1])
+                args = line[1:]
+                script = None
+                if program in ("cd", "pushd"):
+                    if folder is not None and args:
+                        folder = os.path.join(folder, os.path.expanduser(args[-1].replace("\x01", " ")))
+                    continue
+                if program in ("export", "set", "tail", "head", "tee"):
+                    continue
+                if program in ("sh", "bash", "zsh"):
+                    at = next((i for i, a in enumerate(args) if not a.startswith("-")), None)
+                    if at is not None and any(re.fullmatch(r"-\w*c\w*", a) for a in args[:at]):
+                        if depth < 3:
+                            out += commands(args[at].replace("\x01", " "), folder, depth + 1)
+                        continue
+                    script = args[at] if at is not None else None
+                elif program in ("source", "."):
+                    script = args[0] if args else None
+                elif line[0].endswith(".sh"):
+                    script = line[0]
+                if script and folder is not None and depth < 3:
+                    path = script.replace("\x01", " ")
+                    if tempo_os.WINDOWS:
+                        path = re.sub(r"^/([A-Za-z])/", lambda m: m[1].upper() + ":/", path)
+                    try:
+                        with open(os.path.join(folder, path), encoding="utf-8", errors="replace") as f:
+                            out += commands(f.read(65536), folder, depth + 1)
+                        continue
+                    except OSError:
+                        pass
+                out.append(" ".join([program, *args]))
+            elif redirect:
+                redirect = False
+            else:
+                one.append(w)
+    return out
+
+
+def fits(command, template):
+    """Whether a command of the line is the config's command `template` (as commands() gives it)."""
+    bits = re.split(r"\{[a-z_]+\}", template)
+    return any(b.strip() for b in bits) and bool(re.fullmatch(".+".join(map(re.escape, bits)), command))
+
+
+def kind_of(command):
+    """"heavy" for a known build, "check" for a known typecheck, lint or analyze, else None."""
+    for kind, known in (("heavy", BUILDS), ("check", CHECKS)):
+        m = known.match(command + " ")
+        if m and not m.group().endswith(":watch") and not IDLE.search(command + " ", m.end()):
+            return kind
+    return None
+
+
+def decide_pool(cmd, flag, cfg, where=None):
+    """The slots the run queues for: "heavy", "check" or None (see "What is what" above). None too for
+    tempo_integrate.py and tempo_branches.py, which run their commands through this script or hand them over as
+    arguments; a fold's --check runs directly, so it queues as a check."""
+    line = cmd[0] if len(cmd) == 1 else shlex.join(cmd)
+    seen = commands(line, where or os.getcwd())
+    for words in (x.split() for x in seen):
+        script = next((os.path.basename(w) for w in words[:3] if os.path.basename(w) in ("tempo_integrate.py", "tempo_branches.py")), None)
+        if script:
+            return "check" if script == "tempo_branches.py" and "--check" in words else None
+    every = parts(line)
     part = every[-1]
-    c = cfg.get("commands") or {}
+    c, targets = cfg.get("commands") or {}, cfg.get("targets") or []
+    checks = [t for t in (commands(c.get(k)) for k in ("typecheck", "lint", "typecheck_scoped", "lint_scoped")) if t]
     # any part: a whole suite chained in front of a lint still needs its slot
-    if set(every) & {last_part(x) for x in [c.get("test")] + [t.get("command") for t in cfg.get("targets") or []] if x}:
-        return True
+    wholes = [t[-1] for t in (commands(x) for x in [c.get("test"), c.get("build"), c.get("build_scoped")] + [t.get("command") for t in targets]) if t]
+    wholes = [w for w in wholes if w not in [t[-1] for t in checks]]
+    scoped = [x for x in [c.get("test_one"), c.get("test_local")] + [t.get("scoped_command") for t in targets] if x]
+    kinds = {kind_of(x) for x in seen}
+    if "heavy" in kinds or any(fits(x, w) for x in seen for w in wholes) or any(whole_folder(p, x) for p in every for x in scoped):
+        return "heavy"
+    configured = any(len(t) == len(seen) and all(map(fits, seen, t)) for t in checks)
     one = re.split(r"(\{[a-z_]+\})", last_part(c.get("test_one")))  # placeholders land on the odd indexes
     rx = "".join((f"(?P<tests>{TESTS})" if x == "{tests}" else r"\S+") if i % 2 else re.escape(x) for i, x in enumerate(one))
     m = "{tests}" in one and re.fullmatch(rx, part)
-    if m and all(names_a_file(a) for a in m.group("tests").split()):  # a folder among them runs all it holds
-        return False
-    if part in {last_part(c[k]) for k in ("typecheck", "lint") if c.get(k)}:
-        return False
-    scoped = [c.get("test_one"), c.get("test_local")] + [t.get("scoped_command") for t in cfg.get("targets") or []]
-    if any(whole_folder(part, x) for x in scoped if x):
-        return True
-    return flag
+    files_only = m and all(names_a_file(a) for a in m.group("tests").split())  # a folder among them runs all it holds
+    if flag and not configured and not files_only:
+        return "heavy"
+    return "check" if configured or "check" in kinds or any(fits(x, t[-1]) for x in seen for t in checks) else None
 
 
 def git_dirs(cwd):
@@ -342,7 +468,7 @@ def stamp(top):
 # what names the terminal, the shell or the Claude session, not the setup a command runs in
 SESSION_ENV = re.compile(r"_|PWD|OLDPWD|SHLVL|AI_AGENT|CLAUDE.*|TEMPO_(?:TAG|OWNER|RUN)|TERM|TERM_(?:PROGRAM|SESSION).*|COLORTERM|LC_TERMINAL.*|COLUMNS|LINES|"
                          r"WINDOWID|STY|WINDOW|(?:TMUX|ITERM|HERDR|HC|KITTY|WEZTERM|GHOSTTY|SSH|XPC|VSCODE)_.*|TMUX|WT_SESSION|STARSHIP_.*|OSC7577_TOKEN|"
-                         r"SECURITYSESSIONID|__CF.*")
+                         r"SECURITYSESSIONID|__CF.*|TEMPO_SLOT")
 
 
 TOOL_DIR = re.compile(r"[\\/](?:node_modules[\\/]\.bin|\.fvm[\\/]flutter_sdk[\\/]bin)[\\/]?$")
@@ -402,23 +528,6 @@ def holder_of(name):
     return (held or {}).get("note") or "another run"
 
 
-def take_slot(slots, label, on_wait=None):
-    """Hold one of `slots` heavy leases; return (the lease, seconds waited, who held it when we started waiting)."""
-    import tempo_state
-    start, holder = time.monotonic(), None
-    while True:
-        for i in range(slots):
-            held = tempo_state.lease(f"heavy:{i}", wait=0, note=note_of(label))
-            if held.__enter__():
-                return held, time.monotonic() - start, holder
-            held.__exit__(None, None, None)
-            if holder is None:
-                holder = holder_of(f"heavy:{i}")
-                if on_wait:
-                    on_wait(holder)
-        time.sleep(2)
-
-
 def take_lock(name, label, on_wait=None):
     """Hold the named lock `name`; return (the lease, who held it when we started waiting)."""
     import tempo_state
@@ -468,15 +577,41 @@ def default_slots(limits=None, env=None):
     return max(1, (os.cpu_count() or 4) // 4)
 
 
+def total_mb():
+    """This machine's memory in MB, or None where it cannot be read."""
+    if tempo_os.WINDOWS:
+        mem = tempo_os.memory()
+        return mem[0] if mem else None
+    try:
+        return os.sysconf("SC_PHYS_PAGES") * os.sysconf("SC_PAGE_SIZE") // 2 ** 20
+    except (OSError, ValueError, AttributeError):
+        return None
+
+
+def check_slots(limits=None, env=None):
+    """Check slots: env TEMPO_CHECK_SLOTS, then limits.check_slots (above 0), then the lower of CPUs / 4 and one per
+    12 GB of memory, at least 1. A typecheck takes several GB."""
+    env = os.environ if env is None else env
+    for v in (env.get("TEMPO_CHECK_SLOTS") or None, (limits or {}).get("check_slots") or None):
+        try:
+            if v is not None and int(v) > 0:
+                return int(v)
+        except (TypeError, ValueError):
+            continue
+    n, mb = (os.cpu_count() or 4) // 4, total_mb()
+    return max(1, n if mb is None else min(n, round(mb / 1024) // 12))
+
+
 ROOM = {"max_load": 1.5, "min_free_mb": 0, "wait_minutes": 20}  # defaults.yaml limits.heavy_*: the same values
 ROOM_KEYS = {"max_load": ("heavy_max_load", "TEMPO_HEAVY_MAX_LOAD"),
              "min_free_mb": ("heavy_min_free_mb", "TEMPO_HEAVY_MIN_FREE_MB"),
              "wait_minutes": ("heavy_load_wait_minutes", "TEMPO_HEAVY_LOAD_WAIT_MINUTES")}
 POLL = 5  # seconds between load checks
+SETTLE = 45  # seconds of a command that had to wait during which no other waiter passes: the 1-minute load lags
 
 
 def room_settings(limits=None, env=None):
-    """When a heavy run waits for the machine: the env first, then the config's limits, then ROOM."""
+    """When a heavy run or a check waits for the machine: the env first, then the config's limits, then ROOM."""
     env = os.environ if env is None else env
     out = dict(ROOM)
     for k, (key, var) in ROOM_KEYS.items():
@@ -523,7 +658,7 @@ def free_mb():
 
 
 def busy(room):
-    """Why the machine has no room for a heavy run now, or None."""
+    """Why the machine has no room for one more run now, or None."""
     if room.get("max_load"):
         load, n = load1(), cpus()
         if load is not None and load / n > room["max_load"]:
@@ -535,26 +670,68 @@ def busy(room):
     return None
 
 
-def wait_for_room(room, on_wait=None, clock=time.monotonic, sleep=time.sleep):
-    """Wait while busy(room), up to room's wait_minutes. Return (seconds waited, the last reason or None, capped)."""
-    start, why = clock(), None
+def take_slot(pool, slots, label, room, on_slot=None, on_room=None, clock=time.monotonic, sleep=time.sleep):
+    """Wait until one of `slots` leases of `pool` is free and the machine has room, holding neither while it waits.
+    One waiter at a time looks at the machine (the lease `admit`), never one whose pool is full, so a check never holds
+    up a heavy run. After room's wait_minutes with a free slot it starts anyway.
+    Return (the slot, the `admit` lease to keep for SETTLE seconds or None, seconds waited for a slot, who held one
+    then, seconds waited for room, why, capped)."""
+    import tempo_state
     cap = room.get("wait_minutes", ROOM["wait_minutes"]) * 60
+    gated = bool(room.get("max_load") or room.get("min_free_mb"))
+    start, blocked, since, holder, why, gate = clock(), 0.0, None, None, None, None
     while True:
-        now = busy(room)
-        if now is None:
-            return clock() - start, why, False
-        why = now
-        if clock() - start >= cap:
-            return clock() - start, why, True
-        if on_wait:
-            on_wait(why)
-        sleep(max(0.0, min(POLL, cap - (clock() - start))))  # never past the cap
+        if since is not None:
+            blocked, since = blocked + clock() - since, None
+        slot = None
+        for i in range(slots):
+            held = tempo_state.lease(f"{pool}:{i}", wait=0, note=note_of(label))
+            if held.__enter__():
+                slot = held
+                break
+            held.__exit__(None, None, None)
+        if slot is None:
+            if gate:
+                release(gate)
+                gate = None
+            if holder is None:
+                holder = holder_of(f"{pool}:0")
+            if on_slot:
+                on_slot(holder)
+            sleep(2)
+            continue
+        now = None
+        if gated:
+            if gate is None:
+                held = tempo_state.lease("admit", wait=0, note=note_of(label))
+                if held.__enter__():
+                    gate = held
+                else:
+                    held.__exit__(None, None, None)
+            try:  # the load check never fails the run
+                now = busy(room) if gate else "another run is starting"
+            except Exception:
+                now = None
+        capped = now is not None and blocked >= cap
+        if now is None or capped:
+            if gate and (capped or not blocked):
+                release(gate)
+                gate = None
+            return slot, gate, clock() - start - blocked, holder, blocked, why, capped
+        release(slot)
+        why, since = now, clock()
+        if on_room:
+            on_room(why)
+        sleep(max(0.0, min(POLL, cap - blocked)))  # never past the cap
 
 
 def worker(run, opts, cmd):
     """Runs in its own session: takes the slot, runs the command, writes result.txt, then exit."""
-    (run / "state").write_text("waiting for a slot" if opts["heavy"] else "running", encoding="utf-8")
-    lock, waited, holder, load_wait, why, capped = None, 0.0, None, 0.0, None, False
+    pool = opts.get("pool") or ("heavy" if opts.get("heavy") else None)
+    if os.environ.get("TEMPO_SLOT"):  # run by a command that holds a slot: waiting for a second one could never end
+        pool = None
+    (run / "state").write_text("waiting for a slot" if pool else "running", encoding="utf-8")
+    lock, gate, waited, holder, load_wait, why, capped = None, None, 0.0, None, 0.0, None, False
     named, named_holder, t0, unheld = None, None, time.monotonic(), None
     import tempo_state  # inside functions: it imports tempo_procs at the top
 
@@ -566,17 +743,13 @@ def worker(run, opts, cmd):
             (run / "state").write_text(f"waiting for lock {opts['lock']}", encoding="utf-8")
             named, named_holder = take_lock(opts["lock"], opts["label"], waits_for(f"lock {opts['lock']}"))
         named_wait = time.monotonic() - t0
-        if opts["heavy"]:
+        if pool:
             (run / "state").write_text("waiting for a slot", encoding="utf-8")
-            lock, waited, holder = take_slot(max(1, opts["slots"]), opts["label"], waits_for("a slot"))
+            lock, gate, waited, holder, load_wait, why, capped = take_slot(
+                pool, max(1, opts["slots"]), opts["label"], opts.get("room") or {"max_load": 0}, waits_for("a slot"),
+                lambda w: (run / "state").write_text(f"waiting for {w}", encoding="utf-8"))
     except tempo_state.StoreError as e:  # no run without the slot or name it needs
         named_wait, unheld = time.monotonic() - t0, f"CANNOT START: {e}"[:300]
-    if lock:
-        try:  # holding the slot, so the runs queued behind it do not all start the moment load drops
-            load_wait, why, capped = wait_for_room(opts.get("room") or {"max_load": 0},
-                                                   lambda w: (run / "state").write_text(f"waiting for {w}", encoding="utf-8"))
-        except Exception:  # the load check never fails the run, nor keeps its slot taken
-            pass
     waited += named_wait
     watched, mark = bool(opts.get("task") and opts.get("clean") and opts.get("top")), ""
     if watched:  # the wait may have been long: the tree the command really starts on counts
@@ -597,7 +770,7 @@ def worker(run, opts, cmd):
                     cannot = unheld
                 else:
                     proc = tempo_os.spawn(args, stdout=out, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL,
-                                          cwd=opts["cwd"])
+                                          cwd=opts["cwd"], env={**os.environ, "TEMPO_SLOT": "1"} if lock else None)
             except OSError as e:  # no such program, or one Windows cannot start: a result, not a dead worker
                 cannot = f"CANNOT START: {args[0]}: {e.strerror or e}"[:300]
             if cannot:
@@ -608,7 +781,13 @@ def worker(run, opts, cmd):
             if proc:
                 (run / "command").write_text(f"{proc.pid} {began} {tempo_os.start_ticks(proc) or ''}".rstrip(), encoding="utf-8")
             try:
-                code = proc.wait(timeout=opts["timeout"]) if proc else code
+                if gate and proc:  # keep the next waiter back while the load of this one builds up
+                    with contextlib.suppress(subprocess.TimeoutExpired):
+                        proc.wait(timeout=min(SETTLE, opts["timeout"] or SETTLE))
+                    release(gate)
+                    gate = None
+                left = opts["timeout"] and max(0, opts["timeout"] - (time.monotonic() - start))
+                code = proc.wait(timeout=left) if proc else code
             except subprocess.TimeoutExpired:
                 tempo_os.kill(proc.pid, group=True)
                 try:
@@ -618,6 +797,8 @@ def worker(run, opts, cmd):
                 out.write(f"\ntempo_run: killed after {opts['timeout']} s\n")
                 code = 124
     finally:
+        if gate:
+            release(gate)
         if lock:
             release(lock)
         if named:
@@ -735,6 +916,9 @@ def twin(task, key, head, repeats):
                 passed = False
             return (run, False) if repeats and passed and not o.get("before") and (run / "steady").exists() else None
         if here:
+            # under a slot, a run not yet started may be queued for the very slot this one's parent holds
+            if os.environ.get("TEMPO_SLOT") and not (run / "command").exists():
+                return None
             with contextlib.suppress(FileNotFoundError):  # not written yet: the command has not started
                 if (run / "stamp").read_text(encoding="utf-8") != stamp(key["top"]):
                     return None
@@ -908,7 +1092,7 @@ def main(argv=None):
         return status(task)
     p = argparse.ArgumentParser(prog="tempo_run.py", description=__doc__,
                                 formatter_class=argparse.RawDescriptionHelpFormatter)
-    p.add_argument("--heavy", action="store_true", help="take a machine-wide slot first")
+    p.add_argument("--heavy", action="store_true", help="queue for a heavy slot")
     p.add_argument("--task", help="the task folder, .tempo/<task-id>")
     p.add_argument("--in", dest="where", help="run the command in this folder (default: the current one)")
     p.add_argument("--slots", type=int, help="heavy slots (default: env TEMPO_HEAVY_SLOTS, limits.heavy_slots, CPUs / 4)")
@@ -933,19 +1117,20 @@ def main(argv=None):
               f"({', '.join(mine)}). A run here tests the checkout's HEAD, not the task's; nothing ran. Add "
               f"--in <the worktree> (--in <the main checkout> to run here on purpose).")
         return 2
-    heavy, steps, limits, env, wt_env, config = a.heavy, [], {}, {}, {}, {}
+    steps, limits, env, wt_env, config = [], {}, {}, {}, {}
     if task:
         try:
             cfg = json.loads(tempo_procs.cfg(Path(task).resolve().parent.parent, "resolve", "--format", "json"))
             config = cfg["config"]
-            heavy = decide_heavy(cmd, a.heavy, config)
             steps = (cfg["config"].get("worktree") or {}).get("before_run") or []
             limits = cfg["config"].get("limits") or {}
             env = cfg["config"].get("env") or {}
             wt_env = {**env, **((cfg["config"].get("worktree") or {}).get("env") or {})}
-        except Exception as e:  # no config, or tempo_config.py cannot run here: the caller's flag decides, as before
+        except Exception as e:  # no config, or tempo_config.py cannot run here
             why = (getattr(e, "stderr", None) or str(e) or type(e).__name__).strip().splitlines() or [type(e).__name__]
             print(f"CONFIG: not resolved, so env, worktree.before_run and limits are skipped: {why[-1][:200]}")
+    pool = decide_pool(cmd, a.heavy, config, where)
+    heavy = pool == "heavy"
     head, tidy = tree(where)
     top, _, common = git_dirs(where) if head else (None, None, None)
     line = cmd[0] if len(cmd) == 1 else shlex.join(cmd)
@@ -961,7 +1146,7 @@ def main(argv=None):
             ended = time.strftime("%Y-%m-%d %H:%M", time.localtime((found[0] / "result.txt").stat().st_mtime))
             print(f"REUSED: {found[0].as_posix()}  ENDED: {ended}")
             return wait(found[0], a.max)
-    a.slots = a.slots or default_slots(limits)
+    slots = check_slots(limits) if pool == "check" else a.slots or default_slots(limits)
     # a hung run ends on its own; the default clears a whole suite or package folder several times over under load
     a.timeout = a.timeout or DEFAULT_TIMEOUT
     label = a.label or " ".join(cmd)[:80]
@@ -974,7 +1159,7 @@ def main(argv=None):
     if steps:
         head, tidy = tree(where)
     lock = re.sub(r"[^A-Za-z0-9_.-]+", "-", a.lock).strip("-.") if a.lock else None
-    opts = {"label": label, "log": log.as_posix(), "heavy": heavy, "lock": lock, "slots": a.slots, "tail": a.tail,
+    opts = {"label": label, "log": log.as_posix(), "heavy": heavy, "pool": pool, "lock": lock, "slots": slots, "tail": a.tail,
             "timeout": a.timeout, "room": room_settings(limits), "cmd": with_env(cmd, env, tool_dirs(where, top)),
             "cwd": where, "started": time.time(), "task": os.path.abspath(task) if task else None, "head": head,
             "clean": tidy, "top": top, "before": before, "key": key}
@@ -986,7 +1171,7 @@ def main(argv=None):
             tempo_procs.register(task, owner)
         except tempo_state.StoreError:  # the run is wanted all the same, as when its event cannot be added
             pass
-        tempo_procs.event(task, ev="run", id=run.name, dir=str(run), label=label, heavy=heavy)
+        tempo_procs.event(task, ev="run", id=run.name, dir=str(run), label=label, heavy=heavy, pool=pool)
     env = tempo_procs.task_env(task, owner, run=run.name)
     w = tempo_os.spawn([sys.executable, os.path.abspath(__file__), "--worker", str(run)],
                        stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, env=env,

@@ -9,6 +9,7 @@ import importlib.util
 import io
 import json
 import os
+import shlex
 import shutil
 import subprocess
 import sys
@@ -28,6 +29,8 @@ from session_owner import register  # noqa: E402
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import state_seed  # noqa: E402
 import tempo_state  # noqa: E402
+
+os.environ.pop("TEMPO_SLOT", None)  # set when these tests run under a heavy run: the runs they start would take no slot
 
 # The command strings of pod1um's .tempo/config.yaml, as `tempo_config.py resolve` prints them.
 POD = {"commands": {"test": "cd flutter-client && melos run test",
@@ -78,7 +81,8 @@ class NotRecorded(Base):
 
 class Heavy(Base):
     def test_the_config_decides_the_slot_for_the_commands_it_knows(self):
-        always, never, flag = (True, True), (False, False), (False, True)  # the result without and with --heavy
+        always, never, flag = ("heavy", "heavy"), (None, None), (None, "heavy")  # the result without and with --heavy
+        check = ("check", "check")
         for cfg, cmd, want in (
                 (POD, "cd flutter-client && melos run test", always),
                 (POD, 'export FVM_HOME="/x y"; cd flutter-client && melos run test', always),
@@ -104,23 +108,65 @@ class Heavy(Base):
                 (POD, f"{APP} && flutter test -j 4 test/a_test.dart", flag),  # a file behind an option
                 (POD, f"{APP} && flutter test test/a_test.dart:12", never),
                 (POD, f"{APP} && flutter testx", flag),
-                (POD, POD["commands"]["lint"], never),
-                (POD, POD["commands"]["build"], flag),
-                (POD, f"{APP} && flutter build web", flag),
+                (POD, POD["commands"]["lint"], check),
+                (POD, POD["commands"]["build"], always),
+                (POD, f"{APP} && flutter build web", always),
                 (NPM, "npm test", always),
                 (NPM, 'export CI="1"; npm test', always),
                 (NPM, "npx jest a.test.ts", flag),
-                (NPM, "npm run lint", never),
+                (NPM, "npm run lint", check),
                 ({}, "npm test", flag)):
-            got = tuple(tempo_run.decide_heavy([cmd], f, cfg) for f in (False, True))
+            got = tuple(tempo_run.decide_pool([cmd], f, cfg) for f in (False, True))
             self.assertEqual(got, want, cmd)
-        self.assertIs(tempo_run.decide_heavy(["python3", "/x/tempo_integrate.py", "d", "--extra", "cd a && npm test"], True, NPM), False)
-        self.assertIs(tempo_run.decide_heavy(["npm", "test"], False, NPM), True)  # an argument list, not a shell line
-        self.assertIs(tempo_run.decide_heavy(["flutter", "test", "-j", "4"], False, POD), True)
+        self.assertIsNone(tempo_run.decide_pool(["python3", "/x/tempo_integrate.py", "d", "--extra", "cd a && npm test"], True, NPM))
+        self.assertEqual(tempo_run.decide_pool(["npm", "test"], False, NPM), "heavy")  # an argument list, not a shell line
+        self.assertEqual(tempo_run.decide_pool(["flutter", "test", "-j", "4"], False, POD), "heavy")
         local = {"commands": {"test_one": "pytest {tests}", "test_local": "pytest -m 'not ci' {tests}"}}
-        self.assertEqual([tempo_run.decide_heavy([c], False, local) for c in (
+        self.assertEqual([tempo_run.decide_pool([c], False, local) for c in (
             "pytest", "pytest tests/", "pytest tests/test_a.py::test_b", "pytest -m 'not ci'", "pytest -m 'not ci' tests/test_a.py")],
-            [True, True, False, True, False])
+            ["heavy", "heavy", None, "heavy", None])
+
+    def test_typecheck_lint_and_build_queue_without_a_config(self):
+        for cmd in ("tsc --noEmit", "cd web && npx tsc -b", "node --max-old-space-size=6144 node_modules/.bin/tsc -p .",
+                    "pnpm typecheck", "pnpm --filter web typecheck:server", "pnpm -r lint", "yarn workspace web lint:ci",
+                    "CI=1 timeout 600 corepack pnpm lint", "npm test; npm run lint", "flutter analyze", "fvm dart analyze lib",
+                    "melos run analyze", "melos exec -- flutter analyze", "make lint", "turbo run lint test", "cargo clippy",
+                    "bash -c 'tsc -b'", "true | eslint .", "echo a\nknip", "node_modules/.bin/tsc.cmd"):
+            self.assertEqual(tempo_run.decide_pool([cmd], False, {}), "check", cmd)
+        for cmd in ("npm run build", "next build", "flutter build apk", "gradle build", "./gradlew assembleDebug", "mvn -q verify",
+                    "cargo build", "make build", "nx run web:build", "turbo run lint build", "tsc -b && npm run build:prod"):
+            self.assertEqual(tempo_run.decide_pool([cmd], False, {}), "heavy", cmd)
+        for cmd in ("grep -rn eslint src", 'grep -E "eslint|tsc" x', "flutter test test/lint_test.dart", "git commit -m 'run tsc && lint'",
+                    "echo ok # && tsc", "tsc --version", "tsc --watch", "vite build -w", "npm run build:watch", "npm install eslint",
+                    "cat tsc.txt > eslint", "pnpm -w install"):
+            self.assertIsNone(tempo_run.decide_pool([cmd], False, {}), cmd)
+
+    def test_a_shell_script_is_read(self):
+        (self.tmp / "app").mkdir()
+        (self.tmp / "app" / "check.sh").write_text("#!/bin/sh\nset -e\n# eslint comes later\nvitest run a.test.ts\ntsc --noEmit 2>&1 | tail\n")
+        (self.tmp / "suite.sh").write_text("npm test\nnpm run lint\n")
+        (self.tmp / "self.sh").write_text("sh self.sh\n")
+        pool = lambda cmd, cfg=NPM: tempo_run.decide_pool([cmd], False, cfg, str(self.tmp))
+        self.assertEqual([pool(c, {}) for c in ("sh app/check.sh", "bash -e app/check.sh", "cd app && ./check.sh", "source app/check.sh")], ["check"] * 4)
+        self.assertEqual([pool("sh suite.sh"), pool("sh self.sh"), pool("sh missing.sh")], ["heavy", None, None])
+
+    def test_which_config_command_wins(self):
+        cfg = {"commands": {"test_one": "pytest {tests}", "typecheck": "make types", "lint_scoped": "cd {package} && ./lint.sh",
+                            "build": "cd {package} && npm run build", "build_scoped": "cd {package} && npm run build"}}
+        pool = lambda cmd, flag=True: tempo_run.decide_pool([cmd], flag, cfg, str(self.tmp))
+        self.assertEqual([pool("make types"), pool("cd a && ./lint.sh"), pool("cd a && npm run build", False)], ["check", "check", "heavy"])
+        self.assertEqual([pool("./big && make types"), pool("pytest a_test.py"), pool("pytest a_test.py && make types")], ["heavy", None, "heavy"])
+        self.assertEqual(pool("pytest a_test.py && make types", False), "check")
+        self.assertEqual(tempo_run.decide_pool(["python3", "/x/tempo_branches.py", "fold", "d", "--check", "tsc"], False, {}), "check")
+        self.assertIsNone(tempo_run.decide_pool(["python3 /x/tempo_branches.py fold d"], True, {}))
+
+    def test_check_slots_count_memory(self):
+        with mock.patch.object(tempo_run.os, "cpu_count", return_value=12):
+            for mb, want in ((16384, 1), (36864, 3), (131072, 3), (4096, 1), (None, 3)):
+                with mock.patch.object(tempo_run, "total_mb", return_value=mb):
+                    self.assertEqual(tempo_run.check_slots(env={}), want, mb)
+        self.assertEqual(tempo_run.check_slots({"check_slots": 5}, {}), 5)
+        self.assertEqual(tempo_run.check_slots({"check_slots": 5}, {"TEMPO_CHECK_SLOTS": "2"}), 2)
 
 class BeforeRun(Base):
     def repo(self):
@@ -277,6 +323,57 @@ class Leases(Base):
     def waiting(self, holder):
         self.until(lambda: any(s.startswith("waiting for a slot: " + holder) for s in self.states()))
 
+    def tool(self, name):
+        """A stand-in for a checker: `<name> UP GO` touches UP and stays until GO is there."""
+        (self.tmp / "bin").mkdir(exist_ok=True)
+        (self.tmp / "bin" / name).write_text('#!/bin/sh\ntouch "$1"\nwhile [ ! -e "$2" ]; do sleep 0.1; done\n')
+        (self.tmp / "bin" / name).chmod(0o755)
+        return str(self.tmp / "bin")
+
+    @unittest.skipIf(sys.platform == "win32", "PATH is split differently there")
+    def test_checks_queue_in_a_pool_of_their_own(self):
+        path = self.tool("eslint") + os.pathsep + os.environ["PATH"]
+
+        def check(label):
+            out = tempfile.TemporaryFile("w+", dir=self.tmp)
+            proc = subprocess.Popen([sys.executable, str(SCRIPTS / "tempo_run.py"), "--label", label, "--max", "0", "--",
+                                     f"eslint {self.tmp}/up-{label} {self.tmp}/go-{label}"], cwd=self.tmp, stdout=out, stderr=out,
+                                    env={**self.env, "PATH": path, "TEMPO_CHECK_SLOTS": "1"}, stdin=subprocess.DEVNULL)
+            self.addCleanup(lambda: (proc.poll() is None and proc.kill(), proc.wait(), out.close()))
+            return proc
+
+        first = check("a")
+        self.until((self.tmp / "up-a").exists)
+        second = check("b")
+        self.waiting("a")
+        self.assertFalse((self.tmp / "up-b").exists())
+        heavy, said = self.start("suite", "echo ran")  # a full check pool holds no heavy run up
+        self.assertEqual(heavy.wait(timeout=60), 0, said())
+        (self.tmp / "go-a").touch()
+        self.until((self.tmp / "up-b").exists)
+        (self.tmp / "go-b").touch()
+        self.assertEqual([first.wait(timeout=60), second.wait(timeout=60)], [0, 0])
+
+    def test_a_run_started_under_a_slot_takes_none(self):
+        inner = shlex.join([sys.executable, str(SCRIPTS / "tempo_run.py"), "--heavy", "--slots", "1", "--max", "0", "--",
+                            f"touch {self.tmp}/inner"])
+        run, said = self.start("outer", inner)
+        self.assertEqual(run.wait(timeout=60), 0, said())
+        self.assertTrue((self.tmp / "inner").exists())
+
+    def test_under_a_slot_a_run_still_queued_is_not_joined(self):
+        d = self.task()
+        run = self.tmp / "tempo-run-queued"
+        run.mkdir()
+        key = {"line": "x", "top": str(self.tmp)}
+        (run / "opts.json").write_text(json.dumps({"head": "abc", "clean": True, "key": key, "pid": os.getpid()}))
+        tempo_state.add_event(d, ev="run", dir=str(run))
+        self.assertEqual(tempo_run.twin(d, key, "abc", "commit"), (run, True))
+        with mock.patch.dict(os.environ, {"TEMPO_SLOT": "1"}):
+            self.assertIsNone(tempo_run.twin(d, key, "abc", "commit"))
+            (run / "command").write_text("1 0")
+            self.assertEqual(tempo_run.twin(d, key, "abc", "commit"), (run, True))
+
     def test_a_checkout_with_a_cache_has_its_own_slots(self):
         copies = {}
         for name in ("installed", "checkout"):
@@ -349,54 +446,105 @@ class Killed(Base):
 
 
 class Load(Base):
-    """A heavy run holding its slot waits while the machine is busy, up to a cap; scoped runs and a check set to 0 never wait."""
+    """A heavy run or a check waits for room before it takes its slot, up to a cap."""
 
     class Clock:
-        def __init__(self):
-            self.t = 0.0
+        def __init__(self, at=()):
+            self.t, self.at = 0.0, list(at)  # at: (time, what happens then)
 
         def now(self):
             return self.t
 
         def sleep(self, s):
             self.t += s
+            while self.at and self.at[0][0] <= self.t:
+                self.at.pop(0)[1]()
 
-    def wait(self, loads, room, free=None):
-        c, seen = self.Clock(), []
+    def setUp(self):
+        super().setUp()
+        env = mock.patch.dict(os.environ, {"TEMPO_CACHE": self.env["TEMPO_CACHE"], "TEMPO_OWNER": "0",
+                                           "TEMPO_LOCK_DIR": str(self.tmp / "locks")})
+        env.start()
+        self.addCleanup(env.stop)
+
+    def hold(self, name):
+        held = tempo_state.lease(name, wait=0)
+        self.assertTrue(held.__enter__(), name)
+        return lambda: held.__exit__(None, None, None)
+
+    def wait(self, loads, room, free=None, pool="heavy", at=()):
+        """take_slot on a faked machine and clock: (what it returned, the state lines, was a slot held while waiting)."""
+        c, seen, held = self.Clock(at), [], []
+
+        def on_room(why):
+            seen.append(why)
+            held.append(bool(tempo_state.leased(f"{pool}:0")))
         with mock.patch.object(tempo_run, "load1", side_effect=list(loads) + [loads[-1]] * 10000), \
                 mock.patch.object(tempo_run, "cpus", return_value=10), \
                 mock.patch.object(tempo_run, "free_mb", return_value=free):
-            out = tempo_run.wait_for_room(room, seen.append, clock=c.now, sleep=c.sleep)
-        return out, seen
+            slot, gate, waited, _, load_wait, why, capped = tempo_run.take_slot(pool, 1, "x", room, None, on_room, c.now, c.sleep)
+        kept = bool(gate)
+        for lease in (slot, gate):
+            lease and tempo_run.release(lease)
+        return (waited, load_wait, why, capped, kept), seen, any(held)
 
-    def test_it_waits_while_load_is_high_and_starts_when_it_drops(self):
-        (secs, why, capped), seen = self.wait([20.0, 16.0, 9.0], {"max_load": 1.5, "wait_minutes": 20})
-        self.assertEqual((secs, why, capped), (2 * tempo_run.POLL, "load 16.0 / 10 CPUs", False))
+    def test_it_waits_without_a_slot_and_starts_when_the_load_drops(self):
+        out, seen, held = self.wait([20.0, 16.0, 9.0], {"max_load": 1.5, "wait_minutes": 20})
+        self.assertEqual(out, (0, 2 * tempo_run.POLL, "load 16.0 / 10 CPUs", False, True))  # waited: it keeps `admit`
         self.assertEqual(seen, ["load 20.0 / 10 CPUs", "load 16.0 / 10 CPUs"])  # the STATE line while it waits
+        self.assertFalse(held)
+        self.assertEqual(self.wait([1.0], {"max_load": 1.5})[0], (0, 0, None, False, False))
 
     def test_memory_holds_it_too_and_zero_turns_each_check_off(self):
-        (_, why, capped), _ = self.wait([1.0], {"max_load": 1.5, "min_free_mb": 2048, "wait_minutes": 1}, free=900)
-        self.assertEqual((why, capped), ("memory 900 MB free, under 2048", True))
+        out, _, _ = self.wait([1.0], {"max_load": 1.5, "min_free_mb": 2048, "wait_minutes": 1}, free=900)
+        self.assertEqual(out, (0, 60, "memory 900 MB free, under 2048", True, False))
         for room in ({"max_load": 0, "min_free_mb": 0, "wait_minutes": 20}, {"max_load": 0}):
-            self.assertEqual(self.wait([99.0], room, free=1), ((0, None, False), []))
+            done = self.hold("admit")  # nothing to look at: no turn to wait for
+            self.assertEqual(self.wait([99.0], room, free=1)[:2], ((0, 0, None, False, False), []))
+            done()
         with mock.patch.object(tempo_run, "load1", return_value=None):  # Windows: no load average, slots only
             self.assertIsNone(tempo_run.busy({"max_load": 0.1}))
 
-    def worker(self, heavy, room, loads):
-        d = self.tmp / "repo" / ".tempo" / "T-001"
-        d.exists() or self.task()
-        run = self.tmp / f"tempo-run-{len(list(self.tmp.glob('tempo-run-*')))}"
+    def test_one_waiter_passes_at_a_time_and_the_cap_still_holds(self):
+        done = self.hold("admit")
+        out, seen, _ = self.wait([1.0], {"max_load": 1.5, "wait_minutes": 20}, pool="check", at=[(10, done)])
+        self.assertEqual((out[1], seen[0], len(seen)), (10, "another run is starting", 2))
+        done = self.hold("admit")  # kept: a lease nothing refers to is given back
+        self.assertEqual(self.wait([99.0], {"max_load": 1.5, "wait_minutes": 1})[0][1:4], (60, "another run is starting", True))
+        done()
+
+    def test_a_full_pool_stops_the_cap_clock_and_never_keeps_the_gate(self):
+        gates, taken = [], []
+        fill = lambda: taken.append(self.hold("heavy:0"))
+        look = lambda: gates.append(bool(tempo_state.leased("admit")))
+        out, _, _ = self.wait([99.0], {"max_load": 1.5, "wait_minutes": 1}, at=[(30, fill), (40, look), (500, lambda: taken[0]())])
+        self.assertEqual(gates, [False])
+        self.assertEqual((out[1], out[3]), (60, True))  # 30 s before the pool filled, 30 s after
+        self.assertGreater(out[0], 400)
+
+    def test_admit_and_check_leases_are_machine_wide(self):
+        for name in ("admit", "check:0"):
+            done = self.hold(name)
+            self.assertTrue(tempo_state.leased(name))
+            done()
+        self.assertTrue((self.tmp / "locks" / "tempo.db").is_file())
+
+    def test_a_run_that_waited_keeps_the_next_back_while_it_starts(self):
+        d, run = self.task(), self.tmp / "tempo-run-made"
         run.mkdir()
-        opts = {"label": "suite", "log": str(run / "out.log"), "heavy": heavy, "slots": 1, "tail": 5, "timeout": None,
-                "cmd": ["true"], "cwd": str(self.tmp), "started": 0, "task": str(d), "room": room}
-        with mock.patch.dict(os.environ, {"TEMPO_CACHE": self.env["TEMPO_CACHE"], "TEMPO_OWNER": "0"}), \
-                mock.patch.dict(os.environ, {"TEMPO_LOCK_DIR": str(self.tmp / "locks")}), \
-                mock.patch.object(tempo_run, "POLL", 1.1), \
+        look = shlex.join([sys.executable, "-c", f"import sys; sys.path.insert(0, {str(SCRIPTS)!r}); import tempo_state; "
+                           "print('gate', bool(tempo_state.leased('admit')), bool(tempo_state.leased('heavy:0')))"])
+        opts = {"label": "suite", "log": str(run / "out.log"), "heavy": True, "pool": "heavy", "slots": 1, "tail": 5,
+                "timeout": None, "cmd": [f"{look}; sleep 6; {look}"], "cwd": str(self.tmp), "started": 0, "task": str(d),
+                "room": {"max_load": 1.5}}
+        with mock.patch.object(tempo_run, "POLL", 1.1), mock.patch.object(tempo_run, "SETTLE", 4), \
                 mock.patch.object(tempo_run, "cpus", return_value=10), \
-                mock.patch.object(tempo_run, "load1", side_effect=loads), \
+                mock.patch.object(tempo_run, "load1", side_effect=[20.0] + [1.0] * 100), \
                 mock.patch.object(tempo_run, "reap_leftovers", return_value=([], [])):
             tempo_run.worker(run, opts, opts["cmd"])
-        return (run / "result.txt").read_text(), self.events(d)[-1]
+        out = (run / "result.txt").read_text()
+        self.assertIn("gate True True\ngate False True", out)
+        self.assertIn("WAITED FOR: load 20.0 / 10 CPUs", out)
 
 class Summary(Base):
     def run_in(self, cwd, cmd, *args):
