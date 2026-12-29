@@ -132,7 +132,7 @@ Read by `tempo_campaign.py` from the campaign's repo at `start`, and kept in the
 | `campaign.max_weight` | 6 | the weight the campaign's running nodes, and those waiting for your answer, may hold together |
 | `campaign.lane_weight` | `{S: 1, M: 2, L: 3}` | a node's weight by lane |
 | `campaign.heavy_weight` | 1 | added for a node that needs an emulator, a simulator or live QA |
-| `campaign.lane_hours` | `{S: 0.75, M: 2, L: 4}` | the estimate per node until the fleet ledger has 3 DONE runs of its lane |
+| `campaign.lane_hours` | `{S: 0.75, M: 2, L: 4}` | the middle of the estimated range per node until the fleet ledger has 3 DONE runs of its lane |
 | `campaign.retries` | 1 | automatic retries of a failed node (none for `run ended with no task folder`) |
 | `campaign.max_usd`, `max_hours` | unset | caps on the campaign's USD (a node's headless runs' cost, else the session cost its hc or tmux worker's status line keeps) and wall-clock hours |
 | `campaign.poll_seconds`, `pr_poll_seconds` | 60, 120 | how often the supervisor looks, and how often it reads one node's PRs |

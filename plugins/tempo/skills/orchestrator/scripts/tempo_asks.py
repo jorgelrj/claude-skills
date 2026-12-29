@@ -178,6 +178,8 @@ def critical(file, refused=None):
     pick, asks, context = _recommended(text), _section(text, 1), _section(text, 3)
     if not pick:
         return "NO-RECOMMENDATION", "it recommends nothing"
+    if kind in ("AUDIT", "REPRO-TEST") and re.search(r"\baccept", pick, re.I):
+        return "HIGH", f"it would accept what an {kind} stopped on unseen"
     if not mark and kind in UNMARKED:
         return "NO-RECOMMENDATION", f"kind {kind} without a `Critical:` line"
     everything = "\n".join((asks, context, pick))

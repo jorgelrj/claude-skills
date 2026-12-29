@@ -24,9 +24,10 @@ Usage: tempo_campaign.py <command> ...
   check PLAN.json      validate the plan, compute waves, the critical path and estimates, and write plan.md beside
                        it. Prints WARN:/ERROR: lines, an `EDGE:` line per dependency with the hours it costs, a
                        `COST:` line per kind, then `CHECK: OK <n> nodes, <e> edges, <w> waves, critical path
-                       <A > B> (~<h> h)` and `PLAN: <plan.md>`, or `CHECK: FAILED <k> errors` (exit 1).
+                       <A > B> (~<h> h), estimate <low>-<high> h` and `PLAN: <plan.md>`, or `CHECK: FAILED <k> errors` (exit 1).
   start PLAN.json [--repo DIR]
-                       check again, then start the campaign: refused on errors, on open questions, on an ID already
+                       check again, then start the campaign: refused on errors, on open questions, on a ticket that
+                       is merged already (unless the node's words say `LANDED-OK: <what is left>`), on an ID already
                        live in the registry, or on a node key live in the fleet or in another live campaign. Reads
                        `campaign.*` and `limits.max_parallel_tasks` from the repo's config now (a later config edit
                        reaches the campaign at `resume ID`). --repo overrides the plan's repo. Prints
@@ -41,7 +42,7 @@ Usage: tempo_campaign.py <command> ...
                        one line per campaign (live ones, and those that ended in the last --hours: default 24, 0
                        all); with ID, its line then one line per node in wave order:
                          CAMPAIGN: <ID>  <STATE>  <done>/<total> done  <r> running  <n> need you  w<held>/<max>
-                                   $<usd|->  <h>h  ETA <HH:MM|Ddd DD Mon HH:MM|->  <reason or hold>
+                                   $<usd|->  <h>h  ETA <low>-<high>|-  <reason or hold>
                            <node>  <STATUS>  w<weight>  wave <n>  <key>  $<usd|->  <pr url|->  ci <word|->  <reason>
                        $ is the node's cost: the fleet record's runs when a headless run reported usd, else the sum of
                        the worker's sessions that its status line kept (tempo_usage.py record, hc and tmux too);
@@ -56,6 +57,7 @@ Usage: tempo_campaign.py <command> ...
                        of an ended campaign again.
                        then one line per need, in the order of the body's needs_you:
                            NEED: <kind>  <text>[  question <file>][  PR <url>][  HEAD <sha>]
+                       and one `NOT STARTED:` line per cause that holds ready work (as the watcher's).
                        (HEAD: of a merge, the commit found green; merge no other)
                        --json gives the body the dashboard and the panel read. It reads only the registry (no gh,
                        no fleet call), so it is cheap to poll.
@@ -79,7 +81,9 @@ Usage: tempo_campaign.py <command> ...
                        <STATE> <done>/<total> <reason>` when the campaign's state changes into LIMIT (the
                        reason names the window, its percent and the reset), PAUSED, CAPPED, ORPHANED or its end;
                        `summary: <path>` at the end.
-                       It prints nothing for what needs nobody: a hold on new starts, however long, a node that
+                       `NOT STARTED: <ID> <nodes> ready <n> min: <why>` once per cause, when work that could run waited
+                       over 10 minutes for something that is not the campaign's own work.
+                       It prints nothing for what needs nobody: a shorter hold on new starts, a node that waits for the campaign's own nodes or
                        started, reached CI-WAIT, was SKIPPED or was paused with `fleet pause`, and a campaign RUNNING
                        again. `status <ID>` shows them.
                        It exits when no campaign is live (`CAMPAIGN: <ID> is not live; the watcher ends` with ID),
@@ -108,7 +112,7 @@ Usage: tempo_campaign.py <command> ...
                        printed as `fleet cap <old> -> <new>`, and stops no worker.
   resume ID NODE [-- words]
                        (resume and answer) Sent at once with `tempo_fleet.py resume <key> -- <words>` when the node
-                       keeps its slot and weight (at work, or waiting for your answer, as its fleet record read just
+                       keeps its slot and weight (at work, or waiting for your answer for at most 10 minutes, as its fleet record read just
                        now says), or when a slot is free and its weight fits, whatever the campaign's state. Else it
                        is queued on the node, printed as `queued: ...`, and sent once, when admission lets it (the
                        campaign RUNNING, no hold, room). A second command replaces a queued one; `skip`, `retry` and
@@ -123,7 +127,8 @@ Usage: tempo_campaign.py <command> ...
                        were not: a new run starts with them, or the send failed). No `NOTIFY:` line: it runs fleet
                        with TEMPO_FLEET_NOTIFY_LINE=0.
                        --by session (answer and resume NODE): the words are the campaign session's own pick, not
-                       yours: they reach the worker marked so, and summary.md lists them.
+                       yours: they reach the worker marked so, and summary.md lists them. Refused for a question of
+                       the critical list (tempo_asks.critical).
   answer ID NODE -- <text>
                        `tempo_fleet.py answer <key> -- <text>` for the node's open question, or a new decision for a
                        RUNNING node (as resume NODE -- <text>). Refused as a resume is. Queued like a resume when the node is WAITING, or
@@ -192,7 +197,8 @@ build that is Jorge's to give, so the campaign stops following it there.
 Own workers: a node follows the fleet record it adopted, or while its start runs one created since it started; a node
 whose `fleet start` was refused never had a worker, and no later record under its key is taken as its own.
 Admission: READY nodes start by priority, the critical path first, while the weights held stay within
-`campaign.max_weight` (an oversized node runs alone; a node that waits for your answer keeps its weight and slot, one
+`campaign.max_weight` (an oversized node runs alone; a node that waits for your answer keeps its weight and slot for 10
+minutes, then both are free and your answer waits for a place, before every new start; one
 waiting at an older version's GATE-PR or merge wait, or at CI-WAIT, holds neither), a fleet slot is free (the repo's
 `limits.max_parallel_tasks` counts this repo's workers only, linked worktrees included; the optional machine-wide cap,
 `max_sessions`, also counts other repos' workers and hand-started TEMPO sessions) (a node whose fleet supervisor died,

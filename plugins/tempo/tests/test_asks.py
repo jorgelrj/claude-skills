@@ -304,6 +304,7 @@ class Asks(unittest.TestCase):
             self.assertIsNone(code(1, kind), kind)
         for kind in ("COSTLY", "HARD-TO-UNDO", "ASK", "AUDIT", "REPRO-TEST", "CHILD-STOPPED"):
             self.assertEqual((code(1, kind), code(1, kind, critical="NO"), code(1, kind, critical="DATA")), ("NO-RECOMMENDATION", None, "DATA"), kind)
+        self.assertEqual(code(1, "AUDIT", critical="NO", a="accept the branch as it is"), "HIGH")
         self.assertEqual(code(1, "BEHAVIOUR-CHANGE", refused="no"), "NO-RECOMMENDATION")
         self.assertEqual(code(1, "CI-STUCK", recommend="NIL"), "NO-RECOMMENDATION")
         self.assertEqual((code(1, "GATE-PR"), code(1, "MISSING-SOURCE"), code(1, "NO-REPRO")), ("HIGH", "SOURCE", "SOURCE"))

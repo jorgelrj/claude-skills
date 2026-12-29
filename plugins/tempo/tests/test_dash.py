@@ -1121,7 +1121,7 @@ class PageCampaigns(unittest.TestCase):
         far["campaigns"][0]["eta"] = at + 21 * 3600
         near = campaign_body()
         near["at"] = at
-        near["campaigns"][0]["eta"] = at + 3600
+        near["campaigns"][0].update(eta=at + 3600, eta_low=at + 1800, eta_high=at + 7200)
         out = run_js(js + "\nvar RESULT = JSON.stringify([renderCampaigns(" + json.dumps(limited) + ", []), renderCampaigns("
                      + json.dumps(paused) + ", []), renderCampaigns(" + json.dumps(campaign_body()) + ", []), hhmm("
                      + str(at + 4320) + "), whenAt(" + str(at + 4320) + ", " + str(at) + "), renderCampaigns("
@@ -1133,7 +1133,7 @@ class PageCampaigns(unittest.TestCase):
         self.assertIn("usage 7d 59% · read 22 min ago: unknown now, one node at a time</span>", slow)
         self.assertIn("usage 7d 59% · read 22 min ago: unknown now</span>", free)
         self.assertRegex(far_html, r"ETA (Sun|Mon|Tue|Wed|Thu|Fri|Sat) \d\d [A-Z][a-z]{2} \d\d:\d\d ·")  # 20 h or more ahead
-        self.assertRegex(near_html, r"ETA \d\d:\d\d ·")
+        self.assertRegex(near_html, r"ETA \d\d:\d\d-\d\d:\d\d ·")
         self.assertEqual(when, reset)  # within 20 hours: the time of day only
         self.assertIn('<span class="chip warn"', lim)
         self.assertIn(f"5h window 96% · resets {reset} (in 1h 12m)", lim)

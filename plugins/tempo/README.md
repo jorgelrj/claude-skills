@@ -86,7 +86,7 @@ Details, updates and loading from a checkout: [install.md](docs/install.md).
 
 A task ends when its PR is green and quiet: every check passed and every comment is handled. You review it and merge it. To change it later, run the `/tempo:feature --onto <task-id> <change>` line the final message gives.
 
-Escalations stop it too, on autopilot as well for the ones that need you: a COSTLY decision (a wrong reading that would cost data, access or a cross-repo contract), a bug that will not reproduce, a fix that changes intended behaviour, anything hard to undo, a source it cannot open, a loop past its limit. The full table, and what autopilot changes, is in [flows.md](docs/flows.md#where-you-are-needed).
+Escalations stop it too: a bug that will not reproduce, a fix that changes intended behaviour, anything hard to undo, a source it cannot open, a loop past its limit. With `--auto`, and in a campaign or a batch after your yes, only a short critical list still does: lost data, secrets or money, opened permissions, a HIGH finding shipped, changed scope, a missing source, and a question with no recommendation. The full table, and the list, are in [flows.md](docs/flows.md#where-you-are-needed).
 
 ## Notifications
 
