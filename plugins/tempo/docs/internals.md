@@ -138,7 +138,7 @@ All are Python, standard library only, except `tempo_config.py` (PyYAML, jsonsch
 | `orchestrator/scripts/tempo_notify_install.py` | installs, removes and reports the scheduled `tick` (launchd, systemd, cron or schtasks), and tests `gh` and the ticket tool from the job itself |
 | `orchestrator/scripts/tempo_land.py` | after a merge, with no session: moves the ticket, applies the staged local docs, ends a task an older version left waiting, removes its worktrees and branches; run by `tick` and `/tempo:cleanup` |
 | `orchestrator/scripts/tempo_ticket.py` | the ticket ledger, and which cards the tracker sync may move |
-| `orchestrator/scripts/tempo_asks.py` | the rows behind the waiting list: brings them in line, stores a session's own questions, checks the recorded PRs, and decides whose word a question needs |
+| `orchestrator/scripts/tempo_asks.py` | the rows behind the waiting list: brings them in line, stores a session's own questions and open permission prompts, checks the recorded PRs, and decides whose word a question needs |
 | `orchestrator/scripts/tempo_dash.py` | the dashboard's local, read-only server; serves `dashboard.html`, `/api/tasks` and `/api/prs`; `list`, `prs` and `waiting` (the waiting list) in the terminal |
 | `orchestrator/scripts/tempo_inv.py` | `find` lists a ticket's investigations; `check` says which answers are stale at a run's head. Writes nothing |
 | `orchestrator/scripts/tempo_fleet.py` | the fleet: starts, supervises, answers, resumes and stops worker sessions through hc, tmux or headless `claude -p` ([fleet.md](fleet.md#inside)) |
@@ -156,7 +156,7 @@ All are Python, standard library only, except `tempo_config.py` (PyYAML, jsonsch
 .claude-plugin/plugin.json   manifest (listed in the repo root's marketplace.json)
 commands/                    one file per /tempo: command (docs/commands.md)
 agents/                      one file per agent (above)
-hooks/                       guard_bash.py (the one Bash hook; runs guard_spawn.py and guard_push.py), guard_write.py, check_update.py, reorient.py, hooks.json (docs/safety.md)
+hooks/                       guard_bash.py (the one Bash hook; runs guard_spawn.py and guard_push.py), guard_write.py, check_update.py, reorient.py, prompt_list.py, ask_prompt.py, hooks.json (docs/safety.md)
 hooks/panel/                 the TEMPO panel mod: register.tsx, logic.ts and their tests (docs/dashboard.md)
 types/index.d.ts             the mod API types, named by plugin.json `types`
 skills/                      the skills above, with their scripts, templates and schema

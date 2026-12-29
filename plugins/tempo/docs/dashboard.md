@@ -57,11 +57,12 @@ The page asks `/api/campaigns` with every `/api/tasks` poll. It reads only the c
 
 ## What waits on you
 
-`/tempo:waiting` (or `python3 skills/orchestrator/scripts/tempo_dash.py waiting [--json]`) prints one `WAITS: A-7 ...` line per thing that waits on a person now, over every session, fleet and campaign on this machine: its name, where, for how long, from whom, what, and the command that answers it. Questions and gates come first, PRs to merge last, else the longest wait first. Listed are:
+`/tempo:waiting` (or `python3 skills/orchestrator/scripts/tempo_dash.py waiting [--json]`) prints one `WAITS: A-7 ...` line per thing that waits on a person now, over every session, fleet and campaign on this machine: its name, where, for how long, from whom, what, and the command that answers it. Permission prompts, questions and gates come first, PRs to merge last, else the longest wait first. Listed are:
 
 - open questions and gates, a campaign node's included, and a question that a campaign or fleet session asked by itself (the start of a campaign, a skip, a change of scope);
 - PRs you have to merge: a campaign's, and those of every other finished task. For a stack that GitHub linked it names only the top one, whose merge takes those below it too. A chained PR that could not be linked appears once the one below has merged;
 - PRs that cannot merge (a conflict, a base that moved on, a red check, a changes request, a branch of a stack that lacks the last change of the PR below it), and PRs that are stuck in CI;
+- permission prompts of a session in a TEMPO project that nobody answered for two minutes;
 - workers that are blocked, stalled or lost their supervisor, failed campaign nodes, sessions that ended in the middle of a task, and answers a worker did not take.
 
 Each wait is listed once: by its campaign, else its fleet worker, else its task. A task that ended with something else left (an unmet criterion, say) is under NEEDS YOU in `list`, not here.
@@ -72,6 +73,7 @@ Each wait is listed once: by its campaign, else its fleet worker, else its task.
 - **One alert per item.** It goes to the channels of [Notifications](../README.md#notifications), and its reminders stop when the item is settled. Questions remind after 15, 60 and 240 minutes, PRs to merge after 240. When every try of the alert failed, the next reminder tries again. A need that was settled and comes back more than 30 minutes later is alerted anew.
 - **The full list comes to you** when you write in any session after 30 minutes away from all of them, and after a compaction (the first five, and how many more).
 - **"All merged" is checked.** When you say so and TEMPO knows of an open PR in that repo, the session checks GitHub and tells you which one is still open before it goes on.
+- **A permission prompt is answered in its session.** The line names the session, the folder and the call it asks about, also a subagent's (secrets redacted). When several calls are open at once it names each, joined with `or`. TEMPO never allows or refuses it. Any later look at the list, and each check of the scheduled job, asks Claude Code (`claude agents --json`) whether it is still open, and drops it once you answered or the session ended (a session that Claude Code does not list counts as ended). When Claude Code cannot be asked, the session's transcript decides, and then the line goes only when the call has its result. A prompt you keep typing at is not listed, since Claude Code reports a prompt only after 6 seconds without a key.
 - **Take something off the list** with `tempo_asks.py close A-7 --why "..."`: a PR you leave open, an ended session, or a question a session asked. A task's own question ends with its answer.
 
 With nothing waiting it prints `WAITS: nothing waits on you`. A record that cannot be read is an `UNREADABLE:` line and the command never says "nothing" then; a store that cannot be used ends it with exit 5, old files that wait for their import with exit 4.

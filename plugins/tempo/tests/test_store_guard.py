@@ -270,7 +270,7 @@ class EveryEntrySwitches(unittest.TestCase):
     def test_the_hooks_that_reach_the_store_run_again_at_that_point(self):
         modules = self.modules()
         hooks = [p for p in ENTRIES if p.parent.name == "hooks" and reaches_the_store(p, modules)]
-        self.assertEqual({p.name for p in hooks}, {"guard_push.py", "guard_spawn.py", "guard_write.py", "prompt_list.py", "reorient.py"})
+        self.assertEqual({p.name for p in hooks}, {"ask_prompt.py", "guard_push.py", "guard_spawn.py", "guard_write.py", "prompt_list.py", "reorient.py"})
         for path in hooks:
             with self.subTest(path.name):
                 tree = ast.parse(path.read_text(encoding="utf-8"))

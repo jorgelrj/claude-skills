@@ -62,6 +62,11 @@ The entries from 0.6.0 to 0.43.1 were moved here word for word from the README, 
   - Watcher lines now say whose move it is: `NEEDS JORGE:` or `NEEDS SESSION:` in place of `NEEDS YOU:`. A script decides, by the question's kind, its risk and whether it has a recommendation. A watcher that starts again shows what is still open in an `OPEN:` line.
   - An answer that a worker did not use comes back within two minutes, once.
   - When you say that everything is merged and one pull request is still open, the session checks and corrects that first.
+- **A permission prompt that nobody answered for two minutes is on the waiting list (#350).** Two read-only prompts once held a campaign for an hour each, and nothing said so. The item names the session and the call it asks about, sends one alert and its reminders, and goes once you answered or the session ended. It works in every session of a TEMPO project that `claude agents` lists; fleet workers already report such a prompt as BLOCKED.
+  - A new hook does this, on Claude Code's `permission_prompt` notification. It runs in the background, so a prompt never waits for it, and it never allows or refuses one.
+  - Each prompt has its own two minutes, also when one answer asks for several calls one after another. For a subagent's prompt the item names the subagent's call.
+  - Tried on macOS with a real prompt, not on Windows.
+- **A campaign's memory check works on Windows (#366).** New starts now wait there too while free memory is under `campaign.min_free_pct` (10). Before, no reading was taken and nothing ever held. Swap and load are not read on Windows, so their holds stay off. Not tried on a Windows machine.
 - **The closing message says whether the whole ticket is finished (#365).** Its first line is `Ticket <KEY>: finished` or `Ticket <KEY>: not finished, 2 of 5 left: ...`, from the ticket's ledger (`tempo_ticket.py show --summary`). Without a ledger it says only what the pull request covers. A campaign's `summary.md` says it per ticket.
 - **The database gets one new table, `asks` (#347).** 0.54.0 still opens the store.
 
