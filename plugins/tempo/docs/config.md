@@ -51,7 +51,7 @@ With uv, the script installs PyYAML and jsonschema by itself. Without it, run it
 | `campaign` | How `/tempo:campaign` schedules its nodes: weights, machine holds, retries and caps ([below](#campaign)). |
 | `state` | `db`: where the control state database lies ([below](#state-database)). |
 
-`gates.fast_lane` (true or false) belongs to the next version. `gates.full_bars` is gone: tasks run only affected tests. `check` prints a `NOTE:` line for either, and neither changes anything.
+`gates.fast_lane: true` sends every small, clear request through the [fast lane](flows.md#the-fast-lane); the default is false, and `--fast` or `--no-fast` decides for one request. `gates.full_bars` is gone: tasks run only affected tests. `check` prints a `NOTE:` line for it, and it changes nothing.
 
 ## Fleet
 

@@ -56,6 +56,19 @@ Triage sizes the task from the request; the plan re-sizes an M: more than 8 prod
 - An S lane rises to M on evidence. After Handoff (and after each amend of its orders), when the orders hold more than 3 production files, or change a schema on real data, add a screen or flow design, or add a dependency, the lane becomes M: M's review depth and time estimate. It does not go back for Explore or Spec, so its criteria stay the Work Order's. You get one line, `Lane S → M: <reason>`, kept in `.tempo/<task-id>/lane.md` until Ship copies it into the PR summary. A lane you set yourself (`--quick`, `--lane`) stays, with a note.
 - A task past `limits.split_orders` Work Orders (default 4) or `limits.split_criteria` criteria (default 30) is cut into stacked slices of 1 to 3 orders. Each slice builds and gets a short review; slice n builds while slice n-1 is in review. One QA and one PR at the end.
 
+### The fast lane
+
+For a small, clear request, turned on with `--fast` or for every request with `gates.fast_lane: true` (default false). It is lane S with fewer agents: the session writes the Task Card and the Work Order itself, and scripts do the rest.
+
+| | Agents | Checked by |
+|---|---|---|
+| Feature | a builder and a reviewer | `tempo_criteria.py` runs each criterion's test or command and writes the QA report; a QA agent runs only for a screen |
+| Bug | the reproducer first, then the same two | the same |
+
+- It is for one repo and at most 3 production files and 150 changed lines, with nothing sensitive, no new dependency or screen, no concurrency and no CI file. Anything unclear goes to triage and the normal route.
+- `tempo_lane.py` checks those limits on the real diff after the build, after each fix and before the PR. When one breaks, the task moves to lane M and keeps its commits: it then gets M's full review and QA. So does a bug that cannot be reproduced or whose fix changes behaviour, a confirmed HIGH finding, and a finding that still blocks after one fix.
+- `--quick` and `--lane S` that you type yourself keep the task in lane S. A sensitive change still gets its security review.
+
 ## Where you are needed
 
 Every stop comes with a recommended answer, so "yes" is always enough. A stop is its own message whose first line is `TEMPO WAITING: <task-id> <stage> <file>`; it is asked in a dialog too when the session has one (never in a fleet worker: answer it with `/tempo:fleet answer`). Answer in the session, or later with `/tempo:resume <task-id> <answer>`. While a task waits, its servers and emulators are stopped.

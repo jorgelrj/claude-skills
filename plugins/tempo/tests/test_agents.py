@@ -332,7 +332,7 @@ class ReviewDisciplineTest(unittest.TestCase):
     def test_the_review_audit_is_check_6(self):
         audit = self.read("skills/orchestrator/scripts/tempo_audit.py")
         self.assertIn("(6, check_reviews)", audit)
-        self.assertIn("MISMATCH: <1-6>", audit)
+        self.assertIn("MISMATCH: <1-7>", audit)
         orch = _skill.orchestrator()
         self.assertIn("--accept-audit 6", orch)
         self.assertIn("reviews <dir> --head <that head> --record", orch)

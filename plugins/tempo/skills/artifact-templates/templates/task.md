@@ -1,5 +1,5 @@
 # Task Card: {{task-id}}
-Lane: {{S|M|L}} · Issued by: triage
+Lane: {{S|M|L}} · Issued by: {{triage | orchestrator (fast lane)}}
 
 ## 1 Request
 > {{Jorge's message, verbatim}}

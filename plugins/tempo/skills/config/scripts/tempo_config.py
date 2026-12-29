@@ -2846,13 +2846,11 @@ def ci_gaps(cfg):
 
 
 def setting_notes(cfg):
-    """NOTE: lines of `check`: settings TEMPO no longer reads, and those only a later version reads."""
+    """NOTE: lines of `check`: settings TEMPO no longer reads."""
     out = []
     if (cfg.get("gates") or {}).get("full_bars") is not None:
         out.append("NOTE: gates.full_bars is not used any more: a task runs only the tests its change affects, and /tempo:verify "
                    "runs the whole suite. Remove it when it suits you; a target only CI should run takes run: ci")
-    if (cfg.get("gates") or {}).get("fast_lane"):
-        out.append("NOTE: gates.fast_lane: for the next version of TEMPO; this one does not use it")
     if (cfg.get("limits") or {}).get("merge_wait_minutes") is not None:
         out.append("NOTE: limits.merge_wait_minutes is not used any more: a task ends when its PR is green and quiet, and "
                    "never waits for the merge. Remove it when it suits you")

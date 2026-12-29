@@ -42,6 +42,7 @@ Read this when you want the exact arguments of a command or the flags the task c
 | `--offline` | Skips the base fetch and uses the local base branch as it is. Without it every run first fetches the base and fast-forwards it, or stops and says why. |
 | `--quick` | Runs lane S whatever triage says: one Work Order from the Task Card, build, correctness review (plus security when the change touches auth, input, secrets, money, a dependency, or the task is Critical), QA, PR. |
 | `--lane S\|M\|L` | Runs that lane whatever triage says. |
+| `--fast`, `--no-fast` | On `/tempo:feature` and `/tempo:bug`: turns the [fast lane](flows.md#the-fast-lane) on or off for this request, whatever `gates.fast_lane` says. |
 | `--plan-only` | On `/tempo:feature` and `/tempo:bug`: stop at the plan, as `/tempo:plan` does. Build it later with `/tempo:resume <task-id> build`. |
 | `--base <branch>` | This run builds on `<branch>` instead of `git.base_branch`, and its PR targets it. The run stops when `origin/<branch>` does not exist. When the branch is another open PR's head, it is read as `--needs <branch>`. Not for a workspace task. |
 | `--needs <branch>[,<branch>]` | This run needs the code of those branches, whose PRs may not be merged yet. TEMPO picks the base, follows it when it moves, and links the PRs into one GitHub stack ([flows.md](flows.md)). Not for a workspace task. |

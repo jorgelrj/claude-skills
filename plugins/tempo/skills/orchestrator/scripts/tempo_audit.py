@@ -15,10 +15,11 @@ Read-only: it reads the task state, the task folder and git. The checks:
   5 docs         each Spec §10 item (no Spec: each order's DOCS line) is at the head, staged (a local docs home), or a known
                  risk in pr.md §5
   6 reviews      every lens the task owes ran, and on this head (`tempo_state.py reviews`)
+  7 lane         only for a task in the fast lane: the change keeps that lane's limits at this head (`tempo_lane.py`)
 Checks 1 and 2 also read the folders whose decisions the PR carries: a split task's slices, a child's workspace parent.
 A workspace runs 3 to 6 per --child, with that repo's own docs and order_check settings. What Jorge accepted passes
 (`decide --accept-audit`, `decide --supersede`). Prints `CHECK <n>: PASS|FAIL | <what>` per check, then
-  MISMATCH: <1-6> | <what> | <absolute file>    a result, a decision or evidence is wrong
+  MISMATCH: <1-7> | <what> | <absolute file>    a result, a decision or evidence is wrong
   FORM: <absolute file> | <what>                only a document's form is: correct the form, never a result
   NOTE: <what>                                  from the review audit
 and last one of
@@ -43,6 +44,7 @@ if __name__ == "__main__":  # on a fixed Python, before anything else
     tempo_python.switch(required=not tempo_python.helps())
 import tempo_asks  # noqa: E402
 import tempo_evidence  # noqa: E402
+import tempo_lane  # noqa: E402
 import tempo_os  # noqa: E402
 import tempo_procs  # noqa: E402
 import tempo_state  # noqa: E402
@@ -402,6 +404,12 @@ def check_reviews(t):
                              for p in unreviewed])
 
 
+def check_lane(t):
+    if why := tempo_lane.broken(t.d, state(t.d), t.repo, t.head):
+        raise Wrong(f"the fast lane does not fit: {'; '.join(why)}: move the task to lane M (orchestrator 3.1.1 step 7)", t.d)
+    return "the change keeps the fast lane's limits"
+
+
 def autopilot(t, failed):
     """'' when autopilot may accept this head's check 6 (orchestrator 4.5.2), else the first condition that fails."""
     if failed != {6}:
@@ -487,7 +495,7 @@ def _main(argv):
             targets, found = [], [*found, (3, Wrong(str(e), d))]
             print(f"CHECK 3: FAIL | {e}")
     for t in targets:
-        for n, check in CHECKS:
+        for n, check in (*CHECKS, *([(7, check_lane)] if not a.child and (tempo_state.read(t.d) or {}).get("fast") else [])):
             found += run(n, check, t, f"{t.d.parent.parent.name}: " if a.child else "")
         for x in t.notes:
             print(f"NOTE: {x}")

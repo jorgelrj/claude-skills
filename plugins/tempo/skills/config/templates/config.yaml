@@ -86,7 +86,7 @@ pr:
 
 # gates:
 #   full_paths: []              # files whose change also runs the build (default: lockfiles and toolchain pins)
-#   fast_lane: true             # for the next version of TEMPO; not used yet
+#   fast_lane: true             # small, clear requests take the fast lane (default false); --fast turns it on for one
 
 worktree:                       # a new worktree has only tracked files
   copy: []                      # gitignored files to copy, e.g. [.env.local]

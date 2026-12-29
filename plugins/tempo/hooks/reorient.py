@@ -117,6 +117,8 @@ def references(s, secs):
     out = [reference(x) for x in secs]
     if s.get("stage") == "CI-WAIT" and not (s.get("next") or "").startswith("CI-WAIT: watch"):
         out.append("ci-rounds.md")
+    if s.get("fast"):
+        out.append("fast-lane.md")
     if s.get("below"):
         out.append("stacked.md")
     if len(s.get("prs") or []) > 1:

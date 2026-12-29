@@ -1,5 +1,5 @@
 # QA Report: {{task-id}} / R{{round}}
-Inputs: {{spec.md | repro.md}}, integration.md{{; STANDALONE mode: criteria.md}} · Issued by: qa
+Inputs: {{spec.md | repro.md}}, integration.md{{; STANDALONE mode: criteria.md}} · Issued by: {{qa | tempo_criteria.py, qa}}
 
 ## 1 Scope
 - Branch: {{branch}} at {{commit hash}} (tree {{tree hash}}){{; JOINT mode: one such line per repo, prefixed `<repo>:`}}

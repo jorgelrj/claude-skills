@@ -301,7 +301,7 @@
         },
         "fast_lane": {
           "type": "boolean",
-          "description": "Whether small changes take a shorter path. Read by the next version of TEMPO; this one checks it and does not use it."
+          "description": "Whether every small, clear request takes the fast lane: no triage agent and no architect, one builder, one reviewer, criteria checked by script. A request that does not fit takes the normal route. --fast and --no-fast on a request win over it."
         }
       }
     },
