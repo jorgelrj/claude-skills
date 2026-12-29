@@ -89,6 +89,55 @@ class Case(unittest.TestCase):
         return {p.name: digest(p) for p in self.dir.iterdir()}
 
 
+class NoWalFile(Case):
+    """Apple's SQLite cannot open a WAL store read-only when no -wal lies beside it (#387). It is stood in for here."""
+
+    class Refuses:
+        def execute(self, *args):
+            raise sqlite3.OperationalError("unable to open database file")
+
+        def close(self):
+            pass
+
+    def apple(self):
+        real = sqlite3.connect
+
+        def connect(database, *args, **kw):
+            if str(database).endswith("?mode=ro") and not os.path.lexists(f"{self.path}-wal"):
+                return self.Refuses()
+            return real(database, *args, **kw)
+
+        return mock.patch.object(tempo_db.sqlite3, "connect", connect)
+
+    def closed_store(self):
+        store = self.seed()
+        for suffix in ("-wal", "-shm"):
+            Path(f"{self.path}{suffix}").unlink(missing_ok=True)
+        return store
+
+    def test_it_opens_and_no_byte_of_the_store_changes(self):
+        store = self.closed_store()
+        before = digest(self.path)
+        with self.apple():
+            self.assertEqual(store.version(), tempo_db.SCHEMA)
+        self.assertEqual(digest(self.path), before)
+
+    def test_the_connection_refuses_a_change(self):
+        store = self.closed_store()
+        with self.apple(), store._open_file() as con:
+            with self.assertRaisesRegex(sqlite3.OperationalError, "readonly"):
+                con.execute("DELETE FROM tasks")
+
+    def test_with_a_journal_beside_it_the_store_is_not_opened_for_writing(self):
+        store = self.closed_store()
+        journal = Path(f"{self.path}-journal")
+        journal.write_text("a journal", encoding="utf-8")
+        before = self.listing()
+        with self.apple(), self.assertRaisesRegex(tempo_db.StoreError, "is in the way"):
+            store.version()
+        self.assertEqual(self.listing(), before)
+
+
 class AffectedVersions(Case):
     FIXED = ((3, 44, 6), (3, 44, 99), (3, 50, 7), (3, 50, 99), (3, 51, 3), (3, 54, 1), (4, 0, 0))
     AFFECTED = ((3, 6, 23), (3, 7, 0), (3, 44, 5), (3, 45, 0), (3, 50, 6), (3, 51, 0), (3, 51, 2), (3, 51), ())

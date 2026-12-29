@@ -1138,9 +1138,25 @@ class SqliteBackend(Backend):
         return row
 
     def _open_file(self):
-        """A read-only connection to the file."""
-        return contextlib.closing(sqlite3.connect(self._path.as_uri() + "?mode=ro", uri=True, timeout=self._limit,
-                                                  isolation_level=None))
+        """A connection to the file that only reads. Apple's SQLite cannot open a WAL store read-only when no -wal lies
+        beside it: that one is opened for writing, with every change refused. With no -wal, closing it moves nothing into
+        the file. Never with a -journal there, which a writing open would play into the file."""
+        def connect(mode):
+            return sqlite3.connect(f"{self._path.as_uri()}?mode={mode}", uri=True, timeout=self._limit,
+                                   isolation_level=None)
+
+        connection = connect("ro")
+        try:
+            connection.execute("PRAGMA schema_version")
+        except sqlite3.Error as e:
+            real = os.path.realpath(self._path)  # SQLite looks beside the file a link leads to
+            if str(e).startswith("unable to open") \
+                    and not any(os.path.lexists(f"{real}{suffix}") for suffix in ("-wal", "-journal")):
+                connection.close()
+                connection = connect("rw")
+                connection.execute("PRAGMA query_only=ON")
+            # any other error: the caller's own query meets it again and judges it
+        return contextlib.closing(connection)
 
     def _peek(self):
         """(version, min_plugin, journal mode, moved_to) of the file, None when there is none. It reads through a
