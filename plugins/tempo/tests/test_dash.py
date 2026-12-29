@@ -8,6 +8,7 @@ import http.client
 import io
 import json
 import os
+import re
 import shutil
 import signal
 import socket
@@ -1005,11 +1006,24 @@ class Waiting(Base):
         self.assertEqual((code, len(lines)), (0, 4), lines)
         for part, answer in (("campaign camp-1/A", "/tempo:campaign answer camp-1 A <answer>"), ("fleet DEMO-2", "/tempo:fleet answer DEMO-2 <answer>"),
                              ("fleet DEMO-3", "/tempo:fleet resume DEMO-3"), ("root/T-4", "/tempo:resume T-4 <answer>")):
-            [line] = [x for x in lines if x.startswith(f"WAITS: {part}  ")]
+            [line] = [x for x in lines if re.match(rf"WAITS: A-\d+ {part}  ", x)]
             self.assertIn(f"answer: {answer}  (in {self.root})", line)
         self.assertIn("Which export format?", "\n".join(lines))
         self.assertIn("(answer not taken: it names no colour)", "\n".join(lines))
         self.assertIn("STALLED: its process ended", lines[-1])  # questions come first
+
+    def test_an_ended_stack_that_is_out_of_line_names_the_branch_to_update(self):
+        import tempo_base
+        url = "https://github.com/o/r/pull/"
+        ends = {"status": "DONE", "stage": "DONE"}
+        make_task(self.root / ".tempo" / "T-1", task_branch="feat/a", pr=f"{url}1", **ends)
+        make_task(self.root / ".tempo" / "T-2", task_branch="feat/b", pr=f"{url}2", linked=True,
+                  below=[{"branch": "feat/a", "head": "1" * 40, "url": f"{url}1"}], **ends)
+        with mock.patch.object(tempo_base, "pick_remote", return_value="origin"), \
+                mock.patch.object(tempo_base, "git", return_value=mock.Mock(returncode=1)):
+            [line] = self.lines()[1]
+        self.assertIn(f"feat/b (PR {url}2) lacks the last change of the PR below it, {url}1 (feat/a)", line)
+        self.assertIn("answer: /tempo:feature --onto T-2 move the PR onto its new base", line)
 
     def test_a_stuck_check_is_one_line(self):
         self.ask("DEMO-5", "No check of PR 7 moved for 60 min: wait again, or end the task as it is?", stage="CI-WAIT")

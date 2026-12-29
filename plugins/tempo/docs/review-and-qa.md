@@ -172,6 +172,8 @@ pr:
 
 A blocked verdict is a changes request even when every check is green. A verdict from before the last push does not count for the new head: the watch waits, then says who has not answered. The final message names each reviewer's verdict and every review thread still open. Without a text match, only an APPROVED or CHANGES_REQUESTED review counts; a reviewer with no texts at all has answered once they post anything.
 
+A PR in a GitHub stack is held to the rules of the branch the stack merges into. GitHub calls such a PR mergeable even when it lacks the last commits of the PR below it, so TEMPO compares the commits itself and names the branch to update.
+
 At SHIP, `tempo_ci.py approvals` reads the base branch's protection, and the final message says when the merge needs your approval: TEMPO's reviewers never approve on GitHub.
 
 ## The ticket's criteria

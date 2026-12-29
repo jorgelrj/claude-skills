@@ -23,7 +23,7 @@ import tempo_python
 
 sqlite3 = tempo_python.sqlite3  # imported when a store is opened, not when this module is
 
-SCHEMA = 2  # the newest schema this plugin knows
+SCHEMA = 3  # the newest schema this plugin knows
 _EPOCH = datetime(1970, 1, 1)
 
 
@@ -133,8 +133,19 @@ _SCHEMA_2 = (
            "read_bytes INTEGER", "PRIMARY KEY (task_uid, agent_id)"),
 )
 
+# One row per thing that waits on a person or on the session that runs the work: a task's wait, a need of a campaign or a
+# fleet worker, a finished task's PR, a question a session asked itself, and later kinds. `source_key` says which thing
+# it is, so that the same one keeps its row; `number` is the n of its name, A-n; `value` is what the list shows and what
+# was sent for it. A closed row stays.
+_SCHEMA_3 = (
+    _table("asks", "uid TEXT PRIMARY KEY", "number INTEGER NOT NULL", "source_key TEXT NOT NULL", "source TEXT NOT NULL",
+           "kind TEXT", "state TEXT NOT NULL", "task_uid TEXT", "wait_seq INTEGER", "asked_at TEXT NOT NULL",
+           "closed_at TEXT", "value TEXT NOT NULL", "UNIQUE (machine_id, source_key)"),
+    "CREATE INDEX asks_task ON asks (task_uid)",
+)
+
 # Schema 1 is not additive: it is the lowest schema a plugin must know to use a store at all. Every later one only adds.
-MIGRATIONS = [Migration(1, _SCHEMA_1, False), Migration(2, _SCHEMA_2, True)]
+MIGRATIONS = [Migration(1, _SCHEMA_1, False), Migration(2, _SCHEMA_2, True), Migration(3, _SCHEMA_3, True)]
 
 
 class Table(NamedTuple):
@@ -152,6 +163,7 @@ TABLES = {
     "task_items": Table(("task_uid", "kind", "item_key")),
     "events": Table(("task_uid", "position")),
     "agent_runs": Table(("task_uid", "agent_id")),
+    "asks": Table(("uid",), ((("machine_id", "source_key"), None),)),
     "fleets": Table(("uid",), ((("machine_id", "name"), "replaced_at"),)),
     "campaigns": Table(("uid",), ((("machine_id", "label"), "replaced_at"),)),
     "campaign_nodes": Table(("campaign_uid", "node_key")),

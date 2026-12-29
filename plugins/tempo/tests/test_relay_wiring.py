@@ -30,7 +30,7 @@ class Wiring(unittest.TestCase):
                 definition = next((x for x in step(text, 1).splitlines() if DEFINITION in x), "")
                 self.assertIn(FALLBACK, definition)
                 watch = step(text, number)
-                rule = next((x for x in watch.splitlines() if "Only these are mine" in x), "")
+                rule = next((x for x in watch.splitlines() if "Before you relay a worker" in x), "")
                 self.assertIn('Before you relay a worker\'s question to me, run `<notify> relay "<file>"`', rule)
                 self.assertIn("This covers a GATE-PR", rule)
         with self.subTest(where="orchestrator 3.2"):

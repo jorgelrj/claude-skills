@@ -12,7 +12,9 @@ Usage: tempo_ticket.py <command> <tempo-root> <KEY> [args]
   add   <root> KEY --kind KIND --text T [--card CARD] [--owner WHO] [--state S]   (prints the item's L-nn id)
   set   <root> KEY L-nn [--state S] [--task ID] [--pr URL] [--owner WHO] [--text T]
   link  <root> KEY --task ID [--title T]        (record that a task works on the key; a no-op when it is listed)
-  show  <root> KEY [--json]                     (done and left; exit 3 and NIL when there is no ledger)
+  show  <root> KEY [--json | --summary]         (done and left; exit 3 and NIL when there is no ledger. --summary: the
+                                                one line a closing message starts with, `Ticket KEY: finished` or
+                                                `Ticket KEY: not finished, <n> of <m> left: <first three>`)
   cards <root> KEY [--event pr|merged] [--card CARD ...]          (READY, HOLD or MOVED per card; READY: every item of the card is DONE and it has some,
                                                 a card with no item holds, --card names one the ledger may lack, and
                                                 for the ticket itself every item of the ledger)
@@ -170,6 +172,18 @@ def summary(key, led):
     return lines
 
 
+def closing(key, led):
+    """Whether the whole ticket is finished, in one line. Only DONE is finished: what is blocked, or owned by someone
+    else, is left."""
+    left = [i for i in led["items"] if i["state"] != "DONE"]
+    if not led["items"]:
+        return f"Ticket {key}: not finished, its ledger names no item yet"
+    if not left:
+        return f"Ticket {key}: finished"
+    first = "; ".join(f"{i['id']} {i['text']}" + (f" ({i['state']})" if i["state"] in ("BLOCKED", "ELSEWHERE") else "") for i in left[:3])
+    return f"Ticket {key}: not finished, {len(left)} of {len(led['items'])} left: {first}" + ("; ..." if left[3:] else "")
+
+
 def main(argv=None):
     p = argparse.ArgumentParser(prog="tempo_ticket.py", description="TEMPO ticket ledger")
     sp = p.add_subparsers(dest="cmd", required=True)
@@ -187,7 +201,8 @@ def main(argv=None):
         if name == "link":
             s.add_argument("--task", required=True); s.add_argument("--title", default="")
         if name == "show":
-            s.add_argument("--json", action="store_true")
+            how = s.add_mutually_exclusive_group()
+            how.add_argument("--json", action="store_true"); how.add_argument("--summary", action="store_true")
         if name == "cards":
             s.add_argument("--event", choices=EVENTS)
             s.add_argument("--card", action="append", default=[])
@@ -216,7 +231,7 @@ def main(argv=None):
             if a.json:
                 print(json.dumps({"key": key, **led}, indent=2, ensure_ascii=False))
             else:
-                print("\n".join(summary(key, led)))
+                print(closing(key, led) if a.summary else "\n".join(summary(key, led)))
             return 0
         by_card = cards(led, key)
         for extra in a.card:  # a card the caller names that no item mentions: it has nothing to be done, so it holds

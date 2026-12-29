@@ -24,7 +24,7 @@ import tempo_python  # noqa: E402
 
 TABLES = {"schema_info", "machines", "repos", "checkouts", "tasks", "task_items", "events", "fleets", "campaigns",
           "campaign_nodes", "attrs", "sessions", "session_tasks", "procs", "claims", "waits", "held_events",
-          "digests", "usage", "worker_usd", "fleet_ledger", "watchers", "leases", "imports", "imported_files", "agent_runs"}
+          "digests", "usage", "worker_usd", "fleet_ledger", "watchers", "leases", "imports", "imported_files", "agent_runs", "asks"}
 # Schema 1 is in every store there is: an edit of it reaches none of them. A change is a migration of its own.
 SCHEMA_1 = "e0e484177a982a4a7fd62babbee534236cda0fbc69601cd0dd12a5ddedbbd4b9"
 TASK = "INSERT INTO repos (uid, repo_key, machine_id, updated_at, revision) VALUES ('r', 'host/p', 'm', '2026-12-23T14:26:40.000000Z', 1)", \
@@ -906,10 +906,11 @@ class Schema(Case):
 
     def test_the_schema_before_this_one_still_opens_the_store(self):
         self.seed()
-        with mock.patch.multiple(tempo_db, MIGRATIONS=tempo_db.MIGRATIONS[:1], SCHEMA=1):
-            with self.open().write() as db:
-                self.assertEqual(db.run("UPDATE tasks SET status = 'DONE' WHERE uid = 't'"), 1)
-            self.assertEqual(self.open().status()["version"], NEWER_TABLE.version - 1)
+        for schema in range(1, tempo_db.SCHEMA):  # 0.54.0 knows schema 2
+            with self.subTest(schema), mock.patch.multiple(tempo_db, MIGRATIONS=tempo_db.MIGRATIONS[:schema], SCHEMA=schema):
+                with self.open().write() as db:
+                    self.assertEqual(db.run("UPDATE tasks SET status = 'DONE' WHERE uid = 't'"), 1)
+                self.assertEqual(self.open().status()["version"], NEWER_TABLE.version - 1)
 
     def test_schema_1_is_never_edited(self):
         self.assertEqual(hashlib.sha256("\n".join(tempo_db.MIGRATIONS[0].sql).encode()).hexdigest(), SCHEMA_1)

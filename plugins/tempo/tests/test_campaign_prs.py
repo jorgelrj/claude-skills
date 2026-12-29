@@ -119,7 +119,7 @@ class Prs(T.Base):
         self.at(self.clock + 121)  # the read works again
         self.tick()
         seen.extend(tc.watch_step(mem, 0)[0])
-        self.assertEqual(len([x for x in seen if x.startswith("NEEDS YOU: camp-1 merge: A")]), 1, seen)
+        self.assertEqual(len([x for x in seen if x.startswith("NEEDS JORGE: camp-1 merge: A")]), 1, seen)
 
 
 if __name__ == "__main__":

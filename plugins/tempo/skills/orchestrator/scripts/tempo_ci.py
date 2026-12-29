@@ -21,7 +21,10 @@ settings, which they read again with `tempo_config.py ci-rules`. A flag you give
                                                                    <check>, ...`, `<login> has not answered since the last
                                                                    push (waited 30 min)`, `changes still requested by
                                                                    <login> (read before <time>)`, `behind <base>`, `needs
-                                                                   an approving review`, a draft, an ignored red check
+                                                                   an approving review`, a draft, an ignored red check,
+                                                                   `<i> of <n> in GitHub stack <s>`, and `NOT in line with
+                                                                   #<n> below it: update <branch> before the stack is
+                                                                   merged` when it lacks that PR's last commits
                                           STUCK: <url>; <why>      no check moved for --stuck seconds (default 3600), or
                                                                    checks still run after 6 hours
                                           MERGED: <url>            someone merged it meanwhile
@@ -46,6 +49,9 @@ settings, which they read again with `tempo_config.py ci-rules`. A flag you give
                                         base's rulesets ask for and that never reported is pending instead. A GREEN needs
                                         two looks, 30 seconds apart, on a head seen for --settle seconds: right after a push
                                         GitHub has not queued every check yet.
+                                        A PR in a GitHub stack meets the rules of the branch the stack merges into, not of the
+                                        branch below it: its required checks are read there. GitHub calls such a PR CLEAN also
+                                        when it fell behind the one below it, so the watch asks for the commits itself.
                                         --clock FILE keeps since when the head was seen and a check moved, so a watch that is
                                         started again goes on counting (--task: DIR/ci/watch.json).
                                         Red on the base too: each red check is compared with the last run of the same name on
@@ -367,10 +373,58 @@ def excuse_cancelled(checks, required, contexts=(), ignored=()):
     return out, names
 
 
+def stack_of(cwd, head, cache):
+    """The open GitHub stack the PR is in, as tempo_stack.py reads it: {number, base, pull_requests}. None outside of one, or
+    when nobody can say. An answer is kept in `cache` until the PR's head or base moves."""
+    import tempo_stack
+    key = ("stack", head.get("url"), head.get("headRefOid"), head.get("baseRefName"))
+    if key not in cache:
+        try:
+            found = tempo_stack.stack_of(tempo_stack.Ctx(cwd, head.get("url")), int(pr_label(head.get("url"))))
+            cache[key] = found if found and found.get("open") and found["base"]["ref"] and found["pull_requests"] else None
+        except tempo_stack.Stop as e:
+            if e.code != 9:  # 9: the repository has no stacks
+                return None
+            cache[key] = None
+        except tempo_stack.BROKEN:
+            return None
+    return cache[key]
+
+
+def stack_notes(cwd, head, cache):
+    """What a GREEN line says of the PR's place in a GitHub stack, and whether it holds the open PR below it. The stack is read
+    anew: a push to a lower PR moves neither the head nor the base of this one."""
+    fresh = {}
+    stack = stack_of(cwd, head, fresh)
+    if not fresh and stack_of(cwd, head, cache):
+        return ["its place in its GitHub stack could not be read, nor whether it is in line with the PR below it"]
+    cache.update(fresh)
+    if not stack:
+        return []
+    prs, number = stack["pull_requests"], int(pr_label(head.get("url")))
+    at = next((i for i, p in enumerate(prs) if p.get("number") == number), None)
+    if at is None:
+        return []
+    notes = [f"{at + 1} of {len(prs)} in GitHub stack {stack.get('number')}"]
+    low = next((p for p in reversed(prs[:at]) if not p.get("merged_at")), None)
+    if low:
+        key = ("line", low["head"]["sha"], head.get("headRefOid"))
+        if key not in cache:
+            repo, host = repo_api(head.get("url"))
+            try:
+                cache[key] = json.loads(gh(cwd, "api", *host, f"{repo}/compare/{key[1]}...{key[2]}")).get("status") in ("ahead", "identical")
+            except UNREAD:
+                return notes + [f"whether it is in line with #{low['number']} below it could not be read"]
+        if not cache[key]:
+            notes.append(f"NOT in line with #{low['number']} below it: update {next(p['head']['ref'] for p in prs[at:])} before the stack is merged")
+    return notes
+
+
 def base_contexts(cwd, head, cache):
-    """The check names the rulesets of the PR's base require, [] when they cannot be read. A read that succeeds is kept in
-    `cache` per base."""
+    """The check names the rulesets of the PR's base require, [] when they cannot be read: for a PR in a GitHub stack, of the
+    branch the stack merges into. A read that succeeds is kept in `cache` per base."""
     base = head.get("baseRefName")
+    base = (stack_of(cwd, head, cache) or {"base": {"ref": base}})["base"]["ref"]
     contexts = cache.get(base)
     if contexts is None:
         repo, host = repo_api(head.get("url"))
@@ -1115,7 +1169,7 @@ def watch(cwd, pr, poll, max_s=None, require=(), ack=None, known_red=None, rules
                         elif settled and not v:
                             green = True
                             notes = quiet_notes(head, checks, reported, fb, late, wait, [n + (f" ({why_red[n]})" if n in why_red else "") for n in base_red],
-                                                 ignored_red, not_required)
+                                                 ignored_red, not_required) + stack_notes(cwd, head, contexts)
         if not failure:
             silent = now
         if v:
