@@ -174,7 +174,7 @@ A blocked verdict is a changes request even when every check is green. A verdict
 
 A PR in a GitHub stack is held to the rules of the branch the stack merges into. GitHub calls such a PR mergeable even when it lacks the last commits of the PR below it, so TEMPO compares the commits itself and names the branch to update.
 
-At SHIP, `tempo_ci.py approvals` reads the base branch's protection, and the final message says when the merge needs your approval: TEMPO's reviewers never approve on GitHub.
+At SHIP, `tempo_ci.py approvals` reads the base branch's protection, and the final message says when the merge needs an approving review. TEMPO never approves, and GitHub takes no approval from the PR's own author. A merge request, for one PR or a stack, names each PR that still lacks one.
 
 ## The ticket's criteria
 

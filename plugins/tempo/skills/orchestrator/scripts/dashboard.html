@@ -335,6 +335,7 @@ function liveChips(l, label) {
     if (l.mergeStateStatus === 'DIRTY' || l.mergeable === 'CONFLICTING') out.push(chip('bad', 'conflict'));
     else if (l.mergeStateStatus === 'BEHIND') out.push(chip('warn', 'behind base'));
     if (l.reviewDecision === 'CHANGES_REQUESTED') out.push(chip('bad', 'changes requested'));
+    else if (l.reviewDecision === 'REVIEW_REQUIRED') out.push(chip('warn', 'needs approval', "GitHub takes none from the PR's own author"));
     else if (l.reviewDecision === 'APPROVED') out.push(chip('ok', 'approved'));
     if (l.isDraft) out.push(chip('plain', 'draft'));
   }

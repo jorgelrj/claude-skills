@@ -150,6 +150,10 @@ NO_PICK = re.compile(r"^\W*(?:nil|none|n/a|tbd|neither|either|unknown|undecided)
                      r"\b(?:cannot|can't|can not|do not|don't|could not|unable to) (?:\w+ )?recommend\b", re.I)
 
 
+# said before the PRs of a merge request that GitHub refuses until somebody approves them
+APPROVAL_FIRST = "needs an approving review first, and GitHub takes none from the PR's own author"
+
+
 def _read(path):
     try:
         return Path(path).read_text(encoding="utf-8")

@@ -834,10 +834,12 @@ class PagePrs(unittest.TestCase):
                      "liveChips({state: 'MERGED'}, ''), String(openPrs({prs: [{url: 'a', state: 'CLOSED'}, {url: 'b'}]}).length), "
                      "String(openPrs({pr: 'u'}).length), "
                      "liveChips({state: 'OPEN', checks: {pass: 1}, mergeStateStatus: 'UNKNOWN', mergeable: 'CONFLICTING'}, 'PR #7'), "
-                     "liveChips({state: 'OPEN', checks: {pass: 1}, mergeStateStatus: 'BEHIND', mergeable: 'MERGEABLE'}, 'PR #7')])")
+                     "liveChips({state: 'OPEN', checks: {pass: 1}, mergeStateStatus: 'BEHIND', mergeable: 'MERGEABLE'}, 'PR #7'), "
+                     "liveChips({state: 'OPEN', checks: {pass: 1}, reviewDecision: 'REVIEW_REQUIRED'}, 'PR #7')])")
         if out is None:
             self.skipTest("no JavaScript engine (node or osascript)")
-        strip, empty, crit, done, running, red, merged, n1, n2, conflicting, behind = json.loads(out)
+        strip, empty, crit, done, running, red, merged, n1, n2, conflicting, behind, unapproved = json.loads(out)
+        self.assertIn("needs approval", unapproved)
         self.assertIn("1/2 answered by GitHub", strip)
         self.assertLess(strip.index("pull/7"), strip.index("pull/8"))
         self.assertIn('padding-left:18px"><span class="dim">↳</span>', strip)  # depth 1: under its base
