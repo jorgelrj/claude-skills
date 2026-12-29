@@ -6,7 +6,7 @@ Read this when you change TEMPO itself, or need to know which file does what. Ar
 
 ## How it runs inside Claude Code
 
-- The main session is the orchestrator. Subagents cannot start other subagents, so the orchestrator starts every agent, including the parallel scouts, builders and reviewers. Its rules are `skills/orchestrator/SKILL.md`.
+- The main session is the orchestrator. Subagents cannot start other subagents, so the orchestrator starts every agent, including parallel scouts, builders and reviewers. Its rules are `skills/orchestrator/SKILL.md`.
 - Agents hand work to each other only through structured markdown documents in `.tempo/<task-id>/`: fixed numbered sections per document type, tagged criteria and findings (`AC-n`, `F-n`), and exact paths and commands. The templates are in `skills/artifact-templates/templates/`; `check_doc.py` checks their structure.
 - A run that stops for you prints a message whose first line is `TEMPO WAITING: <task-id> <stage> <file>` (the line `tempo_state.py wait` prints), asks with AskUserQuestion when the session has it and is not a fleet worker. The same `wait` sends the alert through the notifier (`tempo_notify.py`) to the channels you configured (Pushover, Slack, the desktop banner; [the README](../README.md#notifications)); a push notification from the model is only a backup, sent when the tool is at hand. A fleet or campaign worker's question is held while a session watches it, and such a worker sends no model push ([the README](../README.md#notifications)). A progress line never holds a question. A watcher can match that line, poll `tempo_dash.py list --json` (`state.status` is `WAITING-ON-JORGE`, `state.waiting` the file), or poll the dashboard's `/api/tasks`.
 - Judges never edit: `guard_write.py` holds the reviewer, verifier, QA and scout to their own documents ([safety.md](safety.md)).
@@ -16,7 +16,7 @@ Read this when you change TEMPO itself, or need to know which file does what. Ar
 
 ## Models
 
-Each agent's model is set in its frontmatter: `opus` for the architect, investigator, reproducer, reviewer, verifier and QA; `sonnet` for triage, scout, builder and integrator. The orchestrator passes `sonnet` only where it names an override (orchestrator §5.8): the architect in S and M and on an L amend with only LOW notes, the correctness and spec reviewers in S and M on diffs of 150 lines or fewer, the per-order reviewer, and the verifier on 3 candidates or fewer with none HIGH, on an all-LOW round, and in mode AUDIT. The investigator, reproducer, security reviewer and QA stay on Opus.
+Each agent's model is set in its frontmatter: `opus` for the architect, investigator, reproducer, reviewer, verifier and QA; `sonnet` for triage, scout, builder and integrator. The orchestrator passes `sonnet` only where it names an override (orchestrator §5.8): the architect in S and M, the correctness and spec reviewers in S and M on diffs of 150 lines or fewer, the per-order reviewer, and the verifier on 3 candidates or fewer with none HIGH, on an all-LOW round, and in mode AUDIT. The investigator, reproducer, security reviewer and QA stay on Opus.
 
 ### Agent effort
 
@@ -65,7 +65,7 @@ Keys added in 0.44.0: `pr_base` and `draft` (`--base`, `--draft`), `from` (`--fr
 | `.task` | `tempo_state.py` | the task's id in the store; the state itself is in the store |
 | `task.md` | triage | the Task Card: type, clarity, lane, sources, Done-when steps, questions |
 | `prompts/` | `tempo_prompt.py`, orchestrator | each agent's prompt, and the facts they share (`common.json`) |
-| `explore/<LENS>.md`, `context.md` | scouts, orchestrator | files a change could touch, existing code that already does part of it |
+| `context.md`, `explore/<LENS>.md` | `tempo_search.py`, scouts, orchestrator | files a change could touch, existing code that already does part of it |
 | `hypotheses.md`, `repro.md` | investigator, reproducer | bug hypotheses; the failing test and root cause |
 | `spec.md`, `explain.md`, `plan.md` | architect, orchestrator | criteria, design, state model; the plain-words explanation; the cross-repo or plan-only plan |
 | `wo-NN.md`, `report-NN.md` | architect, builders | Work Orders and their reports |
@@ -88,10 +88,10 @@ Keys added in 0.44.0: `pr_base` and `draft` (`--base`, `--draft`), `from` (`--fr
 | `agents/scout.md` | Explores through one lens (CODE-PATHS, DATA-MODEL, PATTERNS-AND-TESTS, CONSUMED-BEHAVIOUR, CROSS-REPO) and writes only its `explore/` file; several run in parallel. |
 | `agents/investigator.md` | Turns user feedback about a bug into facts, signals and ranked, testable hypotheses (mode HYPOTHESES); answers closed questions about the code with evidence for `/tempo:investigate` (mode QUESTIONS). Has no Edit tool. |
 | `agents/reproducer.md` | Goes from a bug report to its root cause in one run (mode BUG): the hypotheses when the report is user feedback, the failing test, then the cause and the bug's criteria. |
-| `agents/architect.md` | Writes the Spec, cuts it into Work Orders (or stacked slices), writes the cross-repo plan, and amends any of them. |
+| `agents/architect.md` | Writes the plan in one run (the Spec and its Work Orders, or stacked slices), writes the cross-repo plan, and amends any of them. |
 | `agents/builder.md` | Builds one Work Order in its own worktree: preflight, stop on anything unclear, test-first build, report; fixes findings. |
 | `agents/integrator.md` | Resolves a merge conflict or places a failure when `tempo_integrate.py` hands one over, then runs the script again; does a rebase the script gave up on. |
-| `agents/reviewer.md` | Reviews the diff through one lens, or pre-checks a Spec; writes candidate findings only. |
+| `agents/reviewer.md` | Reviews the diff through one lens, or pre-checks a plan; writes candidate findings only. |
 | `agents/verifier.md` | Checks, dedupes, ranks and assigns findings; judges a changed repro test; audits the run before the PR opens. |
 | `agents/qa.md` | Runs the product and checks each criterion at its depth, with evidence; in JOINT mode checks a workspace task's branches together; in STANDALONE mode runs `/tempo:qa` on any PR and sends failures to its author. |
 
@@ -123,7 +123,9 @@ All are Python, standard library only, except `tempo_config.py` (PyYAML, jsonsch
 | `orchestrator/scripts/tempo_stale.py` | finds tasks nobody will resume, drops them with their children, archives and revives them |
 | `orchestrator/scripts/tempo_branches.py` | `prune`, `shipped` and `finish`: ends a task's worktrees and branches, remote ones too; `pushed` lists `tempo/` branches on a remote |
 | `orchestrator/scripts/tempo_prompt.py` | writes an agent's prompt file from the task's shared facts, and refuses one that lacks something the role needs |
-| `orchestrator/scripts/tempo_spec_slice.py` | copies the Spec's criteria into the Work Orders word for word; each in exactly one order |
+| `orchestrator/scripts/tempo_spec_slice.py` | copies the Spec's criteria into the Work Orders word for word, each in exactly one order; refuses a file that two orders would change |
+| `orchestrator/scripts/tempo_search.py` | looks up the Task Card's words in the base commit and writes `context.md`: files, tests, importers, siblings, docs, last commits |
+| `orchestrator/scripts/tempo_cost.py` | what a plan's expensive criteria cost QA, from this machine's past QA runs or a marked default |
 | `orchestrator/scripts/tempo_integrate.py` | the integrate: merges the orders, runs the affected tests, typecheck and lint, compares a failure with the base, writes the report; hands over a conflict or a failure it cannot place; `--kind REBASE` moves the task onto a newer base |
 | `orchestrator/scripts/tempo_affected.py` | the one lookup of the tests a change affects, and which command is a whole folder or suite |
 | `orchestrator/scripts/tempo_audit.py` | the audit checks before the PR that a script can decide; passes or hands over to the verifier |

@@ -108,7 +108,7 @@ class Reorient(unittest.TestCase):
     def test_waiting_task_names_its_question(self):
         self.task("T-001", "SPEC", "WAITING-ON-JORGE", waiting="esc-1.md", explain=True, autopilot=True)
         text = self.context(self.run_hook())
-        self.assertIn("§3.6, §3.6.1, §4.5", text)
+        self.assertIn("§3.6, §3.7, §3.6.1, §4.5", text)
         self.assertIn("waits on Jorge", text)
         self.assertIn("esc-1.md", text)
 

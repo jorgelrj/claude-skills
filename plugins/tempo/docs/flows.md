@@ -11,13 +11,13 @@ Read this to know which stages a task runs, where it stops for you, and what aut
 | Stage | Agent | Writes | Runs in |
 |---|---|---|---|
 | Triage | `triage` | `task.md` (Task Card): type, clarity check, lane, route | every flow |
-| Explore | `scout`, one per lens, in parallel | `explore/<LENS>.md`, merged into `context.md` | feature, M and L |
+| Explore | `tempo_search.py`, a script; in L also up to two `scout` agents, in M one only when the search finds nothing for the target or a called service decides the result | `context.md`; `explore/<LENS>.md`, merged into it | feature, M and L |
 | Investigate | `reproducer` (mode BUG) | `hypotheses.md` | bug from user feedback only |
 | Reproduce | `reproducer` | a failing test and `repro.md` | every bug |
 | Root cause | `reproducer` | `repro.md`: why, where, since when, and the bug's criteria | every bug |
-| Spec | `architect` | `spec.md`: testable criteria, design, state model, task list | feature, M and L |
+| Spec | `architect`, one call that writes the Work Orders too | `spec.md`: testable criteria, design, state model, tasks with files and commands; `wo-NN.md` | feature, M and L |
 | Explain | (the orchestrator) | `explain.md` | only with `--explain` |
-| Handoff | `architect` | `wo-NN.md` Work Orders with non-overlapping file scopes | every flow |
+| Handoff | `architect` | `wo-NN.md` Work Orders; a script refuses a file that is in two | an agent call of its own for bugs, S, workspace children, and after `--explain`; otherwise done in Spec |
 | Build | `builder`, one per Work Order, in parallel | code, tests, `report-NN.md` | every flow |
 | Integrate | `tempo_integrate.py`, or `integrator` when there is something to decide | the task branch, `integration.md` | after each wave and each fix |
 | Review | `reviewer` per lens, then `verifier` | `review/<lens>-rN.md`, `findings-rN.md` | every flow |
@@ -40,14 +40,17 @@ flowchart LR
 
 ## Lanes
 
-Triage sizes the task from the request; Explore re-sizes it from the files it actually found. `--quick` or `--lane` overrides both.
+Triage sizes the task from the request; the plan re-sizes an M: more than 8 production files in its Work Orders, or a schema, design or dependency change, makes it an L that keeps the plan. `--quick` or `--lane` overrides both.
 
 | Lane | Production files | What runs | Rough time |
 |---|---|---|---|
 | S | 1 to 3 | Work Order from the Task Card, Build, correctness review (plus security when the change touches auth, input, secrets, money or a dependency), QA, PR | ~15 min |
-| M | 4 to 8, one area | 2 scouts, Spec and Work Orders in one architect call, Build, correctness and spec review (plus security when it applies), QA, PR | ~25 min |
-| L | more than 8, a new design, schema or dependency | 3 scouts, Spec, spec pre-check, spec gate, parallel Build, three-lens review, QA, PR | 60+ min |
+| M | 4 to 8, one area | scripted search, Spec and Work Orders in one architect call, Build, correctness and spec review (plus security when it applies), QA, PR | ~25 min |
+| L | more than 8, a new design, schema or dependency | scripted search, up to 2 scouts, Spec and Work Orders in one architect call, plan pre-check, spec gate, parallel Build, three-lens review, QA, PR | 60+ min |
 
+- Lane M runs two agents before its first builder: triage and the architect. A plan with a state model (retries, callbacks, concurrent writers) also gets the independent pre-check.
+- The Spec is the plan, and the only document you approve. It comes with its Work Orders, which are parts of it.
+- The approval message opens with what QA costs: `COST: <total> min for QA`, then each expensive criterion (a device, a whole suite, repeated runs, more than about 30 minutes) with its runs, minutes and what it blocks. The minutes come from this machine's past QA runs, or from a default marked `estimate`. The cheaper proof is the default; the expensive one is a choice you are offered.
 - A pattern task, an M feature that copies a sibling feature, skips the per-order check and reviews at a lighter depth. QA still checks every criterion.
 - Locale and generated files do not count toward the size.
 - An S lane rises to M on evidence. After Handoff (and after each amend of its orders), when the orders hold more than 3 production files, or change a schema on real data, add a screen or flow design, or add a dependency, the lane becomes M: M's review depth, order check and time estimate. It does not go back for Explore or Spec, so its criteria stay the Work Order's. You get one line, `Lane S → M: <reason>`, kept in `.tempo/<task-id>/lane.md` until Ship copies it into the PR summary. A lane you set yourself (`--quick`, `--lane`) stays, with a note.
@@ -62,7 +65,7 @@ Every stop comes with a recommended answer, so "yes" is always enough. A stop is
 | Gate | When | You |
 |---|---|---|
 | GATE-CLARIFY | triage finds the request unclear (target, outcome, anchor or check missing) | answer 1 to 3 questions, each with options found in the code |
-| GATE-SPEC | lane L, or lane M with open decisions | approve the Spec, or say what to change |
+| GATE-SPEC | lane L, or lane M with open decisions | read what QA costs, then approve the Spec, or say what to change |
 | GATE-EXPLAIN (optional) | only with `--explain` or `task.explain: true`, before Handoff | read the plain-words explanation, then say yes or what to change |
 | GATE-PLAN | a plan-only run, and every workspace task after its plan | approve the plan; build it later with `/tempo:resume <task-id> build` |
 | GATE-CRITERIA | `/tempo:qa`, before QA runs, unless `--auto` | approve the criteria list in `criteria.md`, or say what to change |
@@ -118,7 +121,7 @@ Most open decisions have a cheap wrong answer. A few do not. A decision is marke
 2. no source (the ticket, the docs, the code) decides between them;
 3. the wrong one is expensive to undo: it loses or corrupts data, grants or removes access, or breaks a contract another repo relies on.
 
-At most 3 per task, in Spec §1, `plan.md` or an S-lane `wo-01.md`. Triage flags costly readings first (rubric 2.11); on autopilot it turns them into tagged assumptions that the architect judges again after Explore.
+At most 3 per task, in Spec §1, `plan.md` or an S-lane `wo-01.md`. Triage flags costly readings first (rubric 2.11); on autopilot it turns them into tagged assumptions that the architect judges again after reading the code.
 
 | | What happens |
 |---|---|

@@ -51,7 +51,7 @@ Reviewers write candidate findings only. The verifier checks each against the co
 
 ### How review converges
 
-- Explore reads how called services behave on repeats, timeouts and failures, not just their DTOs.
+- Before the plan, a scout reads how called services behave on repeats, timeouts and failures, not just their DTOs.
 - For retries, callbacks, scheduled jobs and idempotency keys, the Spec has a §8 state model with every state and event pair; the spec pre-check fails a missing pair.
 - Every fix starts with an interaction check: each criterion that reads the same state is re-checked, and one whose result the fix changes gets a regression test.
 - The verifier tags findings introduced by the last fix. Two such rounds in a row in one area, or 2 or more in one round, raise FIX-CHAIN, which recommends re-specifying that area rather than another patch.

@@ -28,7 +28,7 @@ Every artifact follows the `document-standard` skill: structured markdown in the
 | `prompts/<label>.md`, `prompts/<label>-<mode>.md` (a continuation) | none | orchestrator | orchestrator after a restart |
 | `decisions.md` | none, generated | `tempo_state.py decide` | Jorge, copied into the PR body (autopilot only) |
 | `task.md` | `task.md` | triage | everyone downstream |
-| `context.md` | `context.md` | orchestrator, merged from scout reports | architect |
+| `context.md` | `context.md` | `tempo_search.py`; the orchestrator merges scout reports into it | architect |
 | `hypotheses.md` | `hypotheses.md` | reproducer (mode BUG), or investigator | reproducer |
 | `repro.md` | `repro.md` | reproducer (sections 1–4), then reproducer in root-cause mode (5–9) | architect, builder via Work Order, reviewers, qa |
 | `spec.md` | `spec.md` | architect | Jorge (gate), reviewers, qa |

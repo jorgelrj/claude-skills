@@ -77,9 +77,39 @@ class Slice(unittest.TestCase):
         self.order(1, "- {{AC-3}}", folder=self.d.parent / "T-1-s2")
         self.assertIn("SLICE: OK 3 criteria in 2 orders", self.run_it()[1])
 
+    def scoped(self, n, paths, depends="NIL", folder=None):
+        p = self.order(n, f"- {{{{AC-{n}}}}}", *(["- {{AC-3}}"] if n == 1 else []), folder=folder)
+        p.write_text(f"Lane: L · Depends on: {depends} · Worktree: TBD\n" + p.read_text().replace(
+            "- cites [AC-1]", f"- IN: {paths}\n- OUT: `src/a.py` (another order)"), encoding="utf-8")
+
+    def test_one_file_in_two_orders_is_refused(self):
+        self.scoped(1, "`src/a.py`, `tests/test_a.py`")
+        for paths, depends, file in (("`src/a.py`", "NIL", "src/a.py"), ("src/b.py, src/a.py", "WO-01 (start)", "src/a.py"),
+                                     ("`src/`", "NIL", "src/a.py"), ("`tests/**/test_*.py`", "NIL", "tests/test_a.py"),
+                                     ("`src/{a,b}.py`", "NIL", "src/a.py")):
+            self.scoped(2, paths, depends)
+            self.run_it()
+            self.assertEqual(self.run_it("--check"), (1, f"SLICE: FAIL | {file} is in WO-01 and WO-02\nSLICE: FAIL\n"), paths)
+        self.scoped(2, "`src/b.py` (its caller `src/c.py`), `src/a_b.py`")
+        self.run_it()
+        self.assertEqual(self.run_it("--check")[0], 0)
+
+    def test_a_doc_may_follow_its_owner_and_slices_may_share(self):
+        self.scoped(1, "`src/a.py`, `docs/a.md`")
+        self.scoped(2, "`src/b.py`, `docs/a.md`", "WO-01 (order)")
+        self.assertIn("SLICE: FAIL | docs/a.md is in WO-01 and WO-02", self.run_it()[1])
+        self.scoped(2, "`src/b.py`, `docs/a.md`", "WO-01 (start)")
+        self.assertEqual(self.run_it()[0], 0)
+        (self.d / "wo-02.md").unlink()
+        self.scoped(2, "`src/a.py`", folder=self.d.parent / "T-1-s2")
+        self.assertEqual(self.run_it()[0], 0)
+
     def test_no_spec_is_nil(self):
         (self.d / "spec.md").unlink()
         self.assertEqual(self.run_it(), (0, "SLICE: NIL (no spec.md)\n"))
+        self.scoped(1, "`src/a.py`")
+        self.scoped(2, "`src/a.py`")
+        self.assertEqual(self.run_it(), (1, "SLICE: FAIL | src/a.py is in WO-01 and WO-02\n"))
 
 
 if __name__ == "__main__":

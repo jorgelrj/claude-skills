@@ -29,5 +29,5 @@ Lane: {{S|M|L}} · Issued by: triage
 - Q-{{n}}: {{Question}} Options: (a) {{option found in code}} (b) {{option}}. Recommended: {{a}}, because {{reason}}. {{NEEDS-JORGE, only when no option can be recommended; NEEDS-JORGE MISSING-SOURCE when the only options are stand-ins for a missing source; NEEDS-JORGE DONE-WHEN DW-n when a rule argues against a step, rubric 2.10.3; COSTLY: DATA | ACCESS | CONTRACT, rubric 2.11}}
 
 ## 7 Route
-- Next stages: {{for example Explore, Spec, Handoff, Build, Integrate, Review, QA, PR}}
+- Next stages: {{the rubric §4 route, for example Search, Spec with its Work Orders, Build, Integrate, Review, QA, PR}}
 - Spec gate: {{REQUIRED | ONLY IF OPEN DECISIONS | NOT REQUIRED}}

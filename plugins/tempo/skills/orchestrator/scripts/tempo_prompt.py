@@ -60,6 +60,7 @@ ROLES = {
 # (role, mode or None for every mode): fields the caller must give
 REQUIRED = {
     ("scout", None): ["lens"],
+    ("architect", "SPEC+HANDOFF"): ["lane", "base", "tree", "bars command", "split limits"],
     ("builder", "BUILD"): ["worktree", "branch"],
     ("builder", "FIX"): ["worktree", "branch", "fold fixes", "PR open"],
     ("builder", "PREFLIGHT"): ["task branch"],

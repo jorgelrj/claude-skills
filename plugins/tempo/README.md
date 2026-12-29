@@ -26,7 +26,7 @@ Four ideas hold it together:
 
 ## Start with project docs
 
-TEMPO's agents read the project's own docs before they read the code: scouts start from the index, the architect follows the ADRs and conventions, and reviewers hold the diff to the rule docs. Before your first task on a repo:
+TEMPO's agents read the project's own docs before they read the code: the architect and the scouts start from the index, the architect follows the ADRs and conventions, and reviewers hold the diff to the rule docs. Before your first task on a repo:
 
 ```text
 /tempo:init          # write .tempo/config.yaml for this repo and this machine
@@ -57,8 +57,8 @@ Triage sizes each task into a lane, and the lane decides which stages run:
 | Lane | Size | Stages | Rough time |
 |---|---|---|---|
 | S | 1 to 3 production files | Work Order from the Task Card, Build, correctness review, QA, PR | ~15 min |
-| M | 4 to 8 files in one area | 2 scouts, Spec and Work Orders, Build, correctness and spec review, QA, PR | ~25 min |
-| L | more, or a new design, schema or dependency | 3 scouts, Spec, spec pre-check, your approval, parallel Build, three-lens review, QA, PR | 60+ min |
+| M | 4 to 8 files in one area | Scripted search, one plan (Spec and Work Orders), Build, correctness and spec review, QA, PR | ~25 min |
+| L | more, or a new design, schema or dependency | Scripted search, up to 2 scouts, one plan, an independent plan check, your approval, parallel Build, three-lens review, QA, PR | 60+ min |
 
 Security review joins any lane when the change touches auth, external input, secrets, money or a dependency. QA runs in every lane. Every flag is in [commands.md](docs/commands.md).
 

@@ -12,13 +12,13 @@ The task's only glossary. Work Orders and reviewers cite it by term name.
 - {{Term}}: {{bound to a file, symbol, field, screen or value}}
 
 ## 3 Acceptance criteria
-- [AC-1] WHEN {{trigger}}, the system shall {{response}}. Test: {{test name or command}}. Live: {{API | WEB | ANDROID | IOS | CLI}} {{url | screen/route}} · Setup: {{seed, account, flag}} · Do: {{request or steps}} · Expect: {{status and body keys | on-screen state}} · Evidence: qa/AC-{{n}}.{{http.txt | png | txt}}, or Live: NONE ({{cosmetic | additive | refactor | config | guard | docs | bar | race | external | fault}}: {{why}}). {{Design: F-n[ → F-m ...] (flow <name>), only when the criterion changes what a screen shows}}
+- [AC-1] WHEN {{trigger}}, the system shall {{response}}. Test: {{test name or command}}. Live: {{API | WEB | ANDROID | IOS | CLI}} {{url | screen/route}} · Setup: {{seed, account, flag}} · Do: {{request or steps}} · Expect: {{status and body keys | on-screen state}} · Evidence: qa/AC-{{n}}.{{http.txt | png | txt}}, or Live: NONE ({{cosmetic | additive | refactor | config | guard | docs | bar | race | external | fault}}: {{why}}). {{Cost: <runs> x <minutes> = <total> min, <what it blocks>, or Cost: unknown, <why>; only when the proof needs a device or emulator, a whole suite, repeated runs or more than about 30 minutes}} {{Design: F-n[ → F-m ...] (flow <name>), only when the criterion changes what a screen shows}}
 
 ## 4 Design
 - {{One design decision per bullet, with the file it lands in}}
 
 ## 5 Tasks
-- TASK-1: {{what}}. Files: {{paths}}. Criteria: {{AC tags}}. Depends on: {{NIL | TASK-n}}.
+- TASK-1: {{what}}. Order: WO-{{nn}}. Files: {{paths; no file in two tasks}}. Criteria: {{AC tags}}. Contracts: {{what it shares with another task, or NIL}}. Depends on: {{NIL | TASK-n}}. Commands: {{the runnable lines that prove it}}
 
 ## 6 Rules check
 - Rules files read: {{CLAUDE.md, REVIEW.md, other paths, or NIL}}

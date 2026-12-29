@@ -12,7 +12,7 @@ Spec: {{absolute path of spec.md, repro.md or the plan slice}}. Read its Terms s
 - [AC-n] WHEN {{trigger}}, the system shall {{response}}. Test: {{test name or command}}. {{Live: and Design: copied unchanged from the spec}}
 
 ## 3 Scope
-- IN: {{every file this order may change, test files included}}
+- IN: {{every file this order may change, test files included; a file is in one order only}}
 - OUT: {{files owned by other orders, with the owner}}
 - CONTRACTS: {{each signature, type, schema, route or event this order shares with another order: its exact shape and the order that owns it, or NIL}}
 - RULES: {{each repo rule that applies to these files, with its file and line, or NIL}}

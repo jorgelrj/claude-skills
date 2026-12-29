@@ -1,5 +1,5 @@
 ---
-description: Run the TEMPO feature flow (Triage → Explore → Spec → Work Orders → parallel Build → Integrate → Review → QA → PR) for a request.
+description: Run the TEMPO feature flow (Triage → search → plan (Spec and Work Orders) → parallel Build → Integrate → Review → QA → PR) for a request.
 argument-hint: [--auto] [--explain | --no-explain] [--offline] [--quick | --lane S|M|L] [--plan-only] [--base <branch>] [--needs <branch>[,<branch>]] [--draft] [--onto <task-id>] [--from <inv-id>] <what you want built>
 ---
 

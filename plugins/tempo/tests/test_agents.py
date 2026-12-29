@@ -122,6 +122,30 @@ class ManyTasks(unittest.TestCase):
         self.assertNotIn("`<state> show <dir>` exits 0", step)
 
 
+class PlanStep(unittest.TestCase):
+    """Lane M runs two agents before its first builder, and a plan begun before that goes on as it is (#365)."""
+
+    def test_lane_m_calls_triage_and_one_architect_before_the_first_builder(self):
+        skill = _skill.orchestrator()
+        part = lambda a, b: skill.split(a)[1].split(b)[0]
+        explore, spec, handoff = (part("### 3.2 EXPLORE", "### 3.3 "), part("### 3.6 SPEC", "### 3.6.1 "),
+                                  part("### 3.7 HANDOFF", "### 3.8 "))
+        self.assertIn("- Call `triage` with", part("### 3.1 TRIAGE", "### 3.2 "))
+        self.assertIn("- M lane: call no scout.", explore)
+        self.assertIn("Call `architect` once, in mode SPEC+HANDOFF", spec)
+        self.assertIn("with no HANDOFF call after it", spec)
+        self.assertIn("M lane only IF spec §8 STATE MODEL is not NIL", spec)
+        self.assertIn("For a feature in M or L, the plan call has written the orders", handoff)
+        self.assertRegex((AGENTS / "architect.md").read_text(encoding="utf-8"), r"(?m)^## Mode SPEC\+HANDOFF ")
+
+    def test_an_older_plan_has_a_way_on(self):
+        resume = (PLUGIN / "commands" / "resume.md").read_text(encoding="utf-8")
+        step = next(x for x in resume.splitlines() if x.startswith("6.2.1 "))
+        for words in ("`explore/` files with no `context.md`", "`spec.md` with no `wo-NN.md`", "mode HANDOFF",
+                      "the pre-check and HANDOFF run together"):
+            self.assertIn(words, step)
+
+
 class Overlap(unittest.TestCase):
     """The rules for review and QA beside a running integrate (orchestrator 3.9.1)."""
 
