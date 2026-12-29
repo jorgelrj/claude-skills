@@ -43,6 +43,18 @@ Inputs: spec.md, integration.md · Issued by: qa
 """
 
 
+class Critical(unittest.TestCase):
+    def test_an_open_escalation_needs_a_plain_critical_line(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            p = Path(tmp) / "esc-1.md"
+            for line, answer, ok in (("Critical: NO", "NIL", True), ("Critical: DATA: rows", "NIL", True), ("", "NIL", False), ("Critical: data", "NIL", False),
+                                     ("**Critical:** DATA", "NIL", False), ("Critical: NO | DATA", "NIL", False), ("", "(a), 2026-01-01", True)):
+                p.write_text(f"# Escalation: T-1 / ESC-1\n\n## 1 Question\nq\n\n## 2 Kind\nASK\n{line}\n\n## 3 Context\n- x\n\n## 4 Options\n- (a) x\n\n"
+                             f"## 5 Recommendation\na, because x.\n\n## 6 Answer\n{answer}\n", encoding="utf-8")
+                findings, _ = check_doc.check_file(str(p), check_doc.load_templates())
+                self.assertEqual(not findings, ok, (line, findings))
+
+
 class QaRules(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()

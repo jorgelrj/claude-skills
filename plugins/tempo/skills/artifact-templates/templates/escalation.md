@@ -6,7 +6,7 @@ Raised by: {{agent}} · From: {{artifact that raised it}}
 
 ## 2 Kind
 {{GATE-CLARIFY | GATE-SPEC | GATE-PR | NO-REPRO | BEHAVIOUR-CHANGE | OUT-OF-ORDER-DECISION | LOOP-LIMIT | FIX-CHAIN | HARD-TO-UNDO | MISSING-SOURCE | CI-STUCK | CHILD-STOPPED | REPRO-TEST | AUDIT | COSTLY | ASK}}
-Critical: {{NO | DATA | SECRETS | ACCESS | HIGH | SCOPE | SOURCE: what the recommended option does, by the list `tempo_asks.py critical` prints}}
+Critical: {{NO | DATA | SECRETS | ACCESS | HIGH | SCOPE | SOURCE | NO-RECOMMENDATION: what the recommended option does, by the list `tempo_asks.py critical` prints}}
 
 ## 3 Context
 - {{What happened, one fact per bullet, with artifact § references. LOOP-LIMIT and FIX-CHAIN: each open finding with its severity}}

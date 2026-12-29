@@ -3531,7 +3531,8 @@ def cmd_start(a):
         sys.exit(f"tempo_fleet: {e}")
     if not tempo_os.which("gh"):
         print("WARN: gh is not on PATH; the worker cannot open its PR", file=sys.stderr)
-    done, said = tempo_procs.landed(repo, f"{key}={request}")
+    planned = a.flow == "plan" or a.plan_only  # it builds nothing: a plan for a merged ticket's next part may start
+    done, said = ({}, []) if planned else tempo_procs.landed(repo, f"{key}={request}")
     for line in said:
         print(line)
     if done:
@@ -4194,8 +4195,9 @@ def cmd_answer(a):
 
 
 def refuse_pick(rec, words):
-    """A session's own pick never answers a question of the critical list (tempo_asks.critical)."""
-    why = (words or "").startswith(tempo_notify.SESSION_PICK.rstrip()) and tempo_asks.pick_refused(rec.get("task_dir"))
+    """A session's own pick never answers a question of the critical list, nor takes an option that is not recommended."""
+    mark = tempo_notify.SESSION_PICK.rstrip()
+    why = (words or "").startswith(mark) and tempo_asks.pick_refused(rec.get("task_dir"), words[len(mark):].strip())
     if why:
         sys.exit(f"NOT SENT: {rec['key']} {why}")
 

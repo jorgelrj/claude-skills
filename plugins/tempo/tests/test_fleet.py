@@ -883,6 +883,12 @@ class Start(Base):
         self.assertIn("resume it with /tempo:resume K-1", self.fleet("start", "K-1", "--repo", self.repo, "--", "x", code=1))
         self.assertEqual(tempo_fleet.records(), [])
 
+    def test_a_merged_ticket_stops_a_build_and_not_a_plan(self):
+        with mock.patch.object(tempo_procs, "landed", lambda repo, *items: ({items[0].split("=")[0]: "merged (PR u1)"}, [])):
+            self.assertIn("ticket already merged:", self.fleet("start", "K-1", "--repo", self.repo, "--", "x", code=1))
+            self.fleet("start", "K-1", "--repo", self.repo, "--flow", "plan", "--", "x")
+            self.fleet("start", "K-2", "--repo", self.repo, "--plan-only", "--", "x")
+
     def test_hc_worker_is_labelled_and_gets_the_tempo_command_as_its_first_message(self):
         out = self.fleet("start", "PD-1", "--repo", self.repo, "--lane", "S", "--", "--auto", "add a button")
         self.assertIn("PD-1  RUNNING", out)
@@ -3868,7 +3874,7 @@ class Watch(Base):
 
     def test_a_watcher_started_again_shows_the_worker_that_still_waits(self):
         d = self.worker("A-1", "T-001")
-        (d / "esc-1.md").write_text("## 1 Question\nWhich?\n\n## 2 Kind\nBEHAVIOUR-CHANGE\n\n## 5 Recommendation\n(a)\n")
+        (d / "esc-1.md").write_text("## 1 Question\nWhich?\n\n## 2 Kind\nBEHAVIOUR-CHANGE\nCritical: NO\n\n## 4 Options\n- (a) x\n\n## 5 Recommendation\n(a)\n")
         self.state("wait", d, "esc-1.md")
         self.set("A-1", status="WAITING")
         first = self.run_watch([], once=True)

@@ -4701,7 +4701,7 @@ class Ending(Base):
 
         def esc(option):
             (d / "esc-1.md").write_text(f"# E\n\n## 1 Question\nWhat to do with F-1?\n\n## 2 Kind\nFIX-CHAIN\nCritical: NO\n\n## 3 Context\n"
-                                        f"- F-1 MEDIUM\n\n## 4 Options\n- (a) {option}\n\n## 5 Recommendation\n(a), it is small.\n")
+                                        f"- F-1 MEDIUM\n\n## 4 Options\n- (a) {option}\n- (b) ship it\n\n## 5 Recommendation\n(a), it is small.\n")
         esc("delete the old rows of the table")
         state_seed.seed_task(d.parent, d.name, {
             "status": "WAITING-ON-JORGE", "stage": "BUILD", "waiting": "esc-1.md", "wait_seq": 1, "task": "A", "fleet": "A",
@@ -4711,6 +4711,8 @@ class Ending(Base):
         self.assertIn("only a person answers this one (real data lost or migrated", out)
         self.assertEqual(self.calls("answer"), [])
         esc("re-spec the area")
+        self.assertIn("does not recommend (b)", self.run_main("answer", "camp-1", "A", "--by", "session", "--", "(b)", code=1))
+        self.assertEqual(self.calls("answer"), [])
         self.run_main("answer", "camp-1", "A", "--by", "session", "--", "(a) keep it")
         self.assertEqual(self.calls("answer")[0][-1], tc.SESSION_PICK + "(a) keep it")
         text = tc.write_summary(self.rec()).read_text()

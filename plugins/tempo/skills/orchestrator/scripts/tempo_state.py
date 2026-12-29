@@ -111,7 +111,8 @@ Usage: tempo_state.py <command> <task-dir> [args]
                                                  (record a decision autopilot accepted; writes decisions.md.
                                                   With --from an esc-N.md, spec.md or plan.md, tempo_asks.py
                                                   critical judges that file, and only the critical list is
-                                                  refused. Without one it refuses the kinds that need an esc file,
+                                                  refused, and a --choice that is not the recommended
+                                                  option. Without one it refuses the kinds that need an esc file,
                                                   LOOP-LIMIT when the last log is a QA FAIL at the limit, a second
                                                   FIX-CHAIN and a COSTLY
                                                   decision (kind COSTLY, the word in the question or choice, or
@@ -5309,6 +5310,10 @@ def _edit(a, d, st, slow, out):
             if found:
                 sys.exit(f"tempo_state: only Jorge answers {asked.group(0)}: {tempo_asks.CRITICAL[found[0]]} ({found[1]}) "
                          f"(orchestrator 4.5.1). Run `wait`, and ask him.")
+            other = tempo_asks.not_recommended(d / asked.group(0), a.choice, a.question)
+            if other:
+                sys.exit(f"tempo_state: only the recommended option is taken without Jorge ({other}) (orchestrator 4.5.1). Name "
+                         f"the D-n in --question when the file has more than one, or run `wait` and ask him.")
         elif a.session_pick:
             sys.exit("tempo_state: --session-pick needs --from the esc-N.md, spec.md or plan.md that was answered")
         elif kind in STOP_KINDS:

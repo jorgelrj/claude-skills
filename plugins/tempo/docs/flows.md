@@ -104,7 +104,7 @@ It stops only for the critical list, the same one a campaign or a fleet batch st
 - a missing source. A stand-in TEMPO could pick (an older version, another brand's file) is never a recommendation;
 - a question with no recommendation, or whose recommendation was taken once and did not settle it.
 
-The list lives in one script. `tempo_asks.py critical` prints it, and `tempo_asks.py critical <esc-N.md>` judges one question by what its recommended choice does. Every other question takes its recommendation, a COSTLY decision and a third fix round with only MEDIUM or LOW findings included. When the script cannot tell, the question is yours.
+The list lives in one script. `tempo_asks.py critical` prints it, and `tempo_asks.py critical <esc-N.md>` judges one question by what its recommended choice does. Every other question takes its recommendation, a COSTLY decision and a third fix round with only MEDIUM or LOW findings included. When the script cannot tell, or the question's file has no `Critical:` line it can read, the question is yours.
 
 It also stops for an explanation you asked for (`--explain`), and for a ticket that somebody else works on or that is merged already. Merging is always yours.
 

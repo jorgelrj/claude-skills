@@ -300,23 +300,60 @@ class Asks(unittest.TestCase):
 
         def code(*a, refused=None, **kw):
             return (tempo_asks.critical(esc(*a, **kw), refused) or (None,))[0]
-        for kind in ("BEHAVIOUR-CHANGE", "OUT-OF-ORDER-DECISION", "CI-STUCK", "LOOP-LIMIT"):
-            self.assertIsNone(code(1, kind), kind)
-        for kind in ("COSTLY", "HARD-TO-UNDO", "ASK", "AUDIT", "REPRO-TEST", "CHILD-STOPPED"):
-            self.assertEqual((code(1, kind), code(1, kind, critical="NO"), code(1, kind, critical="DATA")), ("NO-RECOMMENDATION", None, "DATA"), kind)
+        for kind in ("BEHAVIOUR-CHANGE", "OUT-OF-ORDER-DECISION", "CI-STUCK", "COSTLY", "HARD-TO-UNDO", "ASK", "AUDIT", "REPRO-TEST", "CHILD-STOPPED"):
+            self.assertEqual((code(1, kind), code(1, kind, critical="NO"), code(1, kind, critical="DATA")),
+                             ("NO-RECOMMENDATION", None, "DATA"), kind)
         self.assertEqual(code(1, "AUDIT", critical="NO", a="accept the branch as it is"), "HIGH")
         self.assertEqual(code(1, "BEHAVIOUR-CHANGE", refused="no"), "NO-RECOMMENDATION")
         self.assertEqual(code(1, "CI-STUCK", recommend="NIL"), "NO-RECOMMENDATION")
         self.assertEqual((code(1, "GATE-PR"), code(1, "MISSING-SOURCE"), code(1, "NO-REPRO")), ("HIGH", "SOURCE", "SOURCE"))
-        self.assertIsNone(code(2, "FIX-CHAIN", context="F-2 MEDIUM, no HIGH finding is open"))
+        for mark in ("DATA: rows", "data", "`DATA`", "**DATA**"):
+            self.assertEqual(code(1, "BEHAVIOUR-CHANGE", critical=mark), "DATA", mark)
+        for mark in ("no", "**NO**", "", "maybe", "NO | DATA"):  # what cannot be read is a person's
+            self.assertEqual(code(1, "BEHAVIOUR-CHANGE", critical=mark or "(none)"), None if "no" in mark.lower() and "|" not in mark else "NO-RECOMMENDATION", mark)
+        # a recommendation that names no option is none, however it says so; one that names it in any way is judged
+        for said in ("None", "- NIL \u2014 nothing favours one", "No recommendation: both are equal.", "No recommendation: (a) and (b) are equal.", "I cannot recommend one", "Ask."):
+            self.assertEqual(code(1, "ASK", critical="NO", recommend=said), "NO-RECOMMENDATION", said)
+        for said in ("(a)", "Option a, because it is simpler", "**a**, because", "a because it is simpler", "a - it is simpler", "Take (a).", "(b) is slower, so (a)"):
+            self.assertEqual(code(1, "ASK", critical="NO", recommend=said, a="Delete every old row"), "DATA", said)
+        self.assertIsNone(code(2, "FIX-CHAIN", critical="NO", a="re-spec the area", context="F-2 MEDIUM, no HIGH finding is open"))
+        # an open HIGH finding: only another round or a re-spec goes without a person
+        for a, want in (("one extension round", None), ("re-spec that area", None), ("Go on with F-1 left open and listed in the PR", "HIGH"),
+                        ("Stop fixing, continue to QA with F-1 noted", "HIGH"), ("Go on to QA and open pull request with F-1 listed", "HIGH")):
+            self.assertEqual(code(1, "LOOP-LIMIT", critical="NO", a=a, context="F-1 HIGH: token leak; round 3 failed"), want, a)
         esc(1, "CI-STUCK")
-        self.assertEqual(code(2, "CI-STUCK"), "NO-RECOMMENDATION")  # its recommendation was taken once
+        self.assertEqual(code(2, "CI-STUCK", critical="NO"), "NO-RECOMMENDATION")  # its recommendation was taken once
         # what the recommended choice does, whatever the file claims
         for want, a in (("DATA", "delete the old rows"), ("DATA", "migrate the production database"), ("SECRETS", "ask for the API key"),
                         ("ACCESS", "open the export without a login"), ("SCOPE", "drop AC-3"), ("HIGH", "ship F-1 (HIGH) as a known risk"),
                         ("SOURCE", "use a stand-in icon"), (None, "add a column; no row is lost"), (None, "remove the unused helper")):
             self.assertEqual(code(1, "HARD-TO-UNDO", critical="NO", a=a), want, a)
         self.assertEqual(code(1, "FIX-CHAIN", context="a DATA risk stays", critical="NO"), "DATA")
+        spec = self.tmp / "spec.md"
+        for want, line in (  # no COSTLY marker on any of them
+                ("DATA", "What about the old invoices? Options: (a) delete all old customer rows (b) keep them. Recommended: a, because it is simplest."),
+                ("ACCESS", "Who reads? Options: (a) anyone without login can read all invoices (b) admins. Recommended: (a)."),
+                ("SCOPE", "Which repos? Options: (a) drop the web repo from scope (b) both. **Recommended:** a."),
+                ("DATA", "Which?\n  - (a) delete every old row\n  - (b) keep\n  Recommended: option a"),
+                ("DATA", "Which? Options: (a) x (b) y. Recommended: a\n2. D-2: Which? Options: (a) delete all rows (b) keep. Recommended: a"),
+                ("NO-RECOMMENDATION", "Which? Options: (a) x (b) y."), ("NO-RECOMMENDATION", "Which? Options: (a) x (b) y. Recommended: none."),
+                ("NO-RECOMMENDATION", "Which? Options: (a) x (b) y. **Recommended:** NIL"),
+                (None, "Which? Options: (a) delete all old rows (b) keep them. Recommended: b, because a reader may remain.")):
+            spec.write_text(f"# Spec\n\n## 1 Assumptions and open decisions\n- D-1: {line}\n")
+            self.assertEqual((tempo_asks.critical(spec) or (None,))[0], want, line)
+        # only the recommended option goes without a person
+        spec.write_text("# Spec\n\n## 1 Assumptions and open decisions\n- D-1: Which name? Options: (a) total (b) sum. Recommended: a.\n"
+                        "- D-2: Which side? Options: (a) left (b) right. Recommended: b.\n")
+        kept = esc(1, "ASK", critical="NO", a="keep them")
+        Path(kept).write_text(Path(kept).read_text().replace("leave it", "delete all old rows"))
+        for file, words, question, fits in (
+                (kept, "(a) keep them", "", True), (kept, "yes", "", True), (kept, "(b) delete all old rows", "", False), (kept, "option b", "", False),
+                (kept, "delete all old rows", "", False), (spec, "(a)", "D-1: Which name?", True), (spec, "(a)", "Which side?", False),
+                (spec, "(a)", "", False), (spec, "D-1: a, D-2: b", "", True), (spec, "D-1: a, D-2: a", "", False), (spec, "as recommended", "", True)):
+            self.assertEqual(tempo_asks.not_recommended(file, words, question) is None, fits, (words, question))
+        gate = esc(1, "GATE-SPEC", critical="NO", a="approve")  # the options of the esc file are not those of D-2
+        for words, question, fits in (("(b)", "D-2: Which side?", True), ("(b)", "", False), ("(a), D-2: a", "", False), ("(a), D-2: b", "", True)):
+            self.assertEqual(tempo_asks.not_recommended(gate, words, question) is None, fits, (words, question))
         (self.tmp / "plan.md").write_text("# Plan\n\n## 7 Open decisions\n- D-1: Which name? Options: (a) x (b) y. Recommended: a.\n")
         self.assertEqual(tempo_asks.audience(str(self.tmp / "plan.md")), "session")
         (self.tmp / "plan.md").write_text("# Plan\n\n## 7 Open decisions\n- D-1: Which name? Recommended: NIL\n")

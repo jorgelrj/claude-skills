@@ -33,6 +33,7 @@ An Investigation gets rule ANSWERS: Questions holds 1 to 6 `- Q-n:` lines, each 
 answer for a question Questions lacks.
 A Findings document also gets rule BLOCKING: every confirmed MEDIUM has a Failure scenario and a
 `Blocking: yes|no` line, and a `Blocking: yes` MEDIUM names what it breaks and why it can't wait.
+An unanswered Escalation gets rule CRITICAL: §2 holds one plain `Critical: <code>` line, which decides whose answer it needs.
 A Raw Findings document gets rules READING and SETASIDE: a `- Reading:` line sets the reviewer's interpretation of the
 request beside the behaviour the diff ships, and is there for the SPEC lens and for CORRECTNESS at QUICK or SLICE depth; each `## 4 Set aside`
 line is in the three-part form. A raw findings file written before §4 existed passes without it (ADDED_LATER).
@@ -222,6 +223,8 @@ def check_file(path, templates):
         check_assumptions(found, ASSUMPTION_SECTIONS[kind], kind == "spec", add)
     if kind in COSTLY_TYPES:
         check_costly(lines, add)
+    if kind == "escalation":
+        check_critical(found, add)
     if kind == "work order":
         for i, what, text in tempo_affected.order_lines("\n".join(lines)):
             if what == "BAD":
@@ -353,6 +356,20 @@ def check_costly(lines, add):
                 "'... Recommended: <x>, because <reason>. COSTLY: DATA|ACCESS|CONTRACT: <why all three conditions hold>'")
     if len(hits) > 3:
         add(hits[3], "COSTLY", f"{len(hits)} COSTLY questions: at most 3, each passing the three conditions on its own")
+
+
+def check_critical(found, add):
+    """An open escalation says whether its recommendation touches the critical list; an answered one (it may be from an
+    older TEMPO) is not held to it. The codes are the template's."""
+    part = {f["num"]: f for f in found}
+    answer = "\n".join(part[6]["body"]).strip() if 6 in part else ""
+    if 2 not in part or answer and not NIL_RE.match(answer):
+        return
+    with open(os.path.join(TEMPLATE_DIR, "escalation.md"), encoding="utf-8") as fh:
+        codes = re.findall(r"[A-Z-]{2,}", re.search(r"^Critical: \{\{([^:]*):", fh.read(), re.M).group(1))
+    said = [m.group(1) for x in part[2]["body"] for m in [re.match(r"Critical:\s*([A-Z-]+)(?!\s*\|)\b", x)] if m]
+    if len(said) != 1 or said[0] not in codes:
+        add(part[2]["line"], "CRITICAL", f"§2 needs one plain line 'Critical: <code>', the code one of {', '.join(codes)}")
 
 
 def blank(text):

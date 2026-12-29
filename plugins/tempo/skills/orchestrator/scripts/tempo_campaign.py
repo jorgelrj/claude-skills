@@ -128,7 +128,7 @@ Usage: tempo_campaign.py <command> ...
                        with TEMPO_FLEET_NOTIFY_LINE=0.
                        --by session (answer and resume NODE): the words are the campaign session's own pick, not
                        yours: they reach the worker marked so, and summary.md lists them. Refused for a question of
-                       the critical list (tempo_asks.critical).
+                       the critical list (tempo_asks.critical), and for an option that is not the recommended one.
   answer ID NODE -- <text>
                        `tempo_fleet.py answer <key> -- <text>` for the node's open question, or a new decision for a
                        RUNNING node (as resume NODE -- <text>). Refused as a resume is. Queued like a resume when the node is WAITING, or
@@ -4738,7 +4738,7 @@ def node_cmd(cid, nid, verb, words, by=None):
         raise Refused("no answer: answer ID NODE -- <text>")
     pick = text if by == "session" and text else None
     if pick:
-        why = tempo_asks.pick_refused(n.get("task_dir"))
+        why = tempo_asks.pick_refused(n.get("task_dir"), pick)
         if why:
             raise Refused(f"{nid}: {why}; nothing sent")
         text = SESSION_PICK + pick
