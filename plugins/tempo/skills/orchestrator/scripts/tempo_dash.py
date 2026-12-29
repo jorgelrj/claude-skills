@@ -606,6 +606,7 @@ def waiting_body(found, unread=(), check=False):
     items, bad = [], [{"where": u["dir"], "why": u["why"]} for u in unread]
     by_dir = {t["dir"]: t for t in found}
     done, keys = set(), set()  # the task folders and fleet keys that were judged
+    told = set()  # the PRs a campaign names as ones that cannot merge
 
     def real(d):
         return str(Path(d).resolve()) if d else None
@@ -640,6 +641,8 @@ def waiting_body(found, unread=(), check=False):
         done.update(real(d) for d in taken)
         for nd in needs:
             d = real(nd["task_dir"])
+            if nd["kind"] == "blocked-pr":
+                told.add(nd["pr"])
             what, who, file, since = nd["text"], "you", nd["question"], nd["ended"]
             fill = nd["actions"][0]["fill"] if nd["actions"] else ""
             st, task = state(d), None
@@ -750,10 +753,10 @@ def waiting_body(found, unread=(), check=False):
 
     def prs():
         """Drop what a merge settled, and list the PRs of finished tasks that no campaign lists."""
-        nodes = set()  # a campaign that has not ended lists its own
+        nodes = set()  # a campaign lists its own, also for a day after its end (tempo_campaign.person_waits)
         import tempo_campaign
         for rec in tempo_campaign.records([]):
-            if rec["state"] not in tempo_campaign.FINAL_STATES:
+            if rec["state"] != "STOPPED" and tempo_campaign.listed(rec, 24, tempo_campaign.now()):
                 nodes |= {real(n["task_dir"]) for n in rec["nodes"].values() if n.get("task_dir")}
         ended = [t for t in found if t["state"].get("status") == "DONE" and t["dir"] not in nodes]
         targets = [(i["pr"], i["in"]) for i in items if i.get("pr")]
@@ -792,6 +795,8 @@ def waiting_body(found, unread=(), check=False):
             below = [b["url"] for b in st.get("below") or [] if (b.get("url") or "-") != "-" and not over(b["url"])]
             for e in open_prs(st):
                 url, words = e["url"], merge_words(looks.get(e["url"]))
+                if url in listed and st.get("linked"):  # out of line: those below wait with it, one request per stack
+                    upper.update(dict.fromkeys(below, url))
                 if url in listed or not words:
                     continue
                 if below and e.get("main", True):
@@ -814,7 +819,16 @@ def waiting_body(found, unread=(), check=False):
                 str(Path(t["dir"]).parent.parent), since=t["mtime"], source="pr", key=f"pr|{url}", pr=url)
             items[-1].update(unsure=unsure or None, told=["desktop"] if st.get("fleet") else None)  # the fleet's DONE banner
 
-    for name, part in (("campaigns", campaigns), ("fleet", fleet), ("tasks", sessions), ("asks", questions), ("PRs", prs)):
+    def stacks():
+        import tempo_base
+        for d, st, low, url in tempo_base.out_of_line([(t["dir"], t["state"]) for t in found]):
+            if st["pr"] not in told | {i["pr"] for i in items}:
+                add("blocked-pr", f"{Path(d).parent.parent.name}/{Path(d).name}",
+                    f"{st['task_branch']} (PR {st['pr']}) lacks the last change of the PR below it, {url} ({low}): update that branch before "
+                    f"you merge the stack", f"/tempo:feature --onto {Path(d).name} move the PR onto its new base", str(Path(d).parent.parent),
+                    source="pr", key=f"pr|{st['pr']}", pr=st["pr"])
+
+    for name, part in (("campaigns", campaigns), ("fleet", fleet), ("tasks", sessions), ("asks", questions), ("stacks", stacks), ("PRs", prs)):
         try:
             part()
         except Exception as e:  # noqa: BLE001 - one part that fails never hides the others

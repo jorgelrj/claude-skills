@@ -61,7 +61,7 @@ The page asks `/api/campaigns` with every `/api/tasks` poll. It reads only the c
 
 - open questions and gates, a campaign node's included, and a question that a campaign or fleet session asked by itself (the start of a campaign, a skip, a change of scope);
 - PRs you have to merge: a campaign's, and those of every other finished task. For a stack that GitHub linked it names only the top one, whose merge takes those below it too. A chained PR that could not be linked appears once the one below has merged;
-- PRs that cannot merge (a conflict, a base that moved on, a red check, a changes request), and PRs that are stuck in CI;
+- PRs that cannot merge (a conflict, a base that moved on, a red check, a changes request, a branch of a stack that lacks the last change of the PR below it), and PRs that are stuck in CI;
 - workers that are blocked, stalled or lost their supervisor, failed campaign nodes, sessions that ended in the middle of a task, and answers a worker did not take.
 
 Each wait is listed once: by its campaign, else its fleet worker, else its task. A task that ended with something else left (an unmet criterion, say) is under NEEDS YOU in `list`, not here.

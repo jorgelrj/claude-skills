@@ -176,7 +176,7 @@ def sync(body, begun=0.0):
             if (looks.get(a["key"][3:]) or {}).get("state") in tempo_dash.CLOSED:
                 return False  # GitHub settled it
             # a campaign or a finished task lists it, whichever wrote the row
-            return any(w == "PRs" or w.startswith("campaign") or os.path.isabs(w) for w in lost)
+            return any(w in ("PRs", "stacks") or w.startswith("campaign") or os.path.isabs(w) for w in lost)
         if a["source"] in ("campaign", "fleet"):
             return any(w.startswith(a["source"]) for w in lost)
         return any(w == "tasks" or w == a["item"].get("dir") or os.path.isabs(w) for w in lost)

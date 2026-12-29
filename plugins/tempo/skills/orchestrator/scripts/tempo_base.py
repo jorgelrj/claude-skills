@@ -71,6 +71,9 @@ run. It refuses when QA did not pass, or code changed between the head QA saw an
   BELOW: MOVED <branch> <what happened>               one per branch, then MERGED: and MERGED-IN: lines as above and
   ONTO: <commit>  PR-BASE: <branch>                   rebase onto it (tempo_integrate.py --kind REBASE --onto <commit>)
   SET: <options>                                      then, for `tempo_state.py set`, as they are
+  BELOW: REBASED <task branch> to <commit> by GitHub  after the BELOW: MOVED lines, in place of ONTO: once a lower PR of a
+                                                      GitHub stack merged, GitHub rebased the task's own PR too. Its change
+                                                      is the same: put the task branch on that commit, then SET:
   BELOW: CLOSED <branch> <PR url>                     closed without a merge: the task keeps the commits it holds of it.
                                                       With MOVED lines too when another one moved
   BELOW: UNKNOWN <why>                                no answer from the remote or gh: ask again later
@@ -672,6 +675,64 @@ class Below:
                [f"MERGED-IN: {b} {tip[:10]} {url}" for b, tip, url in holds if b != onto]
 
 
+def pr_state(st):
+    """OPEN, MERGED or CLOSED, as the task's record has its main PR; None without one."""
+    main = next((e for e in st.get("prs") or [] if isinstance(e, dict) and e.get("main")), None)
+    return (main or {}).get("state") or ("OPEN" if st.get("pr") else None)
+
+
+def holds(repo, st, branch):
+    """Whether the task's own pushed branch holds the last push of `branch`; None when git cannot say. Reads only what this
+    checkout last saw of the remote."""
+    mine = st.get("task_branch")
+    if not mine or not branch:
+        return None
+    try:
+        remote = pick_remote(str(repo), mine, None) or "origin"
+        code = git(str(repo), "merge-base", "--is-ancestor", *(f"refs/remotes/{remote}/{b}" for b in (branch, mine)), check=False).returncode
+    except (OSError, RuntimeError, subprocess.TimeoutExpired):
+        return None
+    return {0: True, 1: False}.get(code)
+
+
+def lacks(repo, st, among):
+    """The branch of `among` below the task whose last push the task's own pushed branch does not hold, else None. For a PR in
+    a GitHub stack: GitHub keeps calling one CLEAN that fell behind the one below it."""
+    if not st.get("linked"):
+        return None
+    return next((x["branch"] for x in st.get("below") or [] if x["branch"] in among and holds(repo, st, x["branch"]) is False), None)
+
+
+def out_of_line(tasks):
+    """[(folder, state, the lower branch, the lower PR)] of each ended task whose stacked PR lacks the last push of the PR
+    below it. tasks: [(folder, state)]. A lower PR that is still being changed is not judged yet."""
+    ended = [(d, st) for d, st in tasks if st.get("status") == "DONE" and pr_state(st) == "OPEN"]
+    urls, out = {st.get("pr") for _, st in ended}, []
+    for d, st in ended:
+        low = lacks(Path(d).parent.parent, st, {x["branch"] for x in st.get("below") or [] if x.get("url") in urls})
+        if low:
+            out.append((d, st, low, next(x["url"] for x in st["below"] if x["branch"] == low)))
+    return out
+
+
+def rebased(below, st, onto):
+    """(the new head, the commit its own work begins at) when GitHub itself rebased the task's PR onto `onto`, as it does with
+    the rest of a stack after the merge of a lower PR; None when the branch did not move, or holds other changes."""
+    branch, repo = st.get("task_branch"), below.repo
+    mine, tip = rev(repo, f"refs/heads/{branch}") if branch else None, below.tip(branch) if branch and st.get("pr") else None
+    if not (mine and tip and st.get("base_commit")) or ancestor(repo, mine, tip) or ancestor(repo, tip, mine):
+        return None
+    base = git(repo, "merge-base", tip, below.tip(onto), check=False).stdout.strip()
+
+    def patch(a, b):  # byte for byte, without the blob names and line numbers: `git patch-id` takes a change of indentation for none
+        r = subprocess.run(["git", "-C", str(repo), "diff", "--no-ext-diff", "--no-textconv", "--no-color", "--no-renames", "--full-index",
+                            "--binary", a, b], capture_output=True, timeout=60)
+        if r.returncode:
+            raise RuntimeError(f"git diff {a[:10]} {b[:10]}: {r.stderr.decode('utf-8', 'replace').strip()}")
+        return [b"@@" if x.startswith(b"@@ ") else x for x in r.stdout.split(b"\n") if not x.startswith(b"index ")]
+    return (tip, base) if base and base != tip and patch(st["base_commit"], mine) == patch(base, tip) else None
+
+
 def pick(a):
     needs = [b for b in re.split(r"[,\s]+", a.needs) if b]
     try:
@@ -715,6 +776,11 @@ def below_command(a):
                 moved.append(f"BELOW: MOVED {x['branch']} {x['head'][:10]}..{now[x['branch']][:10]}")
         if not moved and not a.force:
             print("\n".join(gone or ["BELOW: SAME"]))
+            return 0
+        github = rebased(below, st, onto) if st.get("linked") and moved and len(holds) < 2 else None
+        if github:
+            print("\n".join([*gone, *moved, *below.notes(onto, holds, merged), f"BELOW: REBASED {st['task_branch']} to {github[0]} by GitHub",
+                             f"SET: {below.options(onto, holds, github[1])}"]))
             return 0
         head = below.start(onto, holds, str(Path(a.task).resolve()))
     except Clash as e:

@@ -126,9 +126,10 @@ class Asks(unittest.TestCase):
         self.campaign(self.done("T-1", 1))
         self.looks = {URL.format(1): GREEN}
         self.assertIn("WAITS: A-1 campaign camp-1/A", self.lines()[0])
-        tempo_state.change_record("campaign", "camp-1", lambda r: r.update(state="DONE", ended=time.time()))
-        [line] = self.lines()
-        self.assertIn("WAITS: A-1 root/T-1", line)
+        for ago, where in ((0, "campaign camp-1/A"), (25 * 3600, "root/T-1")):  # the campaign lists it for a day
+            tempo_state.change_record("campaign", "camp-1", lambda r: r.update(state="DONE", ended=time.time() - ago))
+            [line] = self.lines()
+            self.assertIn(f"WAITS: A-1 {where}", line)
         for part in ("open_prs", "live_cache"):  # its folder, or the PRs, cannot be read: nothing was settled
             with mock.patch.object(tempo_dash, part, side_effect=[RuntimeError("x")] if part == "open_prs" else [{}, RuntimeError("x"), {}]):
                 self.lines(check=False)
