@@ -3728,7 +3728,7 @@ class Body(Base):
         need = c["needs_you"][0]
         self.assertEqual(need, {"node": "A", "key": "A", "kind": "question", "text": "A waits at SPEC",
                                 "question": "/r/.tempo/A/esc-1.md", "pr": None,
-                                "actions": [{"label": "Answer", "fill": "/tempo:campaign answer camp-1 A "}]})
+                                "actions": [{"label": "Answer", "fill": "/tempo:campaign answer camp-1 A "}], "session": False})
         self.assertEqual(tc.status_body("camp-1")["campaigns"][0]["id"], "camp-1")
         self.assertEqual(tc.status_body("nope")["campaigns"], [])
 

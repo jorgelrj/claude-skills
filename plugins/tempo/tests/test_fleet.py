@@ -3950,9 +3950,9 @@ class Watch(Base):
         self.record("A-1", status="WAITING", reason="a question")
         self.record("B-2", status="RUNNING")
         out = self.fleet("status", "--wait")  # fleet-wide, one-shot: returns at the first change
-        self.assertEqual([x.split("  ")[:2] for x in out.splitlines()], [["A-1", "WAITING"]])
+        self.assertEqual([x.split("  ")[:2] for x in out.splitlines()], [["A-1", "WAITING"], ["NEEDS JORGE: A-1"]])
         out = self.fleet("status", "--watch", "--max", "0.1")  # nothing new: it ends only at --max
-        self.assertEqual(out.splitlines(), ["FLEET: the watcher ends after 0.1 s; start it again to keep watching"])
+        self.assertEqual(out.splitlines(), ["OPEN: 1 still open: A-1 WAITING a question (Jorge)", "FLEET: the watcher ends after 0.1 s; start it again to keep watching"])
         self.assertIn("takes no KEY", self.fleet("status", "--watch", "A-1", code=1))
         out = self.fleet("status", "--wait", "A-1")  # the per-worker wait still works
         self.assertTrue(out.startswith("A-1  WAITING"), out)

@@ -3701,7 +3701,7 @@ def open_line(told):
                 continue
             st = task_state(rec) if rec.get("cwd") else None
             asks = (waiting_line(rec, st) or "").replace("TEMPO WAITING: ", "").replace("\n", ", ") if status == "WAITING" else ""
-            out.append(f"{rec['key']} {status} {asks}".rstrip() + f" ({'session' if needs_who(rec, st, status) == 'SESSION' else 'Jorge'})")
+            out.append(f"{rec['key']} {status} {asks or rec.get('reason') or ''}".rstrip() + f" ({'session' if needs_who(rec, st, status) == 'SESSION' else 'Jorge'})")
         except tempo_state.StoreError:  # watch_step names it
             continue
     return f"OPEN: {len(out)} still open: " + "; ".join(out) if out else ""

@@ -1498,6 +1498,8 @@ def tick_asks(say=print):
         import tempo_dash
         tempo_dash.waiting()
         asks_due(say)
+    except tempo_state.NotImported:
+        pass  # the tick said it
     except Exception as e:  # noqa: BLE001 - the next tick tries again
         log(f"notify: the waiting list: {type(e).__name__}: {str(e)[:200]}")
 

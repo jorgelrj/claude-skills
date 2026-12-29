@@ -84,15 +84,15 @@ At most `limits.max_parallel_tasks` workers (default 3) of one repo (linked work
 
 ### Answers that were not used
 
-A question whose answer the worker did not use comes back as WAITING, with the reason after its `TEMPO WAITING:` line. That takes two minutes at most after the worker went idle. The fleet watcher prints it once more, with `NEEDS JORGE:`, and so does a campaign's `NEEDS JORGE:` line. The channels that alerted you to the question do it once more, one time per question:
+A question whose answer the worker did not use comes back as WAITING, with the reason after its `TEMPO WAITING:` line. With the time between two looks, that takes two minutes at most after the worker went idle. The fleet watcher prints it once more, with `NEEDS JORGE:`, and so does a campaign's `NEEDS JORGE:` line. The channels that alerted you to the question do it once more, one time per question:
 
 | The text | What happened | What to do |
 |---|---|---|
 | `(answer not taken: <why>)` | the worker refused the answer, for example a session's pick where only your word counts (`tempo_state.py wait <dir> <file> --refused WHY`) | answer again; it is a new question, so a bare `resume` does not send the old answer, and it can send a new alert |
-| `(answer sent HH:MM; the question is still open)` | the session has been idle for 2 minutes and the question is still open; it may have asked you back | look at its screen, then answer, or send the same answer again with a bare `resume <KEY>` |
+| `(answer sent HH:MM; the question is still open)` | the session has been idle for 75 seconds and the question is still open; it may have asked you back | look at its screen, then answer, or send the same answer again with a bare `resume <KEY>` |
 | `(its Claude process ended before it used your answer; ...)` | see below | a bare `resume <KEY>` sends it again in a new session |
 
-The 2 minutes are fixed and count for hc and tmux workers. A headless worker's question comes back when its run ends.
+The 75 seconds are fixed and count for hc and tmux workers. A headless worker's question comes back when its run ends.
 
 ### A worker whose Claude process ended
 
