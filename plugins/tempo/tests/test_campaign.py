@@ -37,6 +37,7 @@ import tempo_usage  # noqa: E402
 sys.path.insert(0, str(Path(__file__).resolve().parent))  # session_owner.py
 from session_owner import register  # noqa: E402
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+import _skill  # noqa: E402
 import state_seed  # noqa: E402
 import tempo_state  # noqa: E402
 
@@ -46,8 +47,6 @@ FAKE_FLEET = r'''#!PY
 import json, os, sys, time
 sys.path.insert(0, @SCRIPTS@)
 import tempo_os
-
-import _skill
 f = os.environ["FAKE_FLEET_STATE"]
 a = sys.argv[1:]
 lk = open(f + ".lock", "a+")

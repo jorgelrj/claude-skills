@@ -39,6 +39,7 @@ from test_campaign import hand_session, no_environment, worker_args  # noqa: E40
 from session_owner import register  # noqa: E402
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import _inproc  # noqa: E402
+import _skill  # noqa: E402
 import state_seed  # noqa: E402
 import tempo_state  # noqa: E402
 
@@ -54,8 +55,6 @@ def put(path, text):
 
 HC = r'''#!PY
 import json, os, sys
-
-import _skill
 d = os.environ["FAKE"]
 f = os.path.join(d, "hc.json")
 s = json.load(open(f)) if os.path.exists(f) else {"next": 1, "terms": {}, "sent": [], "down": False}

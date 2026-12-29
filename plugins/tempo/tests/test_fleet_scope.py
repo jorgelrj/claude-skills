@@ -21,6 +21,7 @@ from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import test_campaign  # noqa: E402
+import _skill  # noqa: E402
 import test_fleet  # noqa: E402
 import test_fleet_scope_repro as repro  # noqa: E402
 import tempo_fleet  # noqa: E402
@@ -37,8 +38,6 @@ DISTILL = test_fleet.PLUGIN / "skills" / "distill" / "scripts" / "tempo_distill.
 # a headless worker that writes down the environment it got
 ENV_CLAUDE = r'''#!PY
 import json, os
-
-import _skill
 with open(os.path.join(os.environ["FAKE"], "worker-env.tmp"), "w") as f:
     json.dump(dict(os.environ), f)
 os.replace(f.name, os.path.join(os.environ["FAKE"], "worker-env.json"))
