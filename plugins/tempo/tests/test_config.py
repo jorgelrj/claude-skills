@@ -27,6 +27,7 @@ STATE_DIR = CONFIG.parent / "orchestrator" / "scripts"
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 sys.path.insert(0, str(CONFIG / "scripts"))
 import _inproc  # noqa: E402
+import _skill
 try:
     import tempo_config as _TC  # noqa: E402
 except ImportError:
@@ -297,7 +298,7 @@ class Config(unittest.TestCase):
             self.assertEqual((self.cfg("bars", *paths), self.cfg("targets", "--critical", *paths), self.cfg("cmd", "test_one")), before)
         self.assertNotIn("full_bars", self.cfg("keys", "gates"))
 
-    def test_the_settings_of_the_next_version_pass_and_are_noted(self):
+    def test_the_fast_lane_and_the_test_settings_pass_and_are_checked(self):
         new = OLD.replace("  build: cd", "  test_related: run related {files}\n  build: cd", 1) + (
             "tests:\n  when:\n    - {paths: ['app/lib/**'], run: [app/test/a_test.dart]}\n"
             "    - {paths: [app/web/**], run: app/test/b_test.dart}\n"
@@ -305,8 +306,8 @@ class Config(unittest.TestCase):
             "campaign:\n  delivery: %s\n")
         for delivery in ("stack", "per-node"):
             self.write(new % delivery)
-            out = self.cfg("check")
-            self.assertTrue(out.startswith("NOTE: gates.fast_lane: for the next version of TEMPO; this one does not use it\nPASS: "), out)
+            self.assertTrue(self.cfg("check").startswith("PASS: "))
+            self.assertIs(json.loads(self.cfg("resolve"))["config"]["gates"]["fast_lane"], True)
         self.assertEqual(self.cfg("bars", "--paths", "app/lib/foo.dart"),
                          "BARS: AFFECTED  WHY: code changed\nBUILD: no commands.typecheck\nWHEN: app/test/a_test.dart\n")
         for bad, said in ((new.replace("{files}", "all"), "commands.test_related"),
@@ -316,6 +317,7 @@ class Config(unittest.TestCase):
             self.assertIn(said, self.cfg("check", code=1))
         self.write(OLD)
         self.assertNotIn("NOTE: ", self.cfg("check"))
+        self.assertIs(json.loads(self.cfg("resolve"))["config"]["gates"]["fast_lane"], False)
 
     def test_a_task_watches_its_pr_by_default_and_an_old_merge_wait_is_only_noted(self):
         limits = json.loads(self.cfg("resolve"))["config"]["limits"]
@@ -448,7 +450,7 @@ class Config(unittest.TestCase):
     def test_triage_and_orchestrator_never_skip_a_ticket_body_silently(self):  # #164
         root = CONFIG.parent.parent
         triage = (root / "agents" / "triage.md").read_text()
-        orch = (root / "skills" / "orchestrator" / "SKILL.md").read_text()
+        orch = _skill.orchestrator()
         for text in (triage, orch):
             self.assertIn("ticket <KEY>", text)
             self.assertIn("TICKET-READ: FAILED", text)
@@ -1267,6 +1269,26 @@ class Config(unittest.TestCase):
         for key in ("state.db.backend", "state.db.location", "state.db.password_env"):
             self.assertEqual(rows.get(key, [None])[0], "machine", key)
 
+    def test_pr_size_warns_and_leaves_out_lockfiles_and_generated_files(self):
+        def git(*args):
+            return subprocess.run(["git", "-C", str(self.repo), "-c", "user.email=t@example.test", "-c", "user.name=t", *args],
+                                  capture_output=True, text=True, check=True).stdout.strip()
+
+        def commit(**files):
+            for name, lines in files.items():
+                p = self.repo / name.replace("__", ".")
+                p.write_text("x\n" * lines)
+                git("add", str(p))
+            git("commit", "-q", "-m", "x")
+            return git("rev-parse", "HEAD")
+        base = commit(a__py=1)
+        head = commit(b__py=30, test_b__py=20, yarn__lock=5000, model__g__dart=5000)
+        size = ("pr-size", "--base", base, "--head", head)
+        self.assertEqual(self.cfg(*size).strip(), "PR-SIZE: OK  LINES: 50 of 2000  FILES: 2 of 100")
+        (self.repo / ".tempo" / "config.yaml").write_text("version: 1\npr:\n  review_max_lines: 40\n  review_max_files: 0\n")
+        self.assertEqual(self.cfg(*size).strip(), "PR-SIZE: OVER  LINES: 50 of 40  FILES: 2 of off")
+        self.assertIn("PR-SIZE: UNKNOWN", self.cfg("pr-size", "--base", "nope", "--head", head))
+
     def test_keys_name_the_file_and_record_keeps_a_rerun_unchanged(self):
         local = self.repo / ".tempo" / "config.local.yaml"
         local.write_text("limits:\n  max_parallel_builders: 1\n")
@@ -1277,7 +1299,7 @@ class Config(unittest.TestCase):
         self.assertEqual(rows["docs.rules"]["file"], "default")
         self.assertEqual({r["flag"] for r in rows.values()}, {"UNRECORDED"})
         self.cfg("keys", "limits.qa", code=1)  # a prefix matches whole parts: limits.qa is not limits.qa_rounds
-        self.assertEqual(len(self.cfg("keys", "pr", "distill").splitlines()), 17)
+        self.assertEqual(len(self.cfg("keys", "pr", "distill").splitlines()), 19)
         self.assertEqual(self.cfg("keys", "limits.qa_rounds"), "limits.qa_rounds\t3\tdefault\t-\tUNRECORDED\n")
         self.cfg("keys", "nothing", code=1)
 

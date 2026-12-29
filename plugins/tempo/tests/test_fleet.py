@@ -39,6 +39,7 @@ from test_campaign import hand_session, no_environment, worker_args  # noqa: E40
 from session_owner import register  # noqa: E402
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import _inproc  # noqa: E402
+import _skill  # noqa: E402
 import state_seed  # noqa: E402
 import tempo_state  # noqa: E402
 
@@ -752,7 +753,7 @@ class Backend(Base):
     def test_the_escalation_step_and_the_resume_reshow_exclude_fleet_workers_from_the_dialog(self):
         # #226, #233: the orchestrator's dialog step (4.2 step 3.1) and resume's re-show of an open escalation
         # (commands/resume.md step 5) must say a fleet worker never opens the dialog.
-        skill = (PLUGIN / "skills" / "orchestrator" / "SKILL.md").read_text()
+        skill = _skill.orchestrator()
         step = next(x for x in skill.splitlines() if x.startswith("3.1 IF the AskUserQuestion tool is available"))
         self.assertIn("fleet", step.lower(), step)
         resume = (PLUGIN / "commands" / "resume.md").read_text()
@@ -760,7 +761,7 @@ class Backend(Base):
         self.assertIn("fleet", reshow.lower(), reshow)
 
     def test_a_fleet_worker_text_never_opens_the_dialog(self):
-        skill = (PLUGIN / "skills" / "orchestrator" / "SKILL.md").read_text()
+        skill = _skill.orchestrator()
         step = next(x for x in skill.splitlines() if x.startswith("3.1 IF the AskUserQuestion tool is available"))
         self.assertIn("TEMPO_FLEET", step)
         self.assertIn("never opens the dialog", step)
@@ -785,7 +786,7 @@ class Backend(Base):
         self.assertIn("AskUserQuestion", reshow[two:])
         self.assertIn("end the turn", reshow[three:])
         self.assertIn("same turn", reshow)
-        skill = (PLUGIN / "skills" / "orchestrator" / "SKILL.md").read_text()
+        skill = _skill.orchestrator()
         step = next(x for x in skill.splitlines() if x.startswith("3.1 IF the AskUserQuestion tool is available"))
         for word in ("after the message", "same turn", "end the turn"):
             self.assertIn(word, step)
@@ -794,7 +795,7 @@ class Backend(Base):
         # #249: the model does not reliably write the message as its own text, and a dialog covers it anyway
         resume = (PLUGIN / "commands" / "resume.md").read_text()
         reshow = next(x for x in resume.splitlines() if "as orchestrator 4.2 step 3 says" in x)
-        skill = (PLUGIN / "skills" / "orchestrator" / "SKILL.md").read_text()
+        skill = _skill.orchestrator()
         step = next(x for x in skill.splitlines() if x.startswith("3.1 IF the AskUserQuestion tool is available"))
         for text in (reshow[reshow.find("(2)"):], step[step.find("question text"):]):
             self.assertIn("question text", text)
@@ -4521,7 +4522,7 @@ class Wiring(Base):
         self.assertNotIn("Load the TEMPO `orchestrator` skill", cmd)
         self.assertIn("Load the TEMPO `triage-rubric` skill", cmd)
         self.assertIn("/../orchestrator", cmd)
-        orch = (PLUGIN / "skills" / "orchestrator" / "SKILL.md").read_text()
+        orch = _skill.orchestrator()
         # fleet step 1 copies orchestrator 0.7, 0.22 and 0.5.1: each definition must match word for word
         cfg = re.search(r"^0\.7 Config script: `<cfg>` is (`[^`]+`) when `uv` is on PATH, else (`[^`]+`)", orch, re.M)
         fleet = re.search(r"^0\.22 Fleet script: `<fleet>` is (`[^`]+`)", orch, re.M)

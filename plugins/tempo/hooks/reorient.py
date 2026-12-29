@@ -4,7 +4,7 @@
 Compaction keeps a summary of the conversation, not the orchestrator skill's rules for the stage a task is in. A run
 that goes on from the summary alone can skip a check the stage owes. This hook adds one context note per open task:
 its stage and status, the orchestrator SKILL.md sections that stage runs under (plus §2, after every stage, and §4,
-gates and escalations), the command that shows its state and its next action.
+gates and escalations), the files under references/ that hold the sections of a rare case, the command that shows its state and its next action.
 
 Which tasks: the open ones this session registered (tempo_procs.py's session registry); when it has none, the open
 ones under the .tempo/ folders of the working directory and the folders above it. An ended task (DONE, FAILED,
@@ -22,6 +22,7 @@ fires on compact: each prints its own JSON, and Claude Code shows both.
 """
 import json
 import os
+import re
 import sys
 from pathlib import Path
 
@@ -29,12 +30,13 @@ HERE = Path(__file__).resolve().parent
 PLUGIN = HERE.parent
 SCRIPTS = PLUGIN / "skills" / "orchestrator" / "scripts"
 SKILL = PLUGIN / "skills" / "orchestrator" / "SKILL.md"
+REFERENCES = SKILL.parent / "references"
 ENDED = {"DONE", "FAILED", "ABORTED", "DROPPED"}
 
 # The orchestrator SKILL.md sections each stage runs under.
 SECTIONS = {
     "TRIAGE": ["3.1"], "EXPLORE": ["3.2"], "INVESTIGATE": ["3.3"], "REPRODUCE": ["3.4"], "ROOT-CAUSE": ["3.5"],
-    "SPEC": ["3.6"], "HANDOFF": ["3.7"], "PLAN": ["6.5"], "PLANNED": ["3.13", "3.14"], "SLICES": ["9"],
+    "SPEC": ["3.6", "3.7"], "HANDOFF": ["3.7"], "PLAN": ["6.5"], "PLANNED": ["3.13", "3.14"], "SLICES": ["9"],
     "BUILD": ["3.8"], "INTEGRATE": ["3.9"], "REVIEW": ["3.10"], "QA": ["3.11"], "SHIP": ["3.12"],
     "CI-WAIT": ["3.12.1"], "REPOS": ["6.6"], "JOINT-QA": ["6.7"],
 }
@@ -104,11 +106,32 @@ def sections(s):
     return secs
 
 
+def reference(sec):
+    """The file under references/ that holds the section `sec`, "" when SKILL.md itself does."""
+    held = re.compile(rf"^(?:#+ )?{re.escape(sec)} ", re.M)
+    return next((p.name for p in sorted(REFERENCES.glob("*.md")) if held.search(p.read_text(encoding="utf-8"))), "")
+
+
+def references(s, secs):
+    """The files under references/ this task goes on with: its sections' own, and those its state calls for."""
+    out = [reference(x) for x in secs]
+    if s.get("stage") == "CI-WAIT" and not (s.get("next") or "").startswith("CI-WAIT: watch"):
+        out.append("ci-rounds.md")
+    if s.get("fast"):
+        out.append("fast-lane.md")
+    if s.get("below"):
+        out.append("stacked.md")
+    if len(s.get("prs") or []) > 1:
+        out.append("several-prs.md")
+    return [x for x in dict.fromkeys(out) if x]
+
+
 def note(d, s):
     secs = sections(s)
     where = ", ".join(f"§{x}" for x in secs) + (" and " if secs else "")
+    files = "".join(f", {(REFERENCES / x).as_posix()}" for x in references(s, secs))
     line = (f"- {s.get('task') or d.name} ({d.as_posix()}): stage {s.get('stage')}, status {s.get('status')}. "
-            f"Re-read {where}§2 and §4, and run `python3 {(SCRIPTS / 'tempo_state.py').as_posix()} show {d.as_posix()}`, "
+            f"Re-read {where}§2 and §4{files}, and run `python3 {(SCRIPTS / 'tempo_state.py').as_posix()} show {d.as_posix()}`, "
             "before the next step.")
     if s.get("status") == "WAITING-ON-JORGE" and s.get("waiting"):
         line += f" It waits on Jorge: {(d / s['waiting']).as_posix()}; ask again only as §4.2 says."

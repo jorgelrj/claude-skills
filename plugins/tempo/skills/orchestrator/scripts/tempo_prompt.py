@@ -54,12 +54,12 @@ ROLES = {
     "builder": (DOCS + RUNS + COMMIT + ["qa", "test_one", "typecheck", "lint", "lint_scoped"], "work-report.md", True),
     "integrator": (DOCS + RUNS + COMMIT + ["test_one", "typecheck", "build", "lint", "build_scoped", "lint_scoped"], "integration.md", True),
     "reviewer": (DOCS + ["rules files", "test_one"], "raw-findings.md", True),
-    "verifier": (DOCS, "findings.md", False),
     "qa": (DOCS + RUNS + ["qa", "test_one", "lint"], "qa.md", True),
 }
 # (role, mode or None for every mode): fields the caller must give
 REQUIRED = {
     ("scout", None): ["lens"],
+    ("architect", "SPEC+HANDOFF"): ["lane", "base", "tree", "bars command", "split limits"],
     ("builder", "BUILD"): ["worktree", "branch"],
     ("builder", "FIX"): ["worktree", "branch", "fold fixes", "PR open"],
     ("builder", "PREFLIGHT"): ["task branch"],
@@ -67,13 +67,12 @@ REQUIRED = {
     ("integrator", "REBASE"): ["task branch", "old base", "new base", "integration worktree"],
     ("integrator", "UPDATE"): ["task branch", "base branch", "integration worktree"],
     ("reviewer", None): ["lens"],
-    ("verifier", "FINDINGS"): ["base", "head", "round kind"],
     ("qa", None): ["head", "integration worktree"],
     ("reproducer", None): ["base", "repro branch", "budget"],
 }
 MODES = {"architect": ["SPEC", "HANDOFF", "SPEC+HANDOFF", "PLAN", "AMEND"], "builder": ["PREFLIGHT", "BUILD", "FIX"],
          "integrator": ["MERGE", "REBASE", "UPDATE"], "reproducer": ["BUG", "REPRODUCE", "ROOT-CAUSE"],
-         "verifier": ["FINDINGS", "REPRO-CHANGE", "AUDIT"], "investigator": ["HYPOTHESES", "QUESTIONS"]}
+         "investigator": ["HYPOTHESES", "QUESTIONS"]}
 COMMANDS = ["test_one", "typecheck", "build", "lint", "build_scoped", "lint_scoped"]
 
 
@@ -172,7 +171,7 @@ def make(d, a):
         L.insert(2, "You go on with the task you already have. Everything your first prompt gave you still holds, except what this one changes.\n")
     else:
         path = d / "prompts" / f"{a.label}.md"
-        if template and fields.get("lens") != "DOCS-DELIVERY":
+        if template and fields.get("lens") not in ("DOCS-DELIVERY", "HIGH-CHECK", "REPRO-CHANGE"):
             L.append(f"- Template: {TEMPLATES / template}")
         elif a.role in ("architect", "investigator"):
             L.append(f"- Templates: {TEMPLATES}")
@@ -180,7 +179,7 @@ def make(d, a):
         L.append(f"- Document standard: {SKILLS / 'document-standard' / 'SKILL.md'}")
         if a.role in ("triage", "architect", "qa"):
             L.append(f"- Triage rubric: {SKILLS / 'triage-rubric' / 'SKILL.md'}")
-        if a.role in ("reviewer", "verifier", "architect"):
+        if a.role in ("reviewer", "architect"):
             L.append(f"- Review rules: {SKILLS / 'review-rules' / 'SKILL.md'}")
         if "docs line" in facts:
             L.append(f"- Docs skill: {SKILLS / 'docs' / 'SKILL.md'}")

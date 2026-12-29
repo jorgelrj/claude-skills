@@ -896,8 +896,7 @@ def queue_line(waits):
 # ---------------------------------------------------------------- text
 
 def section(text, n):
-    m = re.search(rf"^##\s+{n}\b[^\n]*\n(.*?)(?=^##\s|\Z)", text or "", re.M | re.S)
-    return clean(m.group(1)) if m else ""
+    return clean(tempo_state.section(text or "", n))
 
 
 def clean(s):

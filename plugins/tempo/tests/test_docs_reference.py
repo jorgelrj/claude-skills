@@ -67,6 +67,15 @@ class ReferenceRowsTest(unittest.TestCase):
         self.assertEqual(sorted(commands - named), [], "commands with no row in docs/commands.md")
         self.assertEqual(sorted(named - commands), [], "rows in docs/commands.md for commands that do not exist")
 
+    def test_the_docs_give_the_security_review_the_scripts_reasons(self):
+        """tempo_sensitive.py decides (review-rules 2.2), and a dependency or outside input alone is none of its codes."""
+        plugin, said = Path(__file__).resolve().parents[1], []
+        for p in (plugin / "README.md", *sorted((plugin / "docs").glob("*.md"))):
+            said += re.findall(r"(?i)(?:plus security when|security review joins)[^.)]*", p.read_text(encoding="utf-8"))
+        self.assertGreaterEqual(len(said), 3)
+        for words in said:
+            self.assertNotRegex(words, r"dependency|\binput\b|\bauth\b")
+
     def test_every_agent_and_skill_has_a_row(self):
         rows = set(table_rows(DOCS / "internals.md"))
         agents = {f"`agents/{p.name}`" for p in (PLUGIN / "agents").glob("*.md")}

@@ -28,23 +28,24 @@ Every artifact follows the `document-standard` skill: structured markdown in the
 | `prompts/<label>.md`, `prompts/<label>-<mode>.md` (a continuation) | none | orchestrator | orchestrator after a restart |
 | `decisions.md` | none, generated | `tempo_state.py decide` | Jorge, copied into the PR body (autopilot only) |
 | `task.md` | `task.md` | triage | everyone downstream |
-| `context.md` | `context.md` | orchestrator, merged from scout reports | architect |
+| `context.md` | `context.md` | `tempo_search.py`; the orchestrator merges scout reports into it | architect |
 | `hypotheses.md` | `hypotheses.md` | reproducer (mode BUG), or investigator | reproducer |
 | `repro.md` | `repro.md` | reproducer (sections 1–4), then reproducer in root-cause mode (5–9) | architect, builder via Work Order, reviewers, qa |
 | `spec.md` | `spec.md` | architect | Jorge (gate), reviewers, qa |
-| `wo-NN.md` | `work-order.md` | architect | one builder; the verifier, for owners |
+| `wo-NN.md` | `work-order.md` | architect | one builder; `tempo_findings.py`, for owners |
 | `report-NN.md` | `work-report.md` | builder | integrator |
 | `integration.md` | `integration.md` | `tempo_integrate.py`, or integrator | reviewers, qa |
 | `integration-docs-N.md` | `integration.md` | `tempo_integrate.py` (or integrator, for an ACK list), a FIX under `BARS: NONE` (`integration.md` keeps the last code integrate) | orchestrator (SHIP reads the newest) |
-| `review/<lens>-rN.md` | `raw-findings.md` | reviewer | verifier |
-| `review/order-NN.md` | `raw-findings.md` | reviewer (lens ORDER) | the order's builder (FIX), the SPEC reviewer |
+| `review/<lens>-rN.md` | `raw-findings.md` | reviewer | `tempo_findings.py merge` |
+| `review/check-<round>.md` | none: one verdict line per HIGH candidate (review-rules §3.8) | reviewer (lens HIGH-CHECK), only for a round with a HIGH candidate | `tempo_findings.py merge` |
+| `review/order-NN.md` | `raw-findings.md` | reviewer (lens ORDER), only for an order marked `check: owed` (orchestrator 3.8) | the order's builder (FIX), the SPEC reviewer |
 | `review/docs-delivery-N-K.md` | none: a `DOC:` line, then the DOCS-DELIVERY proposals (`FILE` / `ANCHOR` / `REPLACE-WITH` / `WHY` blocks, or `DOCS: no updates required`) | reviewer, one file per doc (docs skill §7.7) | `tempo_docs.py deliver`; the owning builder for a doc it cannot place |
 | `docs/` (LOCAL docs home only) | none: `base/`, `new/`, `deleted.txt`, `acks.txt`, `applied.json`, `conflict/`, written by `tempo_docs.py stage` and `apply` | builders through `stage`, orchestrator (`stage --ack`, `apply`) | reviewers (`staged --diff`); the live home at the merge (docs skill §7.8) |
-| `findings-rN.md` | `findings.md` | verifier | orchestrator, builders |
+| `findings-rN.md` | `findings.md` | `tempo_findings.py merge` | orchestrator, builders |
 | `qa-rN.md` | `qa.md` | qa | orchestrator |
 | `findings-ci-N.md` | `findings.md` | orchestrator, from `ci/round-N.md` (`tempo_ci.py collect`) in CI-WAIT | builders, architect |
-| `findings-ci-N-review.md` | `findings.md` | verifier, CI round N's local review (orchestrator 3.12.1 step 5) | builders |
-| `findings-qa-M.md` | `findings.md` | verifier, the review of a fix past the hard stop: the last one before QA (orchestrator 3.10.6.2, M 0 before the first QA) or a QA fix (3.10.6.4) | orchestrator, `pr.md` §5 |
+| `findings-ci-N-review.md` | `findings.md` | `tempo_findings.py merge`, CI round N's local review (orchestrator 3.12.1 step 5) | builders |
+| `findings-qa-M.md` | `findings.md` | `tempo_findings.py merge`, the review of a fix past the hard stop: the last one before QA (orchestrator 3.10.6.2, M 0 before the first QA) or a QA fix (3.10.6.4) | orchestrator, `pr.md` §5 |
 | `pr.md` | `pr-summary.md` | orchestrator | Jorge, becomes the PR body |
 | `esc-N.md` | `escalation.md` | any agent, sent by orchestrator | Jorge |
 | `criteria.md` (flow QA, `/tempo:qa`) | `qa-criteria.md` | orchestrator (orchestrator 12.6) | Jorge (GATE-CRITERIA), qa in mode STANDALONE |

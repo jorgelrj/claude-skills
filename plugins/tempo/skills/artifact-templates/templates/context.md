@@ -1,5 +1,5 @@
 # Context Map: {{task-id}}
-Lane: {{S|M|L}} · Issued by: orchestrator, from the scout reports
+Lane: {{S|M|L}} · Issued by: {{tempo_search.py | orchestrator, from the search and the scout reports}}
 
 ## 1 Objective
 {{One sentence, copied from the Task Card Clarity Outcome.}}
@@ -23,7 +23,7 @@ Lane: {{S|M|L}} · Issued by: orchestrator, from the scout reports
 - {{Risk, with the file it lives in}}
 
 ## 7 Open questions
-- {{Question the scouts could not answer from the code}}
+- {{Question the code did not answer}}
 
 ## 8 Consumed behaviour
 NIL when the task calls nothing and ports nothing. Otherwise:

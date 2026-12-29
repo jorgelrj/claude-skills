@@ -278,8 +278,9 @@ def package_names(repo, head, files):
     return out
 
 
-def importers(repo, head, paths, files, packages, globs):
-    """{changed path: the test files that directly import it}."""
+def importers(repo, head, paths, files, packages, globs, most=None):
+    """{changed path: the test files that directly import it}. globs ["*"]: every file that does. most: read no more
+    files than this, those in the packages of paths first."""
     wanted = [p for p in paths if family(p)]
     if not wanted:
         return {}
@@ -295,6 +296,9 @@ def importers(repo, head, paths, files, packages, globs):
     hold = {f for f in mention(repo, head, words, globs) if is_test(f, globs)}
     dirs = {posixpath.dirname(p) for p in wanted if family(p) == "go"}
     hold |= {f for f in files if family(f) == "go" and posixpath.dirname(f) in dirs and is_test(f, globs)}
+    if most and len(hold) > most:
+        near = {package_of(p, packages) for p in wanted}
+        hold = sorted(hold, key=lambda f: (package_of(f, packages) not in near, f))[:most]
     keys, tails = {}, {}  # every key of every file, to prefer the test's own package when a short name is not unique
     for p in wanted:
         for k in keys_of(p):

@@ -38,7 +38,7 @@ expansion (`${${D}%/}`, `${$(cmd)%/}`) prompts too, also in the script of a `zsh
 
 It also denies a `sh -c` script (bash, zsh, dash, ksh) that holds a zsh flag or a quote inside a quoted `${...}` when the
 command names rm anywhere, even as text in a heredoc: Claude Code then prompts "This shell -c script runs rm and could
-not be checked", though nothing is removed (#319: a verifier's probe stopped a worker). The reason says to run the script
+not be checked", though nothing is removed (#319: a judge's probe stopped a worker). The reason says to run the script
 from a file, which does not prompt.
 
 It also denies running a shell variable that this same command set to several words:
@@ -111,7 +111,32 @@ def quoted_parens_hidden(command):
     return QUOTED.sub(lambda m: m[0].replace("(", "_").replace(")", "_"), command)
 
 
+_NAME = r"\w\.(?:md|markdown|txt|rst|log)"
+NOTE_FILE = rf"""("[\w./~+@%${{}} -]*{_NAME}"|'[\w./~+@% -]*{_NAME}'|[\w./~+@%${{}}-]*{_NAME})"""
+NOTE = re.compile(rf"""(?:^|.*[;&]\s*)(?:cat\s*>>?\s*{NOTE_FILE}\s*<<-?\s*(['"])(\w+)\2|cat\s*<<-?\s*(['"])(\w+)\4\s*>>?\s*{NOTE_FILE}|tee\s+(?:-a\s+)?{NOTE_FILE}\s*<<-?\s*(['"])(\w+)\8(?:\s*>\s*/dev/null)?)\s*""")
+
+
+def _blank_notes(command):
+    """The command without the text that a line ending in one `cat` or `tee` writes to a note (.md, .txt, .rst, .log) from
+    a heredoc with a quoted delimiter: that text is no command. Any other body may be run and stays, and so does that of a
+    note which the same command names again."""
+    lines, k = command.split("\n"), 0
+    while k < len(lines):
+        m = NOTE.fullmatch(lines[k]) if lines[k].count("<<") == 1 else None
+        k += 1
+        end = next((i for i in range(k, len(lines)) if lines[i].strip() == (m[3] or m[5] or m[9])), None) if m else None
+        if end is None:
+            continue
+        bare = lambda x: re.sub(r"[{}\"']", "", x)  # noqa: E731 - `$F.txt` and "${F}.txt" are one name
+        name = os.path.basename(bare(m[1] or m[6] or m[7]))
+        if name not in bare("\n".join(lines[:k - 1] + lines[end + 1:])) and bare(lines[k - 1]).count(name) == 1:
+            lines[k:end] = [""] * (end - k)
+            k = end + 1
+    return "\n".join(lines)
+
+
 def detaches(command):
+    command = _blank_notes(command)
     if WORDS.search(command):
         return True
     bare = QUOTED.sub("''", command)

@@ -112,7 +112,7 @@ class DocsDelivery(unittest.TestCase):
             (task / "review" / f"{lens}-r1.md").write_text(f"# Raw Findings: T-001 / {lens.upper()} / r1\n")
             (meta["claude"] / f"agent-a{lens}.meta.json").write_text("{}")
         (task / "findings-r1.md").write_text(
-            "# Findings: T-001 / R1\nInputs: review files · Issued by: verifier\n\n"
+            "# Findings: T-001 / R1\nInputs: review files · Issued by: tempo_findings.py\n\n"
             "## 1 Scope\n- Round: 1 of 3. Kind: FULL\n- Lenses: CORRECTNESS, SPEC\n"
             f"- Diff: {base[:9]}..{head[:9]}\n- Fix diff: NIL\n\n"
             "## 2 Confirmed findings\n- NIL\n\n## 3 Dropped findings\n- NIL\n\n## 4 Sibling sweep\n- NIL\n\n"

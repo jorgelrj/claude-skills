@@ -1,5 +1,5 @@
 ---
-description: Plan a feature or bug fix with TEMPO without building it. Runs Triage, Explore, Spec and Work Orders (or, across several repos, the cross-repo plan) and stops for review. Build it later with /tempo:resume <task-id> build.
+description: Plan a feature or bug fix with TEMPO without building it. Runs Triage, a code search, and one plan call for the Spec and Work Orders (or, across several repos, the cross-repo plan) and stops for review. Build it later with /tempo:resume <task-id> build.
 argument-hint: [--auto] [--explain | --no-explain] [--offline] [--base <branch>] [--needs <branch>[,<branch>]] [--draft] [--from <inv-id>] <what you want planned, e.g. a ticket key and goal>
 ---
 

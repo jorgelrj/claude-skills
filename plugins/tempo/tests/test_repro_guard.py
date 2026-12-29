@@ -3,7 +3,7 @@ correct fix that edits the same file as the reproduction test fails the guard, w
 is byte-identical.
 
 The case is the one from #216: the reproducer added a test class to tests/test_dash.py, and the fix
-had to change the helper run_js() in that same file. The guard rule (orchestrator 3.4, verifier AUDIT
+had to change the helper run_js() in that same file. The guard rule (orchestrator 3.4, AUDIT
 check 4, reproducer REPRODUCE step 7, the repro.md template's §2) must compare the reproduction
 test's own source (decided for #227: a test source hash, the AST source segment of the function or
 class named in §2 Test name), so this fix passes and an edit to the test still fails.
@@ -19,7 +19,7 @@ from pathlib import Path
 
 PLUGIN = Path(__file__).resolve().parents[1]
 ORCHESTRATOR = PLUGIN / "skills" / "orchestrator" / "SKILL.md"
-VERIFIER = PLUGIN / "agents" / "verifier.md"
+AUDIT = PLUGIN / "skills" / "orchestrator" / "scripts" / "tempo_audit.py"
 REPRODUCER = PLUGIN / "agents" / "reproducer.md"
 TEMPLATE = PLUGIN / "skills" / "artifact-templates" / "templates" / "repro.md"
 
@@ -96,7 +96,7 @@ class ReproGuardSharedFileTest(unittest.TestCase):
         # So every place that states the guard must compare the test source hash, not only the blob.
         rules = {
             "orchestrator 3.4 Repro guard": guard_line(ORCHESTRATOR, "- Repro guard."),
-            "verifier AUDIT check 4": guard_line(VERIFIER, "4. Repro guard"),
+            "AUDIT check 4": AUDIT.read_text(encoding="utf-8").split("def check_repro")[1].split("\ndef ")[0],
             "reproducer REPRODUCE step 7": guard_line(REPRODUCER, "7. IF reproduced"),
             "repro.md template §2": "\n".join(
                 l for l in TEMPLATE.read_text(encoding="utf-8").splitlines() if l.startswith("- Test ")),

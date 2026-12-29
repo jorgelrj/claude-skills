@@ -22,6 +22,10 @@ Not seen: `globals()[...]`, `setattr` on the module and `global T` in a function
 The source hash is the sha256 of ast.get_source_segment (from the first decorator line) of the module-level def or class named N (a
 `Class.method` name resolves to the class), read from `git show REF:F`. It is compared when H is given
 and not NIL and the test can be located at REF; otherwise `git rev-parse REF:F` is compared with B.
+A class that only gained new tests or helpers passes too (`PASS: ... only additions`): the class in blob B is the one H records,
+each of its members and its head are still there unchanged and in order, and no new one is a setup, a fixture or a name the
+class or unittest already uses. A class with a base that is not unittest's own may gain only `test...` methods: another name may
+override a helper of that base.
 Standard library only; a bad file prints the reason and never raises.
 """
 import argparse
@@ -31,6 +35,9 @@ import os
 import re
 import subprocess
 import sys
+import unittest
+
+HOOKS = re.compile(r"__\w+__$|(async)?(setup|teardown)", re.I)
 
 
 def git(repo, *args):
@@ -121,37 +128,83 @@ class Bindings(ast.NodeVisitor):
 
 def source_hash(repo, ref, file, name):
     """(hash, None) or (None, reason)."""
+    seg, _, why = located(repo, f"{ref}:{file}", file, name)
+    return (None, why) if why else (hashlib.sha256(seg.encode("utf-8")).hexdigest(), None)
+
+
+def located(repo, obj, file, name):
+    """(source, AST node, None) of the def or class a Test name gives in the git object `obj`, or (None, None, reason)."""
     if not file.endswith(".py"):
-        return None, "not a Python file"
+        return None, None, "not a Python file"
     parts, why = test_path(name, file)
     if why:
-        return None, why
+        return None, None, why
     want = parts[0]
     if not want.isidentifier():
-        return None, f"{(name or '').strip()} is not a Python test name"
-    code, _, raw = git(repo, "show", f"{ref}:{file}")
+        return None, None, f"{(name or '').strip()} is not a Python test name"
+    code, _, raw = git(repo, "show", obj)
     if code != 0:
-        return None, f"{file} not found at {ref}"
+        return None, None, f"{file} not found at {obj.split(':')[0]}"
     try:
         text = raw.decode("utf-8")
         tree = ast.parse(text)
     except (UnicodeDecodeError, SyntaxError, ValueError, RecursionError) as e:
-        return None, f"{file} does not parse ({type(e).__name__})"
+        return None, None, f"{file} does not parse ({type(e).__name__})"
     b = Bindings(want, tree.body)
     for stmt in tree.body:
         b.visit(stmt)
     if not b.found:
-        return None, f"{want} not found in {file}"
+        return None, None, f"{want} not found in {file}"
     line, _, node, direct = max(b.found, key=lambda f: (f[0], f[1]))
     if not (direct and isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef))):
-        return None, f"{want} is rebound at {file}:{line}"
+        return None, None, f"{want} is rebound at {file}:{line}"
     seg = ast.get_source_segment(text, node)
     if seg is None:
-        return None, f"{want} not found in {file}"
+        return None, None, f"{want} not found in {file}"
     if node.decorator_list:  # a decorator (skip, expectedFailure, parametrize) changes the test
         first = min(d.lineno for d in node.decorator_list)
         seg = "\n".join(text.splitlines()[first - 1:node.lineno - 1]) + "\n" + seg
-    return hashlib.sha256(seg.encode("utf-8")).hexdigest(), None
+    return seg, node, None
+
+
+def plain_class(cls, repo, obj):
+    """Whether a class has no base but unittest's own, so that no name added to it overrides one of a base."""
+    try:
+        tree = ast.parse(git(repo, "show", obj)[2])
+    except (SyntaxError, ValueError, RecursionError):
+        return False
+    known = {al.asname or al.name for x in tree.body if isinstance(x, ast.ImportFrom) and x.module == "unittest" for al in x.names}
+    return all(isinstance(b, ast.Name) and b.id in known | {"object"} or isinstance(b, ast.Attribute) and isinstance(b.value, ast.Name) and b.value.id == "unittest"
+               for b in cls.bases)
+
+
+def only_additions(repo, ref, file, name, blob, recorded):
+    """True when the class of the reproduction test only gained new tests and helpers since the recorded source."""
+    old_seg, old, _ = located(repo, blob, file, name)
+    seg, new, _ = located(repo, f"{ref}:{file}", file, name)
+    if not (old_seg and seg and isinstance(old, ast.ClassDef) and isinstance(new, ast.ClassDef)):
+        return False
+    if hashlib.sha256(old_seg.encode("utf-8")).hexdigest() != recorded:
+        return False
+    head = lambda c: [ast.dump(x) for x in (*c.decorator_list, *c.bases, *c.keywords)]  # noqa: E731
+    left = [ast.dump(x) for x in old.body]
+    added = []
+    for x in new.body:
+        if left and ast.dump(x) == left[0]:
+            left.pop(0)
+        else:
+            added.append(x)
+    used = {n.attr for n in ast.walk(old) if isinstance(n, ast.Attribute)} | {n.id for n in ast.walk(old) if isinstance(n, ast.Name)}
+    used |= {n.value for n in ast.walk(old) if isinstance(n, ast.Constant) and isinstance(n.value, str)}
+    used |= {x.name for x in old.body if hasattr(x, "name")}
+
+    plain = plain_class(new, repo, f"{ref}:{file}")
+
+    def harmless(x):
+        return (isinstance(x, (ast.FunctionDef, ast.AsyncFunctionDef)) and x.name not in used and (plain or x.name.startswith("test")) and not HOOKS.match(x.name)
+                and not hasattr(unittest.IsolatedAsyncioTestCase, x.name)
+                and not any("fixture" in ast.dump(d) for d in x.decorator_list))
+    return head(old) == head(new) and not left and all(map(harmless, added))
 
 
 def first_token(value):
@@ -177,6 +230,9 @@ def cmd_check(a):
         if new:
             if new == recorded:
                 print(f"PASS: compared test source {a.name}")
+                return 0
+            if not nil(blob_in) and only_additions(a.repo, a.ref, a.file, a.name, blob_in, recorded):
+                print(f"PASS: compared test source {a.name}, only additions")
                 return 0
             print(f"FAIL: test source {a.name} changed ({recorded} -> {new})")
             return 1

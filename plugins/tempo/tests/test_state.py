@@ -271,6 +271,18 @@ class Counters(Base):
         self.assertNotIn("review_fix_only", self.json()["counters"])
         self.assertIn("- Review rounds: 4 of 3. Extensions: 1", tempo_state.render(tempo_state.read(self.d)))
 
+    def test_a_round_whose_findings_fail_is_not_logged_as_a_pass(self):
+        self.init()
+        self.state("set", "--stage", "REVIEW")
+        for name in ("findings-r1.md", "findings-ci-1.md", "findings-qa-1.md"):
+            (self.d / name).write_text(self.findings(("HIGH", "it loses the order. NIL")))
+        r = subprocess.run(self.cmd("log", "REVIEW", "findings-r1.md", "PASS"), capture_output=True, text=True, env=self.env)
+        self.assertEqual((r.returncode, self.json()["log"]), (1, []))
+        self.assertIn("log it as FAIL", r.stderr)
+        self.state("log", "REVIEW", "findings-r1.md", "FAIL")  # the hard stop logs it so too
+        self.state("log", "REVIEW", "findings-qa-1.md", "PASS")
+        self.state("log", "CI-WAIT", "findings-ci-1.md", "PASS")  # the round's list of reds, all fixed
+
     def test_log_sets_the_next_stage_and_step_in_the_same_write(self):
         self.init()
         self.state("set", "--stage", "REVIEW")
@@ -442,6 +454,7 @@ class Critical(Base):
             self.assertIn("SMALL-ASK needs --from naming its section", r.stderr)
         self.assertEqual(decide("--from", "1.4").returncode, 0)
         self.assertEqual(decide("--from", "3.8 step 2").returncode, 0)
+        self.assertEqual(decide("--from", "0.11.2").returncode, 0)
         self.assertIn("| SMALL-ASK | q | Chose: c | Why: w | From: 1.4", (self.d / "decisions.md").read_text())
 
     def test_decide_supersedes_a_decision_only_with_jorges_answer(self):
@@ -693,7 +706,7 @@ class OldState(Base):
                    "--title", "T", "--task-branch", "feature/NOV-592", "--base-commit", "abc", "--review-limit", "3",
                    "--review-extensions", "1", "--autopilot", "on", "--mode", "FULL")
         self.state("agent", "start", "a1", "--label", "builder-wo-01", "--output", "report-01.md")
-        self.state("agent", "start", "a2", "--label", "verifier", "--output", "findings-r3.md")
+        self.state("agent", "start", "a2", "--label", "findings", "--output", "findings-r3.md")
         self.state("agent", "done", "a1")
         self.state("wo", "WO-01", "--status", "BUILDING")
         self.state("wo", "WO-01", "--status", "DONE")
@@ -1583,7 +1596,7 @@ class SeveralPrs(Base):
 
 
 class ReviewAudit(Base):
-    """`reviews`, verifier AUDIT check 6: every lens the task owes ran, under an agent this machine knows, on the head."""
+    """`reviews`, AUDIT check 6: every lens the task owes ran, under an agent this machine knows, on the head."""
 
     FINDINGS = """# Findings: T-001 / R{n}
 Inputs: review files · Issued by: {by}
@@ -1652,7 +1665,7 @@ Inputs: review files · Issued by: {by}
         if known:
             (self.projects / "p" / "s" / "subagents" / f"agent-{aid}.meta.json").write_text('{"model": "opus"}')
 
-    def findings(self, name, kind="FULL", lenses="CORRECTNESS, SPEC", head=None, by="verifier", confirmed="- NIL", base=None):
+    def findings(self, name, kind="FULL", lenses="CORRECTNESS, SPEC", head=None, by="tempo_findings.py", confirmed="- NIL", base=None):
         n = re.search(r"(\d+)", name).group(1)
         f = self.d / f"{name}.md"
         f.write_text(self.FINDINGS.format(n=n, by=by, kind=kind, lenses=lenses, base=(base or self.base)[:9],
@@ -1856,7 +1869,7 @@ Inputs: review files · Issued by: {by}
         self.git("commit", "-q", "-m", "mode")
         self.head = self.git("rev-parse", "HEAD")
         self.git("reset", "-q", "--hard")
-        self.full_round(1)
+        self.full_round(1, lenses=("correctness", "security", "spec"))  # a file mode is sensitive
         self.git("checkout", "-q", "-b", "task")
         self.git("branch", "-f", "main", self.base)
         self.git("checkout", "-q", "main")
@@ -1980,13 +1993,81 @@ Inputs: review files · Issued by: {by}
     def test_order_checks_are_owed_when_on(self):
         self.full_round(1)
         self.state("wo", "WO-01", "--status", "DONE")
+        self.state("wo", "WO-02", "--status", "DONE", "--check", "no")
+        self.assertIn("REVIEWS: OK", self.audit("--order-check"))  # not sensitive, or nothing builds on it
+        self.state("wo", "WO-01", "--check", "owed")
         self.assertIn("REVIEWS: OK", self.audit())
         self.assertIn("MISSING: order WO-01 (no review file)", self.audit("--order-check", code=1))
         self.reviewer("01", "order")  # review/order-01.md
         self.assertIn("REVIEWS: OK", self.audit("--order-check"))
-        self.state("set", "--pattern", "on")  # a pattern task skips the order check
-        (self.d / "review" / "order-01.md").unlink()
-        self.assertIn("REVIEWS: OK", self.audit("--order-check"))
+
+    def sensitive_task(self):
+        """A task on the current rules whose change deletes a file."""
+        (self.repo / "app.py").write_text("import os\nos.remove(path)\n")
+        self.head = self.commit("change")
+        self.state("set", "--task-branch", "main")
+
+    def test_a_sensitive_change_owes_security_and_does_not_enter_qa_without_it(self):
+        self.sensitive_task()
+        self.full_round(1)
+        self.assertIn("MISSING: r1 security (no review file; sensitive: DELETE app.py)", self.audit(code=1))
+        r = subprocess.run(self.cmd("set", "--stage", "QA"), capture_output=True, text=True, env=self.env)
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn("MISSING: r1 security", r.stderr)
+        self.full_round(2, lenses=("correctness", "security", "spec"))
+        self.assertIn("REVIEWS: OK", self.audit())
+        self.state("set", "--stage", "QA")
+
+    def test_an_older_task_keeps_the_lenses_it_started_with(self):
+        self.sensitive_task()
+        st = tempo_state.read(self.d)
+        self.assertEqual(st.pop("flow_rules"), 2)
+        state_seed.seed_task(self.d.parent, self.d.name, st)
+        self.full_round(1)
+        self.assertIn("REVIEWS: OK", self.audit())
+
+    def test_a_fix_that_becomes_sensitive_owes_security_in_its_own_round(self):
+        self.full_round(1)
+        first = self.head
+        self.sensitive_task()
+        self.reviewer("r2", "correctness")
+        self.findings("findings-r2", kind="NARROW", lenses="CORRECTNESS", base=first)
+        out = self.audit(code=1)
+        self.assertIn("MISSING: r2 security (no review file; sensitive: DELETE app.py)", out)
+        self.assertNotIn("r1 security", out)
+        self.reviewer("r2", "security")
+        self.assertIn("REVIEWS: OK", self.audit())
+
+    def test_a_full_round_owes_security_for_its_whole_diff_whatever_a_later_fix_had(self):
+        self.sensitive_task()
+        self.full_round(1)
+        before = self.head
+        (self.repo / "other.py").write_text("y = 2\n")
+        self.head = self.commit("harmless fix")
+        self.full_round(2)
+        f = self.d / "findings-r2.md"  # as tempo_findings.py writes it: every round after the first names its fix diff
+        f.write_text(f.read_text().replace("- Fix diff: NIL", f"- Fix diff: {before[:9]}..{self.head[:9]}"))
+        self.tick(f)
+        last = self.head
+        (self.repo / "other.py").write_text("import os\nos.unlink(path)\n")
+        self.head = self.commit("sensitive fix")
+        for lens in ("correctness", "security", "spec"):
+            self.reviewer("r3", lens)
+        self.findings("findings-r3", kind="NARROW", lenses="CORRECTNESS, SECURITY", base=last)
+        self.assertIn("MISSING: r2 security (no review file; sensitive: DELETE app.py", self.audit(code=1))
+
+    def test_a_high_check_needs_a_known_reviewer(self):
+        self.full_round(1)
+        self.reviewer("r1", "check", known=False)
+        self.assertIn("MISSING: r1 the check of its HIGH findings (agent acheckr1 unknown", self.audit(code=1))
+
+    def test_a_wait_is_not_cleared_while_its_question_has_no_answer(self):
+        esc = self.d / "esc-1.md"
+        esc.write_text("# Escalation: T-001 / ESC-1\n\n## 2 Kind\nASK\n\n## 6 Answer\nNIL\n")
+        self.state("wait", "esc-1.md")
+        self.assertIn("write it in its §6 Answer first", subprocess.run(self.cmd("wait", "--clear"), capture_output=True, text=True, env=self.env).stderr)
+        esc.write_text(esc.read_text().replace("NIL", "a, 2026-12-01"))
+        self.state("wait", "--clear")
 
     def test_a_round_with_review_files_and_no_findings_is_not_finished(self):
         self.full_round(1)
@@ -2138,6 +2219,7 @@ Inputs: review files · Issued by: {by}
     def test_the_autopilot_accept_reads_order_check_from_the_config(self):
         # Review of #198: an accept without --order-check hid a missing order check; decide reads the config itself.
         merge = self.merged(self.COMMON + self.TASK + self.BASE)  # its config leaves limits.order_check at true
+        self.state("wo", "WO-01", "--check", "owed")
         self.state("wo", "WO-01", "--status", "DONE")
         self.assertIn("AUTOPILOT: ASK (a review lens is missing)", self.audit("--order-check", head=merge, code=1))
         self.assertIn("autopilot does not accept check 6", self.refused(*self.ASK, merge))

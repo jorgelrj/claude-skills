@@ -67,6 +67,8 @@ pr:
   #     approved: ["Verdict: Approved"]
   # reviewer_wait_minutes: 30   # how long to wait for them, from the push or the last check's end
   # open_findings: block        # block | list: what their comments do when the verdict is not blocked
+  # review_max_lines: 2000      # warn on a larger PR (0: off); lockfiles and generated files do not count
+  # review_max_files: 100
   # qa_comment: true            # the QA report, screenshots and responses go to the PR as one comment
 
 # targets:                      # extra platform test runs, e.g. Flutter on Chrome
@@ -84,7 +86,7 @@ pr:
 
 # gates:
 #   full_paths: []              # files whose change also runs the build (default: lockfiles and toolchain pins)
-#   fast_lane: true             # for the next version of TEMPO; not used yet
+#   fast_lane: true             # small, clear requests take the fast lane (default false); --fast turns it on for one
 
 worktree:                       # a new worktree has only tracked files
   copy: []                      # gitignored files to copy, e.g. [.env.local]

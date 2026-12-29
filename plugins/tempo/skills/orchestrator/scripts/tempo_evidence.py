@@ -195,8 +195,12 @@ class Fail(Exception):
 
 def sections(text):
     """{number: [bullet, ...]} with continuation lines joined to their bullet."""
-    out, cur = {}, None
-    for line in text.splitlines():
+    out, cur, lines = {}, None, text.splitlines()
+    for line, quoted in zip(lines, tempo_state.quoted(lines)):
+        if quoted:  # a heading or a list inside a ``` fence is quoted text
+            if cur:
+                cur[-1] += " " + line.strip()
+            continue
         m = re.match(r"^##\s+(\d+)\b", line)
         if m:
             cur = out.setdefault(int(m.group(1)), [])

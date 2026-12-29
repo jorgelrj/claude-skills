@@ -63,6 +63,10 @@ Commands:
                                          build file changed: gates.full_paths); then one ALWAYS: line per tests.always
                                          file, one WHEN: line per test file of a tests.when entry whose paths match, and
                                          one SLOW: line per tests.slow file the paths touch or mirror
+  pr-size --base C --head C              the changed lines and files of a PR against pr.review_max_lines and
+                                         pr.review_max_files (0: off), lockfiles and generated files left out:
+                                         `PR-SIZE: OK|OVER  LINES: <n> of <max>  FILES: <n> of <max>`, or
+                                         `PR-SIZE: UNKNOWN <why>`. Always exit 0: it stops nothing
   dupes   --ticket KEY --branch B ...    list open PRs and remote branches that already carry the ticket
                                          (DUPE: pr|branch <ref> <url>), other than the task's own branches
                                          and branches whose PRs all merged or closed; exit 3 when any. WARN and exit 0 when gh or the remote cannot answer
@@ -711,6 +715,28 @@ def find_ticket(cfg, text):
                 best = (m.start(), key, tr)
             break
     return (best[1], best[2]) if best else (None, None)
+
+
+# Not read in a review: lockfiles, and what a tool writes.
+UNREVIEWED = re.compile(
+    r"(^|/)([^/]+\.lock|[^/]+\.lockfile|package-lock\.json|npm-shrinkwrap\.json|pnpm-lock\.ya?ml|bun\.lockb|go\.sum|Package\.resolved)$|"
+    r"\.(g|freezed|gr|mocks|pb|pbenum|pbjson|pbgrpc)\.dart$|\.pb\.go$|_pb2(_grpc)?\.pyi?$|\.min\.(js|css)$|\.(js|css)\.map$|\.generated\.[^/]+$|"
+    r"\.snap$|(^|/)(__generated__|__snapshots__|generated|node_modules|vendor)/", re.I)
+
+
+def pr_size(repo, base, head):
+    """(changed lines, changed files) of base...head as a reviewer meets them."""
+    out = _run(["git", "diff", "--numstat", "-M", "-z", f"{base}...{head}"], repo).split("\0")
+    lines = files = i = 0
+    while i < len(out) and out[i]:
+        added, gone, path = out[i].lstrip("\n").split("\t", 2)
+        i += 1
+        if not path:  # a rename: its old and new name follow
+            path, i = out[i + 1], i + 2
+        if not UNREVIEWED.search(path):
+            files += 1
+            lines += sum(int(n) for n in (added, gone) if n != "-")
+    return lines, files
 
 
 def _run(cmd, cwd):
@@ -2820,13 +2846,11 @@ def ci_gaps(cfg):
 
 
 def setting_notes(cfg):
-    """NOTE: lines of `check`: settings TEMPO no longer reads, and those only a later version reads."""
+    """NOTE: lines of `check`: settings TEMPO no longer reads."""
     out = []
     if (cfg.get("gates") or {}).get("full_bars") is not None:
         out.append("NOTE: gates.full_bars is not used any more: a task runs only the tests its change affects, and /tempo:verify "
                    "runs the whole suite. Remove it when it suits you; a target only CI should run takes run: ci")
-    if (cfg.get("gates") or {}).get("fast_lane"):
-        out.append("NOTE: gates.fast_lane: for the next version of TEMPO; this one does not use it")
     if (cfg.get("limits") or {}).get("merge_wait_minutes") is not None:
         out.append("NOTE: limits.merge_wait_minutes is not used any more: a task ends when its PR is green and quiet, and "
                    "never waits for the merge. Remove it when it suits you")
@@ -3194,6 +3218,7 @@ def main(argv=None):
     bs = add("bars"); bs.add_argument("--paths", nargs="*", default=[])
     for flag in ("--critical", "--final"):  # they once chose the whole suite; an older caller may pass them
         bs.add_argument(flag, action="store_true", help=argparse.SUPPRESS)
+    ps = add("pr-size"); ps.add_argument("--base", required=True); ps.add_argument("--head", required=True)
     s = add("setup"); s.add_argument("--worktree", required=True)
     add("exclude")
     td = add("teardown"); td.add_argument("--worktree", required=True)
@@ -3515,6 +3540,17 @@ def main(argv=None):
                 for f in slow:
                     if f in hit:
                         print(f"SLOW: {f}")
+            return 0
+
+        if a.cmd == "pr-size":
+            try:
+                lines, files = pr_size(info["repo"] or a.repo or ".", a.base, a.head)
+            except (RuntimeError, OSError, subprocess.SubprocessError) as e:
+                print(f"PR-SIZE: UNKNOWN {e}")
+                return 0
+            top = [(cfg.get("pr") or {}).get(k, 0) for k in ("review_max_lines", "review_max_files")]
+            over = any(m and n > m for n, m in zip((lines, files), top))
+            print(f"PR-SIZE: {'OVER' if over else 'OK'}  LINES: {lines} of {top[0] or 'off'}  FILES: {files} of {top[1] or 'off'}")
             return 0
 
         if a.cmd == "landed":

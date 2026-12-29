@@ -120,6 +120,8 @@ How: `infer` comes from §5 alone; `ask` is inferred first and asked in §6 when
 | `pr.title` | pr | ask | 5.5, 5.12, 6.3 |
 | `pr.language` | pr | infer | 5.5.1, 5.12; unset follows `language`; asked when it differs (6.3) |
 | `pr.body_template` | pr | ask | 5.12, 6.3 |
+| `pr.review_max_lines` | pr | default | 2000 changed lines; 0 turns the size warning off |
+| `pr.review_max_files` | pr | default | 100 changed files; 0 turns it off |
 | `pr.required_checks` | ci | infer | 5.10 |
 | `pr.ignored_checks` | ci | infer | 5.10 |
 | `pr.reviewers` | ci | infer | 5.10 |
@@ -135,7 +137,7 @@ How: `infer` comes from §5 alone; `ask` is inferred first and asked in §6 when
 | `worktree.env` | worktree | infer | 5.7 |
 | `gates.full_paths` | ci | default | files whose change also runs the build: lockfiles and toolchain pins; add a lockfile the default lacks (5.1) |
 | `gates.no_code_paths` | ci | default | |
-| `gates.fast_lane` | ci | default | for the next version of TEMPO; not used yet |
+| `gates.fast_lane` | ci | default | false; true sends small, clear requests through the fast lane |
 | `tests.always` | ci | default | set when a run shows a test every change must run |
 | `tests.slow` | ci | default | set when a run shows a slow test file |
 | `tests.when` | ci | default | set when a run misses a test no import leads to |

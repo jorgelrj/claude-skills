@@ -19,14 +19,14 @@ Task Execution & Multi-agent Pipeline Orchestrator. A Claude Code plugin that ta
 
 Four ideas hold it together:
 
-1. **One agent per stage, fresh context each time.** Triage, scouts, architect, builders, integrator, reviewers, verifier and QA are separate agents ([internals](docs/internals.md#agents)). The main session only orchestrates.
+1. **One agent per stage, fresh context each time.** Triage, scouts, architect, builders, integrator, reviewers and QA are separate agents ([internals](docs/internals.md#agents)). The main session only orchestrates.
 2. **Documents, not chat, between agents.** Each handoff has fixed numbered sections, tagged criteria (`AC-n`) and findings (`F-n`), and exact paths and commands. A checker refuses a document that is missing a section.
 3. **Work Orders with their own files.** The Spec is cut into Work Orders whose file scopes do not overlap. Builders run in parallel, each in its own git worktree, and a script merges them into one task branch.
 4. **Loops with limits.** Review findings and QA failures go back to the builders, round by round, up to the limits in your config. Past a limit, you decide.
 
 ## Start with project docs
 
-TEMPO's agents read the project's own docs before they read the code: scouts start from the index, the architect follows the ADRs and conventions, and reviewers hold the diff to the rule docs. Before your first task on a repo:
+TEMPO's agents read the project's own docs before they read the code: the architect and the scouts start from the index, the architect follows the ADRs and conventions, and reviewers hold the diff to the rule docs. Before your first task on a repo:
 
 ```text
 /tempo:init          # write .tempo/config.yaml for this repo and this machine
@@ -43,7 +43,7 @@ TEMPO's agents read the project's own docs before they read the code: scouts sta
 | A bug with an error, stack trace, steps or a file | `/tempo:bug <report>` |
 | Only a user's complaint | `/tempo:bug <their words>`: TEMPO investigates first |
 | Something to think through before building | `/tempo:plan <request>`, then `/tempo:resume <task-id> build` |
-| A small, clear change | `/tempo:feature --quick <request>` |
+| A small, clear change | `/tempo:feature --quick <request>`, or `--fast` for the shorter [fast lane](docs/flows.md#the-fast-lane) |
 | A change across several repos | any of the above, from a [workspace](docs/workspaces.md) folder |
 | Questions to answer before planning | `/tempo:investigate <questions>`, then `/tempo:feature --from <inv-id> <request>` |
 | Someone's PR to check against its criteria | `/tempo:qa <PR>`: report only; `--post` puts the report on the PR |
@@ -57,10 +57,10 @@ Triage sizes each task into a lane, and the lane decides which stages run:
 | Lane | Size | Stages | Rough time |
 |---|---|---|---|
 | S | 1 to 3 production files | Work Order from the Task Card, Build, correctness review, QA, PR | ~15 min |
-| M | 4 to 8 files in one area | 2 scouts, Spec and Work Orders, Build, correctness and spec review, QA, PR | ~25 min |
-| L | more, or a new design, schema or dependency | 3 scouts, Spec, spec pre-check, your approval, parallel Build, three-lens review, QA, PR | 60+ min |
+| M | 4 to 8 files in one area | Scripted search, one plan (Spec and Work Orders), Build, correctness and spec review, QA, PR | ~25 min |
+| L | more, or a new design, schema or dependency | Scripted search, up to 2 scouts, one plan, an independent plan check, your approval, parallel Build, three-lens review, QA, PR | 60+ min |
 
-Security review joins any lane when the change touches auth, external input, secrets, money or a dependency. QA runs in every lane. Every flag is in [commands.md](docs/commands.md).
+Security review joins any lane when a script finds that the change deletes or overwrites data, migrates it, opens access, holds secrets, touches money, runs commands or kills processes, or when the task is Critical. QA runs in every lane. Every flag is in [commands.md](docs/commands.md).
 
 ## First steps
 
@@ -172,7 +172,7 @@ When tasks pile up, `/tempo:cleanup` finishes merged tasks (ticket, local docs, 
 
 ## Review and QA are different checks
 
-Review reads the diff: one reviewer per lens (correctness, security, spec and conventions), then a verifier that drops false positives and ranks the rest. QA uses the product: it starts the app and checks each acceptance criterion as a user would, with a screenshot or a saved response as proof. A change can pass review and fail QA. A review lens that did not run blocks the PR until a full review round runs it, and a live QA failure is run twice from fresh state before it counts. The QA report goes on the PR as a comment, with the screenshots attached. TEMPO then watches the PR's checks and review comments, fixes what they report, and ends the task when the PR is green and quiet. See [review-and-qa.md](docs/review-and-qa.md).
+Review reads the diff: one reviewer per lens (correctness, security, spec and conventions), each walking its own finding in the code before it raises it; a script merges and ranks them, and a second reviewer checks every HIGH one. A change that deletes, migrates, opens access, holds secrets, touches money or runs commands always gets the security lens. QA uses the product: it starts the app and checks each acceptance criterion as a user would, with a screenshot or a saved response as proof. A change can pass review and fail QA. A review lens that did not run blocks the PR until a full review round runs it, and a live QA failure is run twice from fresh state before it counts. The QA report goes on the PR as a comment, with the screenshots attached. TEMPO then watches the PR's checks and review comments, fixes what they report, and ends the task when the PR is green and quiet. See [review-and-qa.md](docs/review-and-qa.md).
 
 ## Several repos
 
