@@ -92,6 +92,43 @@ class Asks(unittest.TestCase):
             [line] = self.lines()
             self.assertIn("campaign camp-1/A", line)
 
+    def test_a_merge_request_names_the_prs_that_lack_an_approval(self):
+        need = {**GREEN, "reviewDecision": "REVIEW_REQUIRED"}
+        self.done("T-1", 1, task_branch="b1")
+        self.done("T-2", 2, task_branch="b2", linked=True, below=[{"branch": "b1", "head": "x", "url": URL.format(1)}])
+        self.done("T-9", 9)
+        self.looks = {URL.format(1): need, URL.format(2): need, URL.format(9): need}
+        words = "needs an approving review first, and GitHub takes none from the PR's own author"
+        with mock.patch("tempo_base.out_of_line", return_value=[]):
+            got = "\n".join(self.lines())
+            self.assertEqual(got.count("waits on your merge"), 2)
+            self.assertIn(f"it merges the 1 below it too; {words}: {URL.format(1)}, {URL.format(2)}", got)
+            self.assertIn(f"PR {URL.format(9)} waits on your merge; {words}", got)
+            self.looks[URL.format(1)] = {**GREEN, "reviewDecision": "APPROVED"}  # it can merge now, the one above cannot
+            got = self.lines()
+            self.assertEqual(len(got), 3)
+            [low] = [x for x in got if f"PR {URL.format(1)} " in x]
+            self.assertNotIn(words, low)
+            self.done("T-3", 3, task_branch="b3", linked=True, below=[{"branch": "b2", "head": "x", "url": URL.format(2)}])
+            self.looks[URL.format(3)] = GREEN  # the one that is stopped is in the middle
+            got = "\n".join(self.lines())
+            self.assertIn(f"it merges the 2 below it too; {words}: {URL.format(2)}", got)
+            self.assertIn(f"PR {URL.format(1)} waits on your merge", got)
+            self.assertNotIn(f"PR {URL.format(2)} waits", got)
+
+    def test_an_ended_campaigns_words_on_an_approval_follow_github(self):
+        folder = self.done("T-1", 1)
+        self.campaign(folder, state="DONE", ended=time.time() - 60)
+        words = "needs an approving review first"
+        tempo_state.change_record("campaign", "camp-1", lambda r: r["nodes"]["A"]["prs"][0].update(url=URL.format(1)))
+        self.looks = {URL.format(1): {**GREEN, "reviewDecision": "REVIEW_REQUIRED"}}  # approved at the end, dismissed since
+        [line] = self.lines()
+        self.assertIn(words, line)
+        tempo_state.change_record("campaign", "camp-1", lambda r: r["nodes"]["A"]["prs"][0].update(review="review-required"))
+        self.looks = {URL.format(1): {**GREEN, "reviewDecision": "APPROVED"}}
+        [line] = self.lines()
+        self.assertNotIn(words, line)
+
     def due(self, later=0):
         """Bring the rows in line and send what is due, `later` seconds from now."""
         self.lines()

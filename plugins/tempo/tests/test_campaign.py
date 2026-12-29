@@ -717,6 +717,13 @@ class Edges(Base):
         for part in ("the top of A > B, one GitHub stack: it merges those below it too", "mark as ready first, a draft does not merge: B https://github.com/o/r/pull/2", "no checks ran on B"):
             self.assertIn(part, need["text"])
 
+    def test_the_one_request_names_prs_that_lack_an_approval(self):
+        with mock.patch.object(tc, "contains", lambda *a: (True, "")):
+            tc.look_at_stacks(self.stack(review="review-required"))
+        [need] = tc.status_body()["campaigns"][0]["needs_you"]
+        self.assertEqual((need["kind"], need["node"]), ("merge", "B"))
+        self.assertIn("needs an approving review first, and GitHub takes none from the PR's own author: B https://github.com/o/r/pull/2", need["text"])
+
     def test_a_pr_left_over_from_a_skipped_or_failed_node_stops_the_merge_of_the_one_above(self):
         with mock.patch.object(tc, "contains", lambda *a: (True, "")):
             tc.look_at_stacks(self.stack())

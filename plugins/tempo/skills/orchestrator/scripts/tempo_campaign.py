@@ -3491,10 +3491,13 @@ def sessions_own(rec, node, kind, text, question):
 
 
 def merge_notes(left):
-    """What to know before the merge of these nodes' PRs: the drafts, which GitHub does not merge, and PRs with no check."""
+    """What to know before the merge of these nodes' PRs: the drafts, which GitHub does not merge, the PRs whose
+    base requires an approval they lack, and PRs with no check."""
     prs = [(x["id"], p) for x in left for p in x["prs"] if p.get("state") == "OPEN"]
     drafts, bare = [f"{i} {p['url']}" for i, p in prs if p.get("draft")], [i for i, p in prs if p.get("ci") == "none"]
+    unapproved = [f"{i} {p['url']}" for i, p in prs if p.get("review") == "review-required"]
     return (f"; mark as ready first, a draft does not merge: {', '.join(drafts)}" if drafts else "") + (
+        f"; {tempo_asks.APPROVAL_FIRST}: {', '.join(unapproved)}" if unapproved else "") + (
         f"; no checks ran on {', '.join(bare)}" if bare else "")
 
 

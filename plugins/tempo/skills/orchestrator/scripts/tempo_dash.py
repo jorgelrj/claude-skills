@@ -786,6 +786,8 @@ def waiting_body(found, unread=(), check=False):
                     or look.get("state") != "OPEN" or float(look.get("ok_at") or 0) < float(was.get("at") or 0):
                 return False
             stopped = bool(was.get("merge") or was.get("review") == "changes-requested")
+            if i["kind"] == "merge" and (was.get("review") == "review-required") != (look.get("reviewDecision") == "REVIEW_REQUIRED"):
+                return True  # its words on the approval are old
             return bool(was.get("base") and look.get("baseRefName") and was["base"] != look["baseRefName"]
                         or (pr_trouble(look) if i["kind"] == "merge" else stopped and not pr_trouble(look)))
 
@@ -854,9 +856,18 @@ def waiting_body(found, unread=(), check=False):
         def draft(url):
             return bool((looks.get(url) or {}).get("isDraft"))
 
+        def unapproved(url):
+            return (looks.get(url) or {}).get("reviewDecision") == "REVIEW_REQUIRED"
+
         def covered(url):
-            """Those whose merge the request for `url` stands for. One that is ready keeps its own under a draft."""
-            return [u for u in under(url) if not draft(url) or draft(u)]
+            """Those whose merge the request for `url` stands for. One that can merge now keeps its own under one that cannot."""
+            out, stuck = [], False
+            for u in [url, *under(url)]:  # from the top down
+                now = draft(u) or unapproved(u)
+                if u != url and (now or not stuck):
+                    out.append(u)
+                stuck = stuck or now
+            return out
 
         def drop(urls):  # merge requests of ended campaigns that no longer hold
             items[:] = [i for i in items if not (i.get("pr") in urls and i["pr"] in last and i["kind"] == "merge" and i.get("source") == "campaign")]
@@ -886,6 +897,8 @@ def waiting_body(found, unread=(), check=False):
                     f"PR {url} waits on your merge; one GitHub stack: it merges the {len(below)} below it too; mark the drafts as ready "
                     f"first: {', '.join(u for u in [*below[::-1], url] if draft(u))}" if any(map(draft, [url, *below])) else
                     f"PR {url} waits on your merge" + (f"; one GitHub stack: it merges the {len(below)} below it too" if below else ""))
+            lacking = [u for u in [*below[::-1], url] if unapproved(u)] if not stops else []
+            what += f"; {tempo_asks.APPROVAL_FIRST}" + (f": {', '.join(lacking)}" if below else "") if lacking else ""
             todo = "move the PR onto its new base" if stops and stops.startswith("its base is still") else "<what to do>"
             unsure = check and unverified(look) or not look.get("state")
             what += " (GitHub was not read: it may be merged)" if unsure else ""
@@ -1001,6 +1014,7 @@ def prs_lines(body):
                 f"pending {c.get('pending', 0)}  red {c.get('fail', 0)}" if lv.get("state") else "state unknown")
         out.append(f"{'  ' * (r['depth'] + 1)}{r['repo'] or '?'}#{r['number']}  {r['task']}  {what}"
                    + (f"  needs: {', '.join(r['trouble'])}" if r["trouble"] else "")
+                   + ("  needs an approving review" if lv.get("state") == "OPEN" and lv.get("reviewDecision") == "REVIEW_REQUIRED" else "")
                    + ("  (recorded OPEN: /tempo:cleanup records it)" if lv.get("state") in CLOSED and not lv.get("error") else "")
                    + (f"  UNVERIFIED ({lv['error']})" if lv.get("error") else "  UNVERIFIED" if r["unverified"] else ""))
     out += [u["why"] for u in body.get("unreadable") or []]

@@ -196,7 +196,7 @@ settings, which they read again with `tempo_config.py ci-rules`. A flag you give
                                           APPROVALS: UNKNOWN  WHY: <gh error>      none found, and the rulesets or the
                                                                                    protection could not be read
                                         CODEOWNERS is not read.
-                                        TEMPO's reviewers never approve on GitHub, so n above 0 means the PR waits on Jorge.
+                                        TEMPO's reviewers never approve on GitHub, so n above 0 means the merge waits on a person's.
   required --base BRANCH --need NAME [--repo DIR]
                                         whether BRANCH itself requires the check NAME, by its rulesets or its classic
                                         protection (read as in approvals). Prints one line:
