@@ -1955,9 +1955,12 @@ def read_prs(rec, t):
             m = r["nodes"].get(nid)
             if not m or m["status"] != n["status"]:
                 return False
+            if r["state"] in FINAL_STATES and m.get("prs") and (not polled_prs(j) or any("?" in (p["state"], p["ci"]) for p in polled_prs(j))):
+                return False  # no tick follows that would read it again: the last good look stands, with its time
             if full:
                 return apply_poll(r, nid, j, now())
-            m.update(prs=polled_prs(j) or m.get("prs") or [], prs_at=now())
+            m.update(prs=polled_prs(j) or m.get("prs") or [], prs_at=now(),
+                     branch=(j.get("task_state") or {}).get("task_branch") or m.get("branch"))
         rec = update(cid, seen) or rec
     return rec
 
@@ -3321,6 +3324,24 @@ def record_of(x):
         return None
 
 
+def base_on(rec, low, up):
+    """The branch through which the PR of `up` sits on that of `low`, by the bases of the PRs between them ("?" when a base was
+    not read); None when it does not: one of the two was moved to another base, or `up` started without `low`."""
+    nodes, i, seen = rec["nodes"], up, set()
+    while i not in seen:
+        seen.add(i)
+        prs = nodes[i].get("prs") or []
+        base = (open_pr(nodes[i]) or (prs[0] if prs else {})).get("base")
+        if not base:
+            return "?"
+        if base not in lower_branches(rec):
+            return None
+        i = next((k for k, m in nodes.items() if m.get("branch") == base), None)
+        if i in (low, None):  # None: the branch of a node that a retry started afresh
+            return base
+    return None
+
+
 def left_over(rec, low, up):
     """What of the node `low`, for which nothing more is done, still sits below the PR of `up` in its GitHub stack: a merge of
     `up` would take that PR along when it is open, and GitHub refuses it when it is closed. None when nothing does."""
@@ -3328,12 +3349,11 @@ def left_over(rec, low, up):
     p = next((p for p in n.get("prs") or [] if p.get("state") != "MERGED"), None)
     if n["status"] == "DONE" and (p or {}).get("state") != "CLOSED":
         return None
-    if p:
+    base = base_on(rec, low, up)
+    if p and base:
         word = {"OPEN": "open", "CLOSED": "closed"}.get(p.get("state"), "not read")
         return f"{low}'s PR {p['url']} ({word}; {low} is {n['status']})"
-    base = (open_pr(rec["nodes"][up]) or {}).get("base")  # a retry forgets the PR: the one above still names its branch
-    others = {m.get("branch") for i, m in rec["nodes"].items() if i != low}
-    if not n.get("prs") and base in lower_branches(rec) - others:
+    if not n.get("prs") and base not in (None, "?"):  # a retry forgets the PR: the one above still names its branch
         return f"the PR of {base} ({low} is {n['status']})"
     return None
 
@@ -3426,8 +3446,8 @@ def needs_of(rec, nodes, state):
                 continue
             if x["status"] != "DONE" or not green(x) or blocked(x):
                 break
-            why = next((f"it is stacked on {w}, which a merge would take along: merge or close that PR first, or take it out of the "
-                        f"stack" if "(closed;" not in w else f"it is stacked on {w}: reopen that PR, or take it out of the stack"
+            why = next((f"it is stacked on {w}, which a merge would take along: merge that PR first, or move {x['id']}'s PR "
+                        f"to another base" if "(closed;" not in w else f"it is stacked on {w}: reopen that PR, or move {x['id']}'s PR to another base"
                         for w in (left_over(rec, i, x["id"]) for i in dropped) if w), None)
             if why is None and below:
                 why = behind(x, below)
@@ -4020,6 +4040,9 @@ def write_summary(rec):
         left, over = [i for i in line["nodes"] if open_prs[i]], []
         while any(rec["nodes"][i]["status"] == "DONE" for i in left) and rec["nodes"][left[-1]]["status"] != "DONE":
             over.append(left.pop())  # the PR of a skipped or failed node is not the one to merge the stack from
+        aside = [i for i in left[:-1] if rec["nodes"][i]["status"] != "DONE" and rec["nodes"][left[-1]]["status"] == "DONE"
+                 and not left_over(rec, i, left[-1])]
+        left = [i for i in left if i not in aside]
         first = [i for i in line["after"] if open_prs[i]]
         low = next((p["base"] for i in left[:1] for p in rec["nodes"][i].get("prs") or [] if p.get("state") == "OPEN" and p.get("base") in lower),
                    None) if line["after"] else None
@@ -4034,6 +4057,8 @@ def write_summary(rec):
             notes += ("; " if notes else "") + f"it is stacked on {w}: decide on that PR first"
         for i in over:
             notes += ("; " if notes else "") + f"{i}'s PR {open_prs[i][0]} above it stays open: {i} is {rec['nodes'][i]['status']}"
+        for i in aside:
+            notes += ("; " if notes else "") + f"{i}'s PR {open_prs[i][0]} is not below it and stays open: {i} is {rec['nodes'][i]['status']}"
         if apart:
             notes += ("; " if notes else "") + f"update {', '.join(apart)} first: it lacks the last change of the PR below it"
         after = (f" ({after})" if after else "") + (f" ({notes})" if notes else "")
@@ -4132,10 +4157,8 @@ def line_pairs(rec):
     merges the upper one only when it holds the lower one's head, and says nothing until then."""
     nodes, out = rec["nodes"], []
     for line in github_lines(rec):
-        left = [i for i in line["nodes"] if open_pr(nodes[i])]
-        for low, up in zip(left, left[1:]):
-            if nodes[low]["status"] == nodes[up]["status"] == "DONE":
-                out.append((low, up, f"{open_pr(nodes[low]).get('head')}..{open_pr(nodes[up]).get('head')}"))
+        left = [i for i in line["nodes"] if open_pr(nodes[i]) and nodes[i]["status"] == "DONE"]
+        out += [(low, up, f"{open_pr(nodes[low]).get('head')}..{open_pr(nodes[up]).get('head')}") for low, up in zip(left, left[1:])]
     return out
 
 

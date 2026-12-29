@@ -714,6 +714,35 @@ class Edges(Base):
         tc.read_prs(self.rec(), self.clock)
         self.assertEqual([x["kind"] for x in tc.status_body()["campaigns"][0]["needs_you"] if x["node"] == "B"], ["merge"])
 
+    def test_a_skipped_pr_that_is_not_below_the_stack_never_stops_its_merge(self):
+        for skipped, bases in (("A", {"B": "main", "C": "feat/B"}),  # B started on the base, or was moved there
+                               ("B", {"A": "main", "C": "feat/A"})):  # C was moved off B
+            r = self.low({"A": ("OPEN", "main"), "B": ("OPEN", "feat/A"), "C": ("OPEN", "feat/B")},
+                         [edge("A", "B", "code"), edge("B", "C", "code")])
+            r["nodes"]["C"]["linked"] = True
+            r["nodes"][skipped]["status"] = "SKIPPED"
+            for n, k in enumerate("ABC", 1):
+                r["nodes"][k]["prs"][0].update(head=str(n) * 40, **({"base": bases[k]} if k in bases else {}))
+            tc._save(r)
+            with mock.patch.object(tc, "contains", lambda *a: (True, "")):
+                tc.look_at_stacks(r)
+            self.assertEqual(self.needs(), [("merge", "C")], skipped)
+            text = tc.write_summary(self.rec()).read_text()
+            self.assertIn(f"the top of {'B' if skipped == 'A' else 'A'} > C", text)
+            self.assertIn(f"is not below it and stays open: {skipped} is SKIPPED", text)
+
+    def test_a_failed_read_after_the_end_keeps_the_last_look(self):
+        r = self.low({"A": ("OPEN", "main")}, [])
+        r["state"] = "DONE"
+        for k in "BC":
+            r["nodes"][k]["status"] = "SKIPPED"
+        r["nodes"]["A"].update(fleet_created=self.clock, fleet_moves=0)
+        tc._save(r)
+        for looks in ([self.pr("?", "?", 1)], [self.pr("OPEN", "?", 1)], []):
+            self.fleet_set(tc.plan_node(r, "A")["key"], status="DONE", moves=0, created=self.clock, pr_status=looks)
+            self.assertIn("A: its green PR waits on your merge", self.run_main("status", "camp-1"))
+            self.assertEqual(self.rec()["nodes"]["A"]["prs_at"], 1.0)
+
     def test_the_summary_merges_a_stack_from_the_highest_done_node(self):
         r = self.stack()
         r["nodes"]["B"]["status"] = "SKIPPED"
