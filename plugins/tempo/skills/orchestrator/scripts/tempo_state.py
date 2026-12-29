@@ -294,7 +294,7 @@ import tempo_procs  # noqa: E402
 import tempo_python  # noqa: E402
 import tempo_sensitive  # noqa: E402
 import tempo_ticket  # noqa: E402
-from tempo_fence import quoted  # noqa: E402,F401
+from tempo_fence import quoted, section  # noqa: E402,F401
 from tempo_db import NotImported, StoreError, utc_text  # noqa: E402,F401  (callers get them from here)
 
 if __name__ == "__main__":  # tempo_import imports this module by name: it must get this one, not a second copy
@@ -1174,21 +1174,6 @@ def note_runs(d):
                     print(tempo_usage.total_line(task))
     except Exception as e:
         print(f"RUNS: not recorded, the next look does it: {tempo_db.shown(str(e))}", file=sys.stderr)
-
-
-def section(text, n):
-    """The body of the `## <n> ...` section of a document, or ''. A heading inside a fence is quoted text."""
-    out, lines = None, text.split("\n")
-    for line, hidden in zip(lines, quoted(lines)):
-        if not hidden and re.match(r"##\s", line):
-            if out is not None:
-                break
-            if re.match(rf"##\s+{n}(?:[.):]|\s|$)", line):
-                out = [""]
-                continue
-        if out is not None:
-            out.append(line)
-    return "" if out is None else "\n".join(out) + "\n"
 
 
 def depth_of(d, st):

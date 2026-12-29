@@ -32,13 +32,13 @@ from pathlib import Path
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE.parents[1] / "document-standard" / "scripts"))
 import check_doc  # noqa: E402
-import tempo_fence  # noqa: E402
 
 sys.path.insert(0, str(HERE))
 if __name__ == "__main__":  # on a fixed Python, before anything else
     import tempo_python  # noqa: E402
     tempo_python.switch(required=not tempo_python.helps())
 import tempo_affected  # noqa: E402
+import tempo_fence  # noqa: E402
 import tempo_os  # noqa: E402
 import tempo_state  # noqa: E402
 

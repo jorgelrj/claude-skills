@@ -1,4 +1,4 @@
-"""The one reader of ``` fences in TEMPO's documents: which lines are quoted text. It imports nothing of TEMPO."""
+"""The one reader of ``` fences in TEMPO's documents: which lines are quoted text, and the body of a section. It imports nothing of TEMPO."""
 import re
 
 MARK = re.compile(r"\s*(`{3,})[^`]*$")  # opens or closes a fence; ```cmd``` on one line does neither
@@ -25,3 +25,18 @@ def quoted(lines):
     """fences() for a reader that must lose nothing: a document that leaves a fence open quotes no line."""
     out, start = fences(lines)
     return out if start is None else [False] * len(out)
+
+
+def section(text, n):
+    """The body of the `## <n> ...` section of a document, or ''. A heading inside a fence is quoted text."""
+    out, lines = None, text.split("\n")
+    for line, hidden in zip(lines, quoted(lines)):
+        if not hidden and re.match(r"##\s", line):
+            if out is not None:
+                break
+            if re.match(rf"##\s+{n}(?:[.):]|\s|$)", line):
+                out = [""]
+                continue
+        if out is not None:
+            out.append(line)
+    return "" if out is None else "\n".join(out) + "\n"
