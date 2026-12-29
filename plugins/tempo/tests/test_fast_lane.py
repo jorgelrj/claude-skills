@@ -274,6 +274,9 @@ class Criteria(Task):
         code, out, _ = self.run_it("Test: `PY -m unittest tests.test_a.Skipped`. Live: NONE (guard: x).", **{"tests/test_a.py": TESTS, "tests/__init__.py": ""})
         self.assertEqual(code, 3, out)
         self.assertIn("AC-1: BLOCKED | the command skipped a test", out)
+        # A Check that runs a test is held to the same: a skipped one shows nothing.
+        code, out, _ = self.run_it("Test: t. Live: CLI · Check: `PY -m unittest tests.test_a.Skipped` · Expect: exit 0", "Test: t. Live: CLI · Check: `PY -m unittest tests.test_a.Address` · Expect: exit 0")
+        self.assertRegex(out, r"AC-1: BLOCKED \| the command skipped a test(.|\n)*AC-2: PASS")
         for text, counts in {"Tests:       5 skipped, 5 total": (None, 5, 5), "Test Suites: 1 passed, 1 total\nTests:       4 skipped, 1 passed, 5 total": (1, 4, 4),
                              "==== 1 skipped in 0.01s ====": (None, 1, 0), "3 passed, 2 deselected in 0.1s": (3, 0, 0), "ok  \tpkg\t0.01s": (None, 0, 0),
                              "00:01 +4 ~1: All tests passed!": (4, 1, 0), "test result: ok. 3 passed; 0 failed; 1 ignored; 0 measured": (3, 1, 0)}.items():

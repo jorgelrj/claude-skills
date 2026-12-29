@@ -101,6 +101,26 @@ class SourceHashTest(Fixture):
         self.assertTrue(out.startswith("FAIL: test source"), out)
         self.assertIn(NAME, out)
 
+    def test_new_tests_in_the_class_pass_and_anything_that_can_weaken_it_fails(self):
+        self.commit(REPRO_FILE)
+        end = REPRO_FILE.rstrip("\n") + "\n\n    "
+        good = "def helper_of_mine(self):\n        return 1\n\n    def test_more(self):\n        self.assertEqual(self.helper_of_mine(), 1)\n"
+        cases = {"new test and helper": (end + good, 0),
+                 "setup": (end + "def setUp(self):\n        pass\n", 1),
+                 "overrides an assertion": (end + "def assertEqual(self, a, b):\n        pass\n", 1),
+                 "same test again": (end + "def test_reorient_keeps_the_panel(self):\n        pass\n", 1),
+                 "class attribute": (end + "run = None\n", 1),
+                 "fixture": (end + "@pytest.fixture(autouse=True)\n    def other(self):\n        pass\n", 1),
+                 "another base": (REPRO_FILE.replace("(unittest.TestCase)", "(Quiet, unittest.TestCase)"), 1),
+                 "edited test and new test": (LOOSENED.rstrip("\n") + "\n\n    " + good, 1)}
+        source = tool("hash", "--repo", str(self.repo), "--ref", "HEAD", "--file", self.rel, "--name", NAME)[1].split()[1]
+        blob = git(self.repo, "rev-parse", f"HEAD:{self.rel}")
+        for name, (text, want) in cases.items():
+            with self.subTest(name):
+                self.commit(text)
+                code, out = tool("check", "--repo", str(self.repo), "--ref", "HEAD", "--file", self.rel, "--name", NAME, "--source-hash", source, "--blob", blob)
+                self.assertEqual(code, want, out)
+
     def test_a_decorator_added_to_the_test_changes_the_hash_and_fails(self):
         repro = self.commit(REPRO_FILE)
         skipped = self.commit(REPRO_FILE.replace("class PageWithAStubEngine",

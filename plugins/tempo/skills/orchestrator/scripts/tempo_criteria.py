@@ -12,7 +12,7 @@ command then prints the response head, `curl -sS -i`) and texts in backticks or 
 For API it starts the config's api surface whose `url` (or `health` address) the command calls, and what that needs, through tempo_procs.py, and
 stops it after; it leaves to the QA agent an address that answers already, a surface with neither `url` nor `health`, and a
 docker stack or an emulator.
-A test passes when its runner exits 0, counts a passed test and skipped none. A test given by name must stand under exactly
+A test (a `Check:` that runs one too) passes when its runner exits 0, counts a passed test and skipped none. A test given by name must stand under exactly
 that name in a test file its command runs; so must the name a command filters by, since runners match a part of a name.
 Every command runs in W, at the clean commit H, through tempo_run.py: a test that passed on that commit is not run again.
 A failure is run a second time. Each output is saved as qa/AC-n.txt (API: qa/AC-n.http.txt); from round 2 on, the evidence of
@@ -355,7 +355,7 @@ class Checks:
             method = "LIVE-API"
         elif re.match(r"(WEB|ANDROID|IOS)\b", live):
             method = "LIVE-WEB" if live.startswith("WEB") else "LIVE-MOBILE"
-        steps = "none"
+        steps, counted = "none", bool(kind)
         try:
             if re.search(r"\sDesign:\s*(?!NIL\b)\S", text):
                 raise Blocked("it is compared with a design frame")
@@ -378,14 +378,17 @@ class Checks:
                     raise Blocked("its Check calls an address, and only `Live: API` starts what answers there")
                 if why := ta.not_runnable(cmd, None, self.files):
                     raise Blocked(f"its Check cannot run: {why}")
+                if method == "LIVE-CLI" and self.is_test(cmd):
+                    self.provable(cmd)
+                    counted = True
             tick = "``" if "`" in cmd else "`"
             steps = f"{tick}{cmd}{tick} in the integrated tree"
             if method == "LIVE-API":
                 self.surface(cmd)
-            said, saved, run = self.once(cmd, want, kind)
+            said, saved, run = self.once(cmd, want, counted)
             again = ""
             if said:
-                second, more, run = self.once(cmd, want, kind)
+                second, more, run = self.once(cmd, want, counted)
                 saved += "\n\n# second run\n" + more
                 again = ". Reproduced: 2/2" if second else ". Reproduced: 1/2 INTERMITTENT"
         except Blocked as e:
@@ -396,19 +399,23 @@ class Checks:
         return ("FAIL" if said else "PASS",
                 f"- {tag}: {'FAIL' if said else 'PASS'}. Method: {method}. Steps: {steps}. Observed: {seen}. Evidence: {name}, {run}. Supporting: NIL{again}", seen)
 
-    def once(self, cmd, want, kind):
-        """(what is wrong, or '', the output, the run) of one run."""
+    def is_test(self, cmd):
+        """Whether a command runs a test runner or test files."""
+        return bool(ta.tests_in(cmd, self.files)) or any(ta.runner(words)[1] is not None for words, _ in ta.steps(cmd))
+
+    def once(self, cmd, want, counted):
+        """(what is wrong, or '', the output, the run) of one run. `counted`: it is a test run, which must show a passed test."""
         code, out, run = self.execute(cmd)
         if code in (124, 126, 127) and code != want[0]:
             raise Blocked(f"the command {'timed out' if code == 124 else 'cannot start here'} (exit {code}, {run})")
         kept = out if len(out) <= KEPT else out[:KEPT // 2] + "\n... cut ...\n" + out[-KEPT // 2:]
-        if kind and not code:
+        if counted and not code:
             passed, skipped, others = tally(out)
             if NO_TEST.search(out) and not passed or passed == 0:
                 raise Blocked(f"the command ran no test ({run})")
             if skipped > (others if ta.filtered(cmd) else 0):
                 raise Blocked(f"the command skipped a test, which may be this one ({run})")
-            if passed is None and (skipped or ta.tests_in(cmd, self.files) or any(ta.runner(words)[1] is not None for words, _ in ta.steps(cmd))):
+            if passed is None and (skipped or self.is_test(cmd)):
                 raise Blocked(f"the output counts no passed test ({run})")
         wrong = [f"exit {code} in place of {want[0]}"] if code != want[0] else []
         if want[1]:
