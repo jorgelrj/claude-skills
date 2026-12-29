@@ -127,7 +127,8 @@ class Notes(unittest.TestCase):
                                 ("bash <<'EOF'\nserver &\nEOF", True),
                                 ("cat > n.md <<'EOF' && \\\nserver &\nhi\nEOF", True), ("bash <<'B'; cat > n.md <<'A'\nserver &\nB\nhi\nA", True),
                                 ("F=$(mktemp); cat > $F <<'EOF'\nserver &\nEOF\nbash ${F}", True), ("cat > run.sh <<'EOF'\nserver &\nEOF", True),
-                                ("cat <<'EOF' > n.md > run.sh\nserver &\nEOF", True), ("cat <<'EOF' > n.md\nserver &\nEOF", False), ("cd x; tee -a n.md <<'EOF' > /dev/null\nserver &\nEOF", False), (note.replace("\nEOF\n", "\n"), True)):
+                                ("cat <<'EOF' > n.md > run.sh\nserver &\nEOF", True), ("cat <<'EOF' > n.md\nserver &\nEOF", False),
+                                ("cat > \"my dir/n.md\" <<'EOF'\nserver &\nEOF", False), ("cat > $D/n.md <<'EOF'\nserver &\nEOF", False), ("cat > $D/n.md <<'EOF'\nserver &\nEOF\nbash $D/n.md", True), ("cd x; tee -a n.md <<'EOF' > /dev/null\nserver &\nEOF", False), (note.replace("\nEOF\n", "\n"), True)):
             with self.subTest(command):
                 self.assertEqual(guard_spawn.detaches(command), starts)
 

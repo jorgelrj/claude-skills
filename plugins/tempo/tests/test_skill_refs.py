@@ -3,6 +3,7 @@
 Run: python3 -m unittest discover -s <plugin>/tests -v
 """
 import re
+import tempfile
 import unittest
 from pathlib import Path
 
@@ -84,13 +85,22 @@ class Sections(unittest.TestCase):
     def test_every_reader_takes_a_heading_inside_a_fence_as_quoted_text(self):
         import sys
         sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "skills" / "orchestrator" / "scripts"))
-        import tempo_asks, tempo_evidence, tempo_notify, tempo_search, tempo_spec_slice  # noqa: E401
+        import tempo_asks, tempo_evidence, tempo_findings, tempo_notify, tempo_search, tempo_spec_slice  # noqa: E401
+        check_doc = tempo_findings.check_doc
         text = "# Doc\n\n## 3 Scope\n- one\n```\n## 4 Quoted\n- no\n```\n- two\n\n## 4 Real\n- four\n"
         lines = text.splitlines()
         first, end = tempo_spec_slice.section(lines, 3)
         for body in ("\n".join(lines[first:end]), tempo_asks._section(text, 3), tempo_notify.section(text, 3), tempo_search.section(text, 3)):
             self.assertIn("- two", body)
             self.assertNotIn("- four", body)
+        nested = "# Doc\n\n## 2 Found\n````md\n## 3 Quoted\n```sh\nx\n```\n## 6 Answer\na\n````\n- after\n\n## 6 Answer\nNIL\n"  # ```` quotes ```
+        self.assertIn("- after", tempo_asks._section(nested, 2))
+        with tempfile.TemporaryDirectory() as tmp:
+            esc = Path(tmp) / "esc-1.md"
+            esc.write_text(nested)
+            self.assertFalse(check_doc.answered_by_jorge(esc))
+            esc.write_text(nested.replace("NIL", "a, 2026-12-29"))
+            self.assertTrue(check_doc.answered_by_jorge(esc))
         inline = "# Doc\n\n## 1. Question\n  ```cmd```\n- one\n\n## 3 Scope\n  ```cmd```\n- two\n"  # a fence on one line hides nothing
         self.assertIn("- one", tempo_asks._section(inline, 1))
         self.assertIn("- two", tempo_notify.section(inline, 3))

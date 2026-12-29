@@ -281,12 +281,26 @@ class Audit(unittest.TestCase):
         self.older()
         self.assertIn("CHECK 6: PASS", self.audit()["6"])
 
+    def test_a_high_that_the_round_on_its_fix_found_again_stays_open(self):
+        self.reviewed()
+        clean = (self.d / "findings-r1.md").read_text()
+        r1 = self.high()
+        again = self.d / "findings-qa-0.md"
+        again.write_text(r1.read_text().replace("\n## 2 ", "- Fixes: findings-r1.md\n\n## 2 ", 1))
+        later = self.d / "findings-qa-1.md"
+        later.write_text(clean)
+        for n, p in enumerate((r1, again, later)):
+            os.utime(p, (1_800_000_000 + n, 1_800_000_000 + n))
+        self.assertIn("F-1 of findings-qa-0.md is HIGH and open", self.audit()["6"])
+
     def test_only_a_plain_yes_to_option_a_ships_a_high_finding(self):
         def picked(answer, best="a, because it is small"):
             return tempo_audit.pick(self.ESC.format(answer=answer, kind="GATE-PR", mark="HIGH").replace(self.ESC.split("## 5 Recommendation\n")[1].split("\n")[0], best + '. Reply "yes" to accept.'))
-        for answer in ("a 2026-12-29", "a\n2026-12-29", "a - open it", "a (open the PR), 2026-12-29", "**a**, 2026-12-29", '"a", 2026-12-29', "Option a", "option (a)", "Answer: (a)", "yes, 2026-12-29", "Yes"):
+        for answer in ("a 2026-12-29", "a\n2026-12-29", "a - open it", "a (open the PR), 2026-12-29", "**a**, 2026-12-29", '"a", 2026-12-29', "Option a", "option (a)", "Answer: (a)", "yes, 2026-12-29", "Yes", "Jorge: a", "2026-12-28: a",
+                       'Jorge, 2026-12-24, in the question dialog: "Open the PR (Recommended)", option (a)', '"/tempo:resume T-020 a", 2026-12-21: (a)'):
             self.assertEqual(picked(answer), "a", answer)
-        for answer in ("yes, b", "yes, but fix it first", "a, b", "a fix first", "No, fix it first", "stop here", "Autopilot: accepted (a), 2026-12-29", "a, session pick, 2026-12-29", "(b)"):
+        for answer in ("yes, b", "yes, but fix it first", "a, b", "a fix first", "No, fix it first", "stop here", "Autopilot: accepted (a), 2026-12-29", "a, session pick, 2026-12-29", "(b)", "(a) once F-2 is fixed", "(a) after F-2 is fixed", "a, when F-2 is fixed",
+                       "(a) provided F-2 is gone", "yes, after another review", "yes, fixing F-1 beforehand", "a?", "open the PR", "NIL"):
             self.assertNotEqual(picked(answer), "a", answer)
         self.assertEqual(picked("yes, 2026-12-29", best="b, because one round can fix it"), "b")
 

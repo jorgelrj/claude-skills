@@ -64,6 +64,7 @@ if sys.platform == "win32":  # the console code page cannot carry every characte
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.join(HERE, "..", "..", "orchestrator", "scripts"))
 import tempo_affected  # noqa: E402
+import tempo_fence  # noqa: E402
 
 TEMPLATE_DIR = os.path.normpath(os.path.join(HERE, "..", "..", "artifact-templates", "templates"))
 
@@ -81,7 +82,6 @@ QA_DW_RE = re.compile(r"^\s*(?:[-*]|\d+\.)\s+[*\[]*DW-\d+")
 QA_DW_LINE_RE = re.compile(r"^\s*-\s+(DW-\d+):\s+(PASS|FAIL|BLOCKED|STAGE|NOT BUILT)\b(.*)$")
 TASK_DW_RE = re.compile(r"^\s*-\s+(DW-\d+):")
 # A Done-when step Jorge chose not to build (rubric 2.10.3): its Task Card line ends `NOT BUILT: <why> (Jorge, Q-n, D-n or esc-N.md)`.
-FENCE_RE = re.compile(r"```[^`]*$")  # opens or closes a fence; ```cmd``` on one line does neither
 NOT_BUILT_RE = re.compile(r"\bNOT BUILT\b")
 NOT_BUILT_OK_RE = re.compile(r"\bNOT BUILT:\s*\S.*\(Jorge,\s*((?:Q|D)-\d+|esc-\d+\.md)\)")
 # A step set aside some other way (#199), in the two forms triage writes when it does: "is not built as written" and a
@@ -165,11 +165,9 @@ def check_file(path, templates):
         return findings, False
 
     # Collect ## sections, skipping fenced code.
-    found, in_fence, current = [], False, None
+    found, current, hidden = [], None, tempo_fence.fences(lines)[0]
     for i, line in enumerate(lines, start=1):
-        if FENCE_RE.match(line):
-            in_fence = not in_fence
-        if in_fence:
+        if hidden[i - 1]:
             if current:
                 current["body"].append(line)
             continue
@@ -260,18 +258,20 @@ def task_steps(folder):
         return {m.group(1): x for x, m in ((x, TASK_DW_RE.match(x)) for x in fh.read().splitlines()) if m}
 
 
-def _text(path):
-    with open(path, encoding="utf-8", errors="replace") as f:
-        return f.read()
-
-
 def answered_by_jorge(path):
     """Whether an escalation file is there and its §6 holds an answer of Jorge's own, not TEMPO's or a session's."""
     try:
-        said = re.search(r"^##\s+6\b[^\n]*\n(.*?)(?=^##\s|\Z)", _text(path), re.M | re.S)
+        with open(path, encoding="utf-8", errors="replace") as f:
+            lines = f.read().split("\n")
     except OSError:
         return False
-    said = said[1].strip() if said else ""
+    said, inside = [], False
+    for line, hidden in zip(lines, tempo_fence.quoted(lines)):
+        if not hidden and re.match(r"##\s", line):
+            inside = not said and bool(re.match(r"##\s+6\b", line))
+        elif inside:
+            said.append(line)
+    said = "\n".join(said).strip()
     return bool(said) and not re.fullmatch(r"[-*\s]*(?:NIL\.?|\{\{.*\}\})", said, re.S | re.I) and not re.search(r"Autopilot: accepted|\bsession pick\b", said, re.I)
 
 
@@ -336,18 +336,13 @@ def body_lines(sec):
 def loose(body):
     """[(index, line)] of a §2 Candidate findings that would be lost: text before the first `### C-n` heading that is not
     NIL, and a candidate written as a bullet or another heading. Fenced quotes after a heading are left out."""
-    out, fence, started = [], False, False
+    out, started, hidden = [], False, tempo_fence.fences(body)[0]
     for i, line in enumerate(body):
-        if FENCE_RE.match(line.lstrip()):
-            fence = not fence
-        elif fence and started or not line.strip():
+        if hidden[i] and started or not line.strip():
             continue
-        elif re.match(r"###\s+C-\d+\b", line):
+        if not hidden[i] and re.match(r"###\s+C-\d+\b", line):
             started = True
-            continue
-        elif not re.match(r"\s*(?:[-*+]|\d+\.|#+)?\s*[*`\[]*C-\d+\b[*`\]]*\s*[:\u00b7(]", line) and (started or NIL_RE.match(re.sub(r"^\s*[-*]\s+", "", line).strip())):
-            continue
-        if not started or not FENCE_RE.match(line.lstrip()):
+        elif re.match(r"\s*(?:[-*+]|\d+\.|#+)?\s*[*`\[]*C-\d+\b[*`\]]*\s*[:\u00b7(]", line) or not (started or NIL_RE.match(re.sub(r"^\s*[-*]\s+", "", line).strip())):
             out.append((i, line.strip()))
     return out
 
@@ -398,11 +393,9 @@ def check_assumptions(found, title, spec_only_tagged, add):
 
 def check_costly(lines, add):
     """COSTLY marks a question that is costly to reverse (orchestrator 4.5.1): kept rare and well formed."""
-    hits, in_fence = [], False
+    hits, hidden = [], tempo_fence.fences(lines)[0]
     for i, line in enumerate(lines, start=1):
-        if FENCE_RE.match(line):
-            in_fence = not in_fence
-        if in_fence or not COSTLY_RE.search(line):
+        if hidden[i - 1] or not COSTLY_RE.search(line):
             continue
         hits.append(i)
         if not COSTLY_OK_RE.match(line):
@@ -461,14 +454,11 @@ CANDIDATE_FIELDS = {"Introduced": r"INTRODUCED BY \S+ F-\d+|REPEAT\b|NIL\b", "Ar
 def check_findings(lines, add, raw=False):
     """Findings: a confirmed MEDIUM says whether it blocks and how it fails, so the board's bar can read it. `raw`: a
     reviewer's candidates, which hold every field the findings file needs; a HIGH one too, since its check may make it MEDIUM."""
-    section, in_fence, blocks = None, False, []
+    section, blocks, hidden = None, [], tempo_fence.fences(lines)[0]
     wanted = "candidate findings" if raw else "confirmed findings"
     for i, line in enumerate(lines, start=1):
-        if FENCE_RE.match(line.lstrip()):
-            in_fence = not in_fence
-            continue
-        if in_fence:  # an Evidence line may be empty when its quote stands in a fence right under it (review-rules 4.7.7)
-            if blocks and section == wanted and line.strip() and re.match(r"\s*[-*]\s+Evidence:\s*$", next((x for x in reversed(blocks[-1]["body"]) if x.strip()), "")):
+        if hidden[i - 1]:  # an Evidence line may be empty when its quote stands in a fence right under it (review-rules 4.7.7)
+            if blocks and section == wanted and line.strip() and not tempo_fence.MARK.match(line) and re.match(r"\s*[-*]\s+Evidence:\s*$", next((x for x in reversed(blocks[-1]["body"]) if x.strip()), "")):
                 blocks[-1]["body"].append("- Evidence: in the fence")
             continue
         if line.startswith("## "):
@@ -517,11 +507,9 @@ def check_findings(lines, add, raw=False):
 
 def sections(lines):
     """[(lineno, section title in lower case or None, line)] outside fenced code, for the lines under a ## heading."""
-    out, section, in_fence = [], None, False
+    out, section, hidden = [], None, tempo_fence.fences(lines)[0]
     for i, line in enumerate(lines, start=1):
-        if FENCE_RE.match(line):
-            in_fence = not in_fence
-        if in_fence:
+        if hidden[i - 1]:
             continue
         if line.startswith("## "):
             s = SECTION_RE.match(line)
@@ -634,11 +622,9 @@ def check_investigation(lines, add):
 
 def check_qa(lines, folder, add):
     """QA Report: each criterion line names a result and a Method, and a PASS cites its own saved qa/ file."""
-    section, in_fence, crit_line, results, not_pass, result_pass = None, False, None, 0, [], None
+    section, crit_line, results, not_pass, result_pass, hidden = None, None, 0, [], None, tempo_fence.fences(lines)[0]
     for i, line in enumerate(lines, start=1):
-        if FENCE_RE.match(line):
-            in_fence = not in_fence
-        if in_fence:
+        if hidden[i - 1]:
             continue
         if line.startswith("## "):
             s = SECTION_RE.match(line)
@@ -706,11 +692,9 @@ def check_repro(i, tag, line, add):
 
 def check_done_when(lines, folder, crit_line, add):
     """QA Report: each Done-when step of the Task Card is walked, and only criteria or a later stage do it."""
-    section, in_fence, steps, ac_result = None, False, {}, {}
+    section, steps, ac_result, hidden = None, {}, {}, tempo_fence.fences(lines)[0]
     for i, line in enumerate(lines, start=1):
-        if FENCE_RE.match(line):
-            in_fence = not in_fence
-        if in_fence:
+        if hidden[i - 1]:
             continue
         if line.startswith("## "):
             s = SECTION_RE.match(line)

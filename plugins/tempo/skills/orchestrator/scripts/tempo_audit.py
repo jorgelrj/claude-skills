@@ -412,20 +412,25 @@ def check_docs(t):
     return f"{len(items)} planned doc changes are in"
 
 
+# The only words that may stand beside the letter or the yes: who answered, where, and option (a) in its own words. Any
+# other word ("once F-2 is fixed", "after another review") may be a condition, so the answer is not plain.
+PLAIN = set("yes ok answer answered option recommended jorge jorges by from via in the question dialog terminal chat slack "
+            "open ship it pr now please go ahead with risk named as is".split())
+
+
 def pick(text):
     """The letter of the option that Jorge's own answer in an escalation takes, or None when it is not plain: a letter, or a
-    yes to the one that §5 recommends. An answer that names another option or asks for something more is not plain."""
+    yes to the one that §5 recommends, with nothing but PLAIN words, a date and a time beside it."""
     said = section(text, 6)
-    if re.search(r"Autopilot: accepted|\bsession pick\b", said, re.I):
+    if "?" in said or re.search(r"Autopilot: accepted|\bsession pick\b", said, re.I):
         return None
-    said = " ".join(re.sub(r"\b\d{4}-\d\d-\d\d\b", " ", re.sub(r"[*_\"'`\u201c\u201d\u2019]", "", said)).split())
-    m = re.match(r"[-\s]*(?:answer:?\s*)?(?:(?:option\s*)?(?:\(([a-d])\)|([a-d])(?=\s*(?:$|[,.:;()\u2013\u2014-])))|(yes|ok)\b)", said, re.I)
-    if not m or re.search(r"\b[b-d]\b|\b(?:fix|first|but|not?|don.?t|wait|stop|round|unless|until|if)\b", said[m.end():], re.I):
+    said = re.sub(r"/tempo:resume\s+[\w.-]+|\b\d{4}-\d\d-\d\d\b|\b\d\d?:\d\d(?::\d\d)?\b", " ", re.sub(r"['\u2019]", "", said))
+    words = re.findall(r"\w+", said.lower())
+    letters = {w for w in words if w in ("a", "b", "c", "d")}
+    if len(letters) > 1 or not set(words) <= PLAIN | letters:
         return None
-    if not m[3]:
-        return (m[1] or m[2]).lower()
-    best = tempo_asks._recommended(text)
-    return next(iter(best[0])) if best and len(best[0]) == 1 else None
+    best = (tempo_asks._recommended(text) or [()])[0] if {"yes", "ok"} & set(words) else letters
+    return next(iter(best)) if len(best) == 1 and letters <= set(best) else None
 
 
 def high_open(t):
@@ -441,8 +446,8 @@ def high_open(t):
         main = [p for p in rounds if re.fullmatch(r"findings-r\d+\.md", p.name)]
         if main:
             last = max(main, key=lambda p: int(p.stem.split("-r")[1]))
-            if not any(re.search(rf"^- Fixes: {re.escape(last.name)}\s*$", section(read(p), 1), re.M) and p.stat().st_mtime >= last.stat().st_mtime for p in rounds):
-                look.append(last)
+            fixed = [p for p in rounds if re.search(rf"^- Fixes: {re.escape(last.name)}\s*$", section(read(p), 1), re.M) and p.stat().st_mtime >= last.stat().st_mtime]
+            look.append(max(fixed, key=lambda p: (p.stat().st_mtime, p.name)) if fixed else last)  # it stands for the round whose fix it read
         if rounds:
             look.append(max(rounds, key=lambda p: (p.stat().st_mtime, p.name)))
     left = [(f, p) for p in dict.fromkeys(look) for f in re.findall(r"^###\s+(F-\d+):\s*HIGH\b", section(read(p), 2), re.M)]

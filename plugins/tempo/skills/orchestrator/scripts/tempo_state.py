@@ -294,6 +294,7 @@ import tempo_procs  # noqa: E402
 import tempo_python  # noqa: E402
 import tempo_sensitive  # noqa: E402
 import tempo_ticket  # noqa: E402
+from tempo_fence import quoted  # noqa: E402,F401
 from tempo_db import NotImported, StoreError, utc_text  # noqa: E402,F401  (callers get them from here)
 
 if __name__ == "__main__":  # tempo_import imports this module by name: it must get this one, not a second copy
@@ -1173,17 +1174,6 @@ def note_runs(d):
                     print(tempo_usage.total_line(task))
     except Exception as e:
         print(f"RUNS: not recorded, the next look does it: {tempo_db.shown(str(e))}", file=sys.stderr)
-
-
-def quoted(lines):
-    """For each line, whether it stands in a ``` fence (its marks too). A fence that a document leaves open quotes nothing;
-    ```cmd``` on one line opens none."""
-    marks = [re.match(r"\s*```[^`]*$", x) is not None for x in lines]
-    out, inside, closed = [], False, sum(marks) % 2 == 0
-    for mark in marks:
-        out.append(closed and (inside or mark))
-        inside ^= mark
-    return out
 
 
 def section(text, n):

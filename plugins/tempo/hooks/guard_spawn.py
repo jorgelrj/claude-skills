@@ -111,7 +111,7 @@ def quoted_parens_hidden(command):
     return QUOTED.sub(lambda m: m[0].replace("(", "_").replace(")", "_"), command)
 
 
-NOTE_FILE = r"([\w./~+@%-]*\w\.(?:md|markdown|txt|rst|log))"
+NOTE_FILE = r"""["']?([\w./~+@%${} -]*\w\.(?:md|markdown|txt|rst|log))["']?"""
 NOTE = re.compile(rf"""(?:^|.*[;&]\s*)(?:cat\s*>>?\s*{NOTE_FILE}\s*<<-?\s*(['"])(\w+)\2|cat\s*<<-?\s*(['"])(\w+)\4\s*>>?\s*{NOTE_FILE}|tee\s+(?:-a\s+)?{NOTE_FILE}\s*<<-?\s*(['"])(\w+)\8(?:\s*>\s*/dev/null)?)\s*""")
 
 

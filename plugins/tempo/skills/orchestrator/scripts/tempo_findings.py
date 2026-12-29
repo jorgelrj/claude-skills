@@ -32,6 +32,7 @@ from pathlib import Path
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE.parents[1] / "document-standard" / "scripts"))
 import check_doc  # noqa: E402
+import tempo_fence  # noqa: E402
 
 sys.path.insert(0, str(HERE))
 if __name__ == "__main__":  # on a fixed Python, before anything else
@@ -72,23 +73,20 @@ def place(where):
 def candidates(path, lens):
     """The §2 candidates of one raw findings file: dicts with id, severity, where and their fields in lower case. Fail when
     some of its text would be lost."""
-    text, quoted = path.read_text(encoding="utf-8", errors="replace"), False
-    for line in text.splitlines():
-        if check_doc.FENCE_RE.match(line.lstrip()):
-            quoted = not quoted
-        elif not quoted and re.match(r"##\s+(?!\s|\d+\s|Changes\b)", line):
+    text = path.read_text(encoding="utf-8", errors="replace")
+    hidden, closed = tempo_fence.fences(text.splitlines())
+    for line, fence in zip(text.splitlines(), hidden):
+        if not fence and re.match(r"##\s+(?!\s|\d+\s|Changes\b)", line):
             raise Fail(f"`{line.strip()[:80]}` is no section of the template: quote text that holds a heading in a ``` fence")
-    if quoted:
+    if not closed:
         raise Fail("a ``` fence is not closed")
     body = tempo_state.section(text, 2)
     if not body.strip():
         raise Fail("§2 is missing or empty: write the candidates, or NIL")
     if lost := check_doc.loose(body.splitlines()):
         raise Fail(f"`{lost[0][1][:80]}` does not stand under a `### C-n: HIGH|MEDIUM|LOW · `path:line`` heading")
-    out, field, fence = [], None, False
-    for line in body.splitlines():
-        if check_doc.FENCE_RE.match(line.lstrip()):
-            fence = not fence
+    out, field = [], None
+    for line, fence in zip(body.splitlines(), tempo_fence.fences(body.splitlines())[0]):
         head, m = (None, None) if fence else (HEAD.match(line), FIELD.match(line))
         if head:
             if any(c["id"] == f"{lens} C-{head[1]}" for c in out):
