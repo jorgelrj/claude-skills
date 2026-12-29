@@ -292,11 +292,20 @@ class Audit(unittest.TestCase):
         for n, p in enumerate((r1, again, later)):
             os.utime(p, (1_800_000_000 + n, 1_800_000_000 + n))
         self.assertIn("F-1 of findings-qa-0.md is HIGH and open", self.audit()["6"])
+        r1.write_text(clean)
+        for name, fixes, want in (("findings-qa-2.md", "", True), ("findings-qa-2.md", "- Fixes: findings-qa-0.md\n", False)):
+            p = self.d / name  # a HIGH of a QA or CI round, too, stays open until the round that read its fix
+            p.write_text(clean.replace("\n## 2 ", f"{fixes}\n## 2 ", 1))
+            again.write_text(again.read_text().replace("- Fixes: findings-r1.md\n", ""))
+            for n, q in enumerate((r1, again, later, p)):
+                os.utime(q, (1_800_000_000 + n, 1_800_000_000 + n))
+            with self.subTest(fixes):
+                self.assertEqual("F-1 of findings-qa-0.md is HIGH and open" in self.audit()["6"], want)
 
     def test_only_a_plain_yes_to_option_a_ships_a_high_finding(self):
         def picked(answer, best="a, because it is small"):
             return tempo_audit.pick(self.ESC.format(answer=answer, kind="GATE-PR", mark="HIGH").replace(self.ESC.split("## 5 Recommendation\n")[1].split("\n")[0], best + '. Reply "yes" to accept.'))
-        for answer in ("a 2026-12-29", "a\n2026-12-29", "a - open it", "a (open the PR), 2026-12-29", "**a**, 2026-12-29", '"a", 2026-12-29', "Option a", "option (a)", "Answer: (a)", "yes, 2026-12-29", "Yes", "Jorge: a", "2026-12-28: a",
+        for answer in ("a 2026-12-29", "a\n2026-12-29", "a - open it", "a (open the PR), 2026-12-29", "**a**, 2026-12-29", '"a", 2026-12-29', "Option a", "option (a)", "Answer: (a)", "yes, 2026-12-29", "Yes", "(a), Jorge via /tempo:resume, 2026-12-29", "a, 2026-12-29 10:32 -0300", "(a), 29 Dec 2026", "a, 29/12/2026", "a (esc-1)", "Jorge: a", "2026-12-28: a",
                        'Jorge, 2026-12-24, in the question dialog: "Open the PR (Recommended)", option (a)', '"/tempo:resume T-020 a", 2026-12-21: (a)'):
             self.assertEqual(picked(answer), "a", answer)
         for answer in ("yes, b", "yes, but fix it first", "a, b", "a fix first", "No, fix it first", "stop here", "Autopilot: accepted (a), 2026-12-29", "a, session pick, 2026-12-29", "(b)", "(a) once F-2 is fixed", "(a) after F-2 is fixed", "a, when F-2 is fixed",

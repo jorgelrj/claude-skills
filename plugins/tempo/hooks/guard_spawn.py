@@ -111,7 +111,8 @@ def quoted_parens_hidden(command):
     return QUOTED.sub(lambda m: m[0].replace("(", "_").replace(")", "_"), command)
 
 
-NOTE_FILE = r"""["']?([\w./~+@%${} -]*\w\.(?:md|markdown|txt|rst|log))["']?"""
+_NAME = r"\w\.(?:md|markdown|txt|rst|log)"
+NOTE_FILE = rf"""("[\w./~+@%${{}} -]*{_NAME}"|'[\w./~+@% -]*{_NAME}'|[\w./~+@%${{}}-]*{_NAME})"""
 NOTE = re.compile(rf"""(?:^|.*[;&]\s*)(?:cat\s*>>?\s*{NOTE_FILE}\s*<<-?\s*(['"])(\w+)\2|cat\s*<<-?\s*(['"])(\w+)\4\s*>>?\s*{NOTE_FILE}|tee\s+(?:-a\s+)?{NOTE_FILE}\s*<<-?\s*(['"])(\w+)\8(?:\s*>\s*/dev/null)?)\s*""")
 
 
@@ -126,8 +127,9 @@ def _blank_notes(command):
         end = next((i for i in range(k, len(lines)) if lines[i].strip() == (m[3] or m[5] or m[9])), None) if m else None
         if end is None:
             continue
-        name = os.path.basename(m[1] or m[6] or m[7])
-        if name not in "\n".join(lines[:k - 1] + lines[end + 1:]) and lines[k - 1].count(name) == 1:
+        bare = lambda x: re.sub(r"[{}\"']", "", x)  # noqa: E731 - `$F.txt` and "${F}.txt" are one name
+        name = os.path.basename(bare(m[1] or m[6] or m[7]))
+        if name not in bare("\n".join(lines[:k - 1] + lines[end + 1:])) and bare(lines[k - 1]).count(name) == 1:
             lines[k:end] = [""] * (end - k)
             k = end + 1
     return "\n".join(lines)

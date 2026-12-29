@@ -139,9 +139,9 @@ class Merge(unittest.TestCase):
         self.assertFalse((self.d / "findings-r1.md").exists())
 
     def test_a_heading_in_quoted_evidence_does_not_end_the_candidates(self):
-        for fence in ("```\n## Usage\nrun it\n```", "````md\n## 3 Context\n```sh\nrun it\n```\n## Usage\n````"):
+        for fence in ("```\n## Usage\nrun it\n```", "````md\n## 3 Context\n```sh\nrun it\n```\n## Usage\n````", None):
             with self.subTest(fence):
-                quoted = candidate(1, "LOW").replace("- Evidence: `x = 1`", "- Evidence:\n" + fence)
+                quoted = candidate(1, "LOW").replace("- Evidence: `x = 1`", "- Evidence:\n" + fence if fence else "- Evidence: ```py\n  x = 1\n  ```")
                 self.raw("CORRECTNESS", quoted, candidate(20, where="src/other/x.py:1", problem="The list is lost"))
                 self.assertEqual(self.merge()[-1], "NEXT: FIX")
                 self.assertIn("The list is lost", self.text())

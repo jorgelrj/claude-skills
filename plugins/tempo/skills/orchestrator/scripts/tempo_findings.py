@@ -8,7 +8,7 @@ It reads `review/<lens>-<round>.md` of the lenses correctness, security and spec
 from the orders' §3 IN (the slices' orders too), and writes the findings file of the round: findings-rN.md,
 findings-ci-N-review.md or findings-qa-M.md. A round with no candidate gets its file too.
   --kind       default: what the raw files say. ci and qa rounds are NARROW.
-  --fixes      the findings-r<N>.md whose fix this round reviewed (orchestrator 3.10.6.2): its HIGH findings then count as
+  --fixes      the findings file whose fix this round reviewed (orchestrator 3.10.6.2): its HIGH findings then count as
                fixed in the audit, unless this round has them again
   --prev-head  the head the fix started from; default for r<N>: the head of the newest earlier findings-r file
   --base       default: the base commit of the task state; --limit: its review limit
@@ -74,12 +74,12 @@ def candidates(path, lens):
     """The §2 candidates of one raw findings file: dicts with id, severity, where and their fields in lower case. Fail when
     some of its text would be lost."""
     text = path.read_text(encoding="utf-8", errors="replace")
-    hidden, closed = tempo_fence.fences(text.splitlines())
+    hidden, left_open = tempo_fence.fences(text.splitlines())
     for line, fence in zip(text.splitlines(), hidden):
         if not fence and re.match(r"##\s+(?!\s|\d+\s|Changes\b)", line):
             raise Fail(f"`{line.strip()[:80]}` is no section of the template: quote text that holds a heading in a ``` fence")
-    if not closed:
-        raise Fail("a ``` fence is not closed")
+    if left_open:
+        raise Fail(f"a ``` fence is not closed (line {left_open})")
     body = tempo_state.section(text, 2)
     if not body.strip():
         raise Fail("§2 is missing or empty: write the candidates, or NIL")
@@ -245,8 +245,8 @@ def merge(d, a):
     if not prev and earlier:
         line = tempo_state.DIFF_LINE.search(tempo_state.section(max(earlier)[1].read_text(encoding="utf-8", errors="replace"), 1))
         prev = line[2] if line else None
-    if a.fixes and not (re.fullmatch(r"findings-r\d+\.md", a.fixes) and (d / a.fixes).is_file()):
-        raise Fail(f"--fixes {a.fixes}: no findings-r<N>.md of this task")
+    if a.fixes and not (tempo_state.ROUND_FILE.match(a.fixes) and (d / a.fixes).is_file()):
+        raise Fail(f"--fixes {a.fixes}: no findings file of a round of this task")
     if kind == "NARROW" and not prev:
         raise Fail("a NARROW round needs --prev-head: the head its fix started from")
     base = a.base or st.get("base_commit")

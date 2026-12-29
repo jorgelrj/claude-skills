@@ -101,6 +101,9 @@ class Sections(unittest.TestCase):
             self.assertFalse(check_doc.answered_by_jorge(esc))
             esc.write_text(nested.replace("NIL", "a, 2026-12-29"))
             self.assertTrue(check_doc.answered_by_jorge(esc))
+        label = "# Doc\n\n## 1 One\n- Output: ```\n  x\n  ```\n\n## 2 Two\n- `a` and ``` in words\n- two\n"  # a fence may open after its label
+        self.assertIn("- two", tempo_asks._section(label, 2))
+        self.assertIsNone(check_doc.tempo_fence.fences(label.splitlines())[1])
         inline = "# Doc\n\n## 1. Question\n  ```cmd```\n- one\n\n## 3 Scope\n  ```cmd```\n- two\n"  # a fence on one line hides nothing
         self.assertIn("- one", tempo_asks._section(inline, 1))
         self.assertIn("- two", tempo_notify.section(inline, 3))

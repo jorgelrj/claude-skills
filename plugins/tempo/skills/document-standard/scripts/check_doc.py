@@ -165,7 +165,7 @@ def check_file(path, templates):
         return findings, False
 
     # Collect ## sections, skipping fenced code.
-    found, current, hidden = [], None, tempo_fence.fences(lines)[0]
+    found, current, (hidden, left_open) = [], None, tempo_fence.fences(lines)
     for i, line in enumerate(lines, start=1):
         if hidden[i - 1]:
             if current:
@@ -193,6 +193,9 @@ def check_file(path, templates):
     for n, t in expected:
         if (n, norm(t)) not in got and (n, norm(t)) not in later:
             add(1, "SECTION", f"missing section '## {n} {t}' (template {spec['template']})")
+            if left_open:
+                add(left_open, "SECTION", "the ``` fence opened here is not closed: everything under it is read as quoted text")
+                left_open = None
     order = [g for g in got if g in {(n, norm(t)) for n, t in expected}]
     if order != sorted(order, key=lambda g: g[0]):
         add(1, "ORDER", "sections are not in template order")

@@ -415,7 +415,8 @@ def check_docs(t):
 # The only words that may stand beside the letter or the yes: who answered, where, and option (a) in its own words. Any
 # other word ("once F-2 is fixed", "after another review") may be a condition, so the answer is not plain.
 PLAIN = set("yes ok answer answered option recommended jorge jorges by from via in the question dialog terminal chat slack "
-            "open ship it pr now please go ahead with risk named as is".split())
+            "open ship it pr now please go ahead with risk named as is utc gmt "
+            "jan feb mar apr may jun jul aug sep oct nov dec january february march april june july august september october november december".split())
 
 
 def pick(text):
@@ -424,8 +425,8 @@ def pick(text):
     said = section(text, 6)
     if "?" in said or re.search(r"Autopilot: accepted|\bsession pick\b", said, re.I):
         return None
-    said = re.sub(r"/tempo:resume\s+[\w.-]+|\b\d{4}-\d\d-\d\d\b|\b\d\d?:\d\d(?::\d\d)?\b", " ", re.sub(r"['\u2019]", "", said))
-    words = re.findall(r"\w+", said.lower())
+    said = re.sub(r"/tempo:resume\b(?:\s+[\w.-]*\d[\w.-]*)?|\besc-\d+(?:\.md)?\b|\b\d{4}-\d\d-\d\d\b|\b\d\d?:\d\d(?::\d\d)?\b", " ", re.sub(r"['\u2019]", "", said))
+    words = [w for w in re.findall(r"\w+", said.lower()) if not w.isdigit()]
     letters = {w for w in words if w in ("a", "b", "c", "d")}
     if len(letters) > 1 or not set(words) <= PLAIN | letters:
         return None
@@ -435,22 +436,21 @@ def pick(text):
 
 def high_open(t):
     """[(F-n, its findings file)] of the HIGH findings that no answer of Jorge's covers (orchestrator 3.10.6.1.1): those of
-    the newest review round, and of the newest findings-r<N>.md of the task and of each slice, which stay open until a round
-    that reviewed their fix (`Fixes:`) is without them: another QA or CI round reads only its own fix."""
+    the newest findings-r<N>.md of the task and of each slice, and of every QA or CI review round after it. Each stays open
+    until a round that reviewed its fix (`Fixes:`) is without them: a later round of another kind reads only its own fix."""
     st = state(t.d)
     if older(st):
         return []
     places, look = folders(t.d), []
     for d in [x for x in places if x == t.d or re.fullmatch(re.escape(t.d.name) + r"-s\d+", x.name)]:
         rounds = [p for p in d.glob("findings-*.md") if tempo_state.ROUND_FILE.match(p.name)]
+        at = {p: p.stat().st_mtime for p in rounds}
+        fixes = {p: re.findall(r"^- Fixes: (\S+)\s*$", section(read(p), 1), re.M) for p in rounds}
         main = [p for p in rounds if re.fullmatch(r"findings-r\d+\.md", p.name)]
-        if main:
-            last = max(main, key=lambda p: int(p.stem.split("-r")[1]))
-            fixed = [p for p in rounds if re.search(rf"^- Fixes: {re.escape(last.name)}\s*$", section(read(p), 1), re.M) and p.stat().st_mtime >= last.stat().st_mtime]
-            look.append(max(fixed, key=lambda p: (p.stat().st_mtime, p.name)) if fixed else last)  # it stands for the round whose fix it read
-        if rounds:
-            look.append(max(rounds, key=lambda p: (p.stat().st_mtime, p.name)))
-    left = [(f, p) for p in dict.fromkeys(look) for f in re.findall(r"^###\s+(F-\d+):\s*HIGH\b", section(read(p), 2), re.M)]
+        last = max(main, key=lambda p: int(p.stem.split("-r")[1]), default=None)
+        now = [p for p in rounds if p == last or p not in main and (last is None or at[p] >= at[last])]
+        look += [p for p in now if not any(p.name in fixes[q] and q != p and at[q] >= at[p] for q in now)]
+    left = [(f, p) for p in sorted(look) for f in re.findall(r"^###\s+(F-\d+):\s*HIGH\b", section(read(p), 2), re.M)]
     if not left:
         return []
     gates = {esc.name: (pick(read(esc)), esc.stat().st_mtime) for d in reversed(places) for esc in d.glob("esc-*.md")
