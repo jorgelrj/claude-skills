@@ -185,12 +185,12 @@ class Merge(unittest.TestCase):
         self.assertFalse((self.d / "findings-r1.md").exists())
 
     def test_the_raw_files_of_an_older_round_have_a_way_on(self):
-        """0.54.0's candidates lack the fields the merge needs, and its verifier is gone: resume says who fills them."""
+        """0.54.0's candidates lack the fields the merge needs, and the agent that filled them in is gone: resume says who fills them."""
         old = "\n".join(x for x in candidate(1).splitlines() if not x.startswith(("- Blocking", "- Introduced", "- Area", "- Fix kind")))
         f = self.raw("SPEC", old)
         self.assertEqual(self.merge(code=2), [f"INCOMPLETE: {f}: C-1 has no blocking"])
         step = (PLUGIN / "commands" / "resume.md").read_text(encoding="utf-8").split("\n6.2.2 ")[1].split("\n6.3 ")[0]
-        self.assertRegex(step, r"`verifier`.*off §8(.|\n)*`INCOMPLETE:` lines, start one fresh `reviewer` per raw file")
+        self.assertRegex(step, r"take its entry off §8(.|\n)*`INCOMPLETE:` lines, start one fresh `reviewer` per raw file")
         for mode in ("<find> merge", "<audit>", "REPRO-CHANGE"):
             self.assertIn(mode, step)
 

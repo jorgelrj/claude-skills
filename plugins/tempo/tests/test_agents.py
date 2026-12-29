@@ -369,8 +369,11 @@ class ReviewDisciplineTest(unittest.TestCase):
 
     def test_no_agent_judges_the_findings_or_the_audit(self):
         """#361: the script merges what reviewers wrote, a second reviewer checks the HIGH ones, and the audit is a script."""
+        gone = "verif" + "ier"
+        # resume alone names it: it takes one that an older TEMPO left in flight off the task
+        self.assertEqual([x.split()[0] for x in self.read("commands/resume.md").splitlines() if gone in x], ["4.1", "6.2.2"])
         found = [str(p.relative_to(PLUGIN)) for p in sorted(PLUGIN.rglob("*")) if p.suffix in (".md", ".py", ".yaml", ".json")
-                 and p.name not in ("CHANGELOG.md", "test_agents.py") and re.search("verif" + "ier", p.read_text(encoding="utf-8"), re.I)]
+                 and p.name not in ("CHANGELOG.md", "test_agents.py", "resume.md") and re.search(gone, p.read_text(encoding="utf-8"), re.I)]
         self.assertEqual(found, [])
         reviewer = self.read("agents/reviewer.md")
         for lens in ("HIGH-CHECK", "REPRO-CHANGE"):
