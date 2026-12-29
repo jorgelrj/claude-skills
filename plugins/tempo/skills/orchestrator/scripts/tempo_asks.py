@@ -99,6 +99,7 @@ CHOICE = (
     ("DATA", re.compile(
         rf"{_LOSES}[^.;\n]{{0,60}}{_DATA}|{_DATA}[^.;\n]{{0,60}}{_LOSES}|"
         rf"\b(?:hard[- ])?(?:delet|eras|wip|purg|truncat|destroy)\w*[^.;\n]{{0,40}}{_RECORDS}|"
+        rf"\bremov(?:e|es|ed|ing)\b[^.;\n]{{0,30}}\b(?:customers|users|accounts|orders|invoices|payments|subscriptions|members|tenants|profiles|bookings)\b(?!\s+{_UI})|"
         r"\b(?:delet|eras|wip|purg|truncat|destroy)\w*\s+(?:all|every|each)\b|\bdata migration\b|\bmerg\w+\s+(?:the\s+)?duplicate|"
         r"\b(?:convert|rewrit|updat|chang|clos|overwrit|migrat|set)\w*[^.;\n]{0,20}\b(?:stored|existing)\s+(?:\w+\s+)?(?:values?|data|rows?|records?|"
         r"customers?|users?|accounts?|orders?|invoices?|payments?|entries)\b|"

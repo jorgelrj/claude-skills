@@ -37,7 +37,7 @@ Lines of `run`, each `<WORD>: <project>/<task> ...`:
   RETRY: <what failed>                 the next run tries it again
   LEFT: <what>                         a person has to look: a local doc they changed or that conflicts, a ticket that
                                        could not be moved, work that never shipped, a PR that merged into a branch
-                                       which had merged already. It is on /tempo:waiting until a later run finds it gone
+                                       which had merged or closed already. It is on /tempo:waiting until a later run finds it gone
   LAND: <n> landed, <n> open, <n> to retry, <n> left
 
 A PR that closed unmerged is looked at again every 6 hours for 14 days: one that was opened again lands as any other.
@@ -229,8 +229,10 @@ def landed_in(url, pr, checkout, reads):
             for final in finals:  # brought there some other way
                 if holds(host, repo, final, commit):
                     return final, commit
-            if any(p.get("state") == "MERGED" for p in above) and not any(p.get("state") == "OPEN" for p in above):
-                return None, Stranded(f"merged into {base} after {base} itself had merged: its work is not in {finals[0]}. "
+            if above and not any(p.get("state") == "OPEN" for p in above):
+                how = f"after {base} itself had merged" if any(p.get("state") == "MERGED" for p in above) else \
+                    f"but the PR of {base} was closed without a merge"
+                return None, Stranded(f"merged into {base}, {how}: its work is not in {finals[0]}. "
                                       f"Open a new PR from {base} into {finals[0]}")
             return None, f"merged into {base}, which is not in {finals[0]} yet"
         commit, base = step["mergeCommit"]["oid"], step["baseRefName"]
@@ -362,6 +364,7 @@ class Landing:
         self.d, self.st, self.kids, self.reads, self.dry, self.own = Path(d), st, kids, reads, dry, own
         self.out = lambda word, text, d=None: say(f"{word}: {name_of(d or self.d)} {text}")
         self.retry, self.left, self.landed, self.open = [], [], 0, 0
+        self.held = 0  # of `retry`, the PRs that only wait for the PR below them
         self.asked_for, self.by_hand = False, True  # --task: its own session is at it; not the scheduled job
 
     def again(self, what, d=None):
@@ -402,6 +405,7 @@ class Landing:
                 else:
                     self.out("HOLD", f"{e['url']}: {v['why']}", d)
                     self.retry.append(f"{e['url']}: {v['why']}")
+                    self.held += 1
             else:
                 self.open += v["state"] == "OPEN"
                 self.out(v["state"], e["url"], d)
@@ -687,7 +691,7 @@ class Landing:
             return json.dumps(here, sort_keys=True) != before
         tempo_state.change(self.d, record, event={"ev": "land", "left": len(left), "retry": len(self.retry)})
         if whole or again or merged:
-            self.ask(left, again)
+            self.ask(left, len(self.retry) > self.held)  # a PR on HOLD hides nothing that was left
 
     def ask(self, left, again):
         """Put what is left on the waiting list, as one item for each task, and take an older one off it."""

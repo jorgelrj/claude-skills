@@ -451,6 +451,8 @@ class Asks(unittest.TestCase):
                 ("DATA", "Delete the old rows? Options: (a) yes (b) no. Recommended: a. Critical: NO"),
                 ("DATA", "Invoices with no customer? Options: (a) delete them (b) keep. Recommended: a. Critical: NO"),
                 ("ACCESS", "Who can export? Options: (a) everyone (b) admins. Recommended: a. Critical: NO"),
+                ("DATA", "Idle for a year? Options: (a) remove inactive users (b) hide them. Recommended: a. Critical: NO"),
+                (None, "Unused control? Options: (a) remove the users filter (b) keep it. Recommended: a. Critical: NO"),
                 ("SCOPE", "Old branch? Options: (a) delete the remote branch (b) leave it. Recommended: a. Critical: NO")):
             spec.write_text(f"# Spec\n\n## 1 Assumptions and open decisions\n- D-1: {line}\n")
             self.assertEqual((tempo_asks.critical(spec) or (None,))[0], want, line)

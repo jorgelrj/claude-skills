@@ -64,7 +64,7 @@ The page asks `/api/campaigns` with every `/api/tasks` poll. It reads only the c
 - PRs that cannot merge (a conflict, a base that moved on, a red check, a changes request, a branch of a stack that lacks the last change of the PR below it), and PRs that are stuck in CI;
 - permission prompts of a session in a TEMPO project that nobody answered for two minutes;
 - workers that are blocked, stalled or lost their supervisor, failed campaign nodes, sessions that ended in the middle of a task, and answers a worker did not take;
-- what a merge left for you: a local doc you changed too, a ticket that could not be moved, work that never shipped, a PR that merged into a branch which had merged already. One item per task, until `/tempo:cleanup` finds it settled.
+- what a merge left for you: a local doc you changed too, a ticket that could not be moved, work that never shipped, a PR that merged into a branch which had merged or closed already. One item per task, until `/tempo:cleanup` finds it settled.
 
 Each wait is listed once: by its campaign, else its fleet worker, else its task. A task that ended with something else left (an unmet criterion, say) is under NEEDS YOU in `list`, not here.
 

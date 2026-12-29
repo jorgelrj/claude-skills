@@ -181,11 +181,20 @@ class Land(unittest.TestCase):
         self.git(self.repo, "fetch", "-q", "origin")
         self.merge(2, "feat/a")
         out = self.run_land()
-        self.assertIn(f"LEFT: repo/T-002 {PR}2: merged into feat/a after feat/a itself had merged: its work is not in main. "
+        self.assertIn(f"LEFT: repo/T-002 {PR}2: merged into feat/a, after feat/a itself had merged: its work is not in main. "
                       "Open a new PR from feat/a into main", out)
         self.assertNotIn("HOLD", out)
         self.assertTrue(tempo_state.read(d)["landing"]["left"])
         self.assertTrue([a for a in tempo_state.asks() if a["item"]["where"] == "repo/T-002"])
+        self.prs[0]["state"] = "CLOSED"  # the PR below was closed, not merged: as final
+        self.save()
+        self.due_now(d)
+        self.assertIn("merged into feat/a, but the PR of feat/a was closed without a merge", self.run_land())
+        self.prs.append({**self.prs[0], "url": f"{PR}3", "state": "OPEN", "mergeCommit": None})
+        self.save()
+        self.due_now(d)
+        self.assertIn(f"HOLD: repo/T-002 {PR}2", self.run_land())
+        self.assertFalse([a for a in tempo_state.asks() if a["item"]["where"] == "repo/T-002"])  # the new PR is open: nothing to do but its merge
 
     def test_a_pr_that_closed_and_was_opened_again_lands(self):
         d = self.task("T-001", "feat/a", 1)
