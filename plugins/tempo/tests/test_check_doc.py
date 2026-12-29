@@ -495,6 +495,15 @@ class RawFindingsRules(unittest.TestCase):
         self.assertEqual(check_text(text), [])
         self.assertEqual(check_text(RAW_NEW.format(reading=self.READ, aside="- NIL")), [])
 
+    def test_an_evidence_line_may_hold_only_a_fence(self):
+        raw = ("# Raw Findings: T-1 / SPEC / R1\nInputs: integration.md, spec.md · Issued by: reviewer\n\n## 1 Scope\n- Lens: SECURITY\n- Diff: a..b\n- Depth: STANDARD. Kind: FULL\n- Reading: NIL\n\n"
+               "## 2 Candidate findings\n### C-1: MEDIUM · `README.md:3`\n- Problem: the flag is gone\n- Introduced: NIL\n- Area: README.md\n- Fix kind: LOCAL\n- Failure scenario: a reader runs the old flag and it fails\n"
+               "- Blocking: no. Breaks: NIL. Can't wait: NIL\n- Evidence:\n{quote}- Fix direction: drop it\n\n## 3 Checked and clean\n- all\n\n## 4 Set aside\n- NIL\n")
+        for quote in ("```\n## Usage\nrun --old\n```\n", "  ```\n  ## Usage\n  ```\n"):
+            self.assertEqual(check_text(raw.format(quote=quote)), [])
+        for quote in ("", "```\n\n```\n"):
+            self.assertTrue(any("needs a '- Evidence:'" in x for x in check_text(raw.format(quote=quote))), quote)
+
     def test_the_spec_lens_needs_its_reading(self):
         f = check_text(RAW_NEW.format(reading="- Reading: NIL", aside="- NIL"))
         self.assertTrue(any("READING" in x and "fill the Reading line" in x for x in f), f)

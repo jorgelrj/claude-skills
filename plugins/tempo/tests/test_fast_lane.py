@@ -4,7 +4,10 @@ Run: python3 -m unittest discover -s <plugin>/tests -p test_fast_lane.py -v
 """
 import contextlib
 import io
+import json
 import re
+import shlex
+import socket
 import subprocess
 import sys
 import tempfile
@@ -141,11 +144,27 @@ class Lane(Task):
                             "CI: .github/workflows/ci.yml": {".github/workflows/ci.yml": "on: push\n"},
                             "new screen: src/pages/Orders.tsx": {"src/pages/Orders.tsx": "export {}\n"},
                             "concurrency: app.py": {"app.py": "import threading\n"}}.items():
-            with self.subTest(said):
-                self.git("reset", "-q", "--hard", self.base)
-                code, out = self.lane(self.commit(**files))
-                self.assertEqual(code, 3, out)
-                self.assertRegex(out, r"^LANE: M \| .*" + re.escape(said))
+            self.breaks(said, files)
+
+    def breaks(self, said, files):
+        with self.subTest(said, files=files):
+            self.git("reset", "-q", "--hard", self.base)
+            code, out = self.lane(self.commit(**files))
+            self.assertEqual(code, 3, out)
+            self.assertRegex(out, r"^LANE: M \| .*" + re.escape(said))
+
+    def test_the_common_forms_of_concurrency(self):
+        self.start("--fast")
+        for name, line in (("a.py", "with self._lock:"), ("a.go", "go worker(ch)"), ("a.dart", "await compute(parse, b);"), ("a.kt", "db.withTransaction { }"),
+                           ("A.java", "Executors.newFixedThreadPool(4);"), ("a.py", "with session.begin():"), ("a.kt", "scope.launch { }"), ("a.kt", "val x = async { load() }")):
+            self.breaks(f"concurrency: {name}", {name: line + "\n"})
+
+    def test_every_dependency_manifest_and_ci_file(self):
+        self.start("--fast")
+        for name in ("requirements/base.txt", "environment.yml", "Directory.Packages.props", "mix.exs"):
+            self.breaks(f"dependency: {name}", {name: "x\n"})
+        for name in (".github/actions/x/action.yml", ".gitlab/ci/build.yml"):
+            self.breaks(f"CI: {name}", {name: "x\n"})
 
     def test_a_high_finding_moves_it_too(self):
         self.start("--fast")
@@ -170,13 +189,31 @@ sys.exit(0 if sys.argv[1] == "ok" else 1)
 """
 
 
+TESTS = """import unittest
+class Address(unittest.TestCase):
+    def test_address(self): pass
+class Skipped(unittest.TestCase):
+    @unittest.skip("not here")
+    def test_skipped(self): pass
+"""
+SERVER = """import http.server, sys, time
+class H(http.server.BaseHTTPRequestHandler):
+    def do_GET(self):
+        self.send_response(200); self.end_headers(); self.wfile.write(b"orders")
+time.sleep(2)
+http.server.HTTPServer(("127.0.0.1", int(sys.argv[1])), H).serve_forever()
+"""
+
+
 class Criteria(Task):
-    def run_it(self, *criteria):
+    order = ORDER
+
+    def run_it(self, *criteria, **files):
         """The script on one Work Order: (exit code, what it printed, the report)."""
         py = Path(sys.executable).as_posix()
-        self.head = self.commit(**{"check.py": CHECK})
+        self.head = self.commit(**{"check.py": CHECK, **files})
         (self.d / "task.md").write_text("# Task Card: T-001\n\n## 4 Clarity\n- DW-1: it works\n- DW-2: the PR says so\n")
-        (self.d / "wo-01.md").write_text(ORDER.format(py=py, criteria="\n".join(f"- [AC-{n}] WHEN a, the system shall b. {c.replace('PY', py)}" for n, c in enumerate(criteria, 1))))
+        (self.d / "wo-01.md").write_text(self.order.format(py=py, criteria="\n".join(f"- [AC-{n}] WHEN a, the system shall b. {c.replace('PY', py)}" for n, c in enumerate(criteria, 1))))
         (self.d / "integration.md").write_text(f"# Integration Report: T-001\n\n## 4 Verification\n- `t`: exit 0, run r1, TREE {self.head} clean AT /x\n\n## 5 Result\nPASS\n")
         code, out = self.call(tempo_criteria.main, self.d, "--repo", self.repo, "--worktree", self.repo, "--head", self.head, "--out", "qa-r1.md")
         return code, out, (self.d / "qa-r1.md").read_text()
@@ -212,6 +249,74 @@ class Criteria(Task):
         self.assertIn("LEFT: AC-2, AC-3, AC-4", out)
         self.assertRegex(report, r"- AC-2: BLOCKED\. Method: LIVE-WEB")
         self.assertRegex(report, r"## 6 Result\nFAIL")
+
+    def test_an_expect_with_a_word_it_cannot_check_is_blocked(self):
+        for said in ("exit 0, prints 4 rows and the order is cancelled", "exit 0, the output does not hold `3 rows`", "`3 rows` or `4 rows`", "a list", "200 rows"):
+            with self.assertRaises(tempo_criteria.Blocked, msg=said):
+                tempo_criteria.expected(said)
+        self.assertEqual(tempo_criteria.expected("exit 2, HTTP 404 and the body holds `a, not b`"), (2, "404", ["a, not b"]))
+        self.start("--fast")
+        code, out, _ = self.run_it("Test: t. Live: CLI · Check: `PY check.py ok` · Expect: exit 0, prints 4 rows")
+        self.assertEqual(code, 3, out)
+        self.assertIn("LEFT: AC-1", out)
+
+    def test_a_test_name_must_be_a_test_its_command_runs(self):
+        self.start("--fast")
+        self.order = ORDER + "- `{py} -m unittest tests/test_address.py` passes.\n"
+        files = {"tests/test_address.py": TESTS.split("class Skipped")[0], "tests/__init__.py": ""}
+        code, out, _ = self.run_it("Test: test_add. Live: NONE (guard: x).", "Test: test_address. Live: NONE (guard: x).",
+                                   "Test: `PY -m unittest tests/test_address.py -k test_add`. Live: NONE (guard: x).", **files)
+        self.assertEqual(code, 3, out)
+        self.assertRegex(out, r"AC-1: BLOCKED(.|\n)*AC-2: PASS(.|\n)*AC-3: BLOCKED \| no test of exactly the name")
+
+    def test_a_run_whose_tests_were_skipped_is_blocked(self):
+        self.start("--fast")
+        code, out, _ = self.run_it("Test: `PY -m unittest tests.test_a.Skipped`. Live: NONE (guard: x).", **{"tests/test_a.py": TESTS, "tests/__init__.py": ""})
+        self.assertEqual(code, 3, out)
+        self.assertIn("AC-1: BLOCKED | the command skipped a test", out)
+        for text, counts in {"Tests:       5 skipped, 5 total": (None, 5, 5), "Test Suites: 1 passed, 1 total\nTests:       4 skipped, 1 passed, 5 total": (1, 4, 4),
+                             "==== 1 skipped in 0.01s ====": (None, 1, 0), "3 passed, 2 deselected in 0.1s": (3, 0, 0), "ok  \tpkg\t0.01s": (None, 0, 0),
+                             "00:01 +4 ~1: All tests passed!": (4, 1, 0), "test result: ok. 3 passed; 0 failed; 1 ignored; 0 measured": (3, 1, 0)}.items():
+            self.assertEqual(tempo_criteria.tally(text), counts, text)
+        self.assertRegex("?   pkg [no test files]", tempo_criteria.NO_TEST)
+
+    def test_an_api_is_its_own_server_and_is_waited_for(self):
+        self.start("--fast")
+        with socket.create_server(("127.0.0.1", 0)) as s:
+            port = s.getsockname()[1]
+        url, py = f"http://127.0.0.1:{port}", shlex.quote(sys.executable)
+        api = {"name": "api", "kind": "api", "start": f"{py} server.py {port}", "url": url}
+        ask = f"Test: t. Live: API /x · Check: `curl -sS -i {url}/x` · Expect: "
+        with mock.patch.object(tempo_criteria.tempo_procs, "cfg", side_effect=lambda *a: json.dumps({"surfaces": [api]})):
+            code, out, _ = self.run_it(ask + "200, `orders`", ask + "`orders`", **{"server.py": SERVER})
+            self.assertEqual(code, 3, out)
+            self.assertRegex(out, r"AC-1: PASS(.|\n)*AC-2: BLOCKED \| its Expect names no HTTP status")
+            with socket.create_server(("127.0.0.1", port)):
+                self.assertIn("AC-1: BLOCKED | something else already answers", self.run_it(ask + "200", **{"n": "1"})[1])
+            del api["url"]
+            self.assertIn("AC-1: BLOCKED | the config offers no single api surface", self.run_it(ask + "200", **{"n": "2"})[1])
+
+    def test_a_done_when_step_with_no_later_stage_fails(self):
+        self.start("--fast")
+        self.order = ORDER.replace("DW-1 → AC-1; DW-2 → Ship: the PR body", "DW-1 → the whole change; DW-2 → AC-1")
+        code, out, report = self.run_it("Test: `PY check.py ok`. Live: NONE (guard: x).")
+        self.assertEqual(code, 1, out)
+        self.assertIn("- DW-1: FAIL.", report)
+
+    def test_the_documented_command_runs_from_the_main_checkout(self):
+        self.start("--fast")
+        self.run_it("Test: `PY check.py ok`. Live: NONE (guard: x).")
+        self.git("switch", "-q", "main")
+        tree = self.repo.parent / "wt" / "T-001-int"
+        self.git("worktree", "add", "-q", str(tree), "feat/x")
+        scripts = PLUGIN / "skills" / "orchestrator" / "scripts"
+        fill = {"<run>": [sys.executable, str(scripts / "tempo_run.py")], "<crit>": [sys.executable, str(scripts / "tempo_criteria.py")], "<dir>": [str(self.d)], "<repo>": [str(self.repo)],
+                "<git.worktree_root>/<task-id>-int": [str(tree)], "<the worktree QA gets>": [str(tree)], "<the same worktree>": [str(tree)], "<head>": [self.git("rev-parse", "feat/x")], "qa-r<N>.md": ["qa-r1.md"]}
+        for doc in (FAST, PLUGIN / "skills" / "orchestrator" / "SKILL.md"):
+            line = re.search(r"`(<run> [^`]*--label criteria [^`]*)`", doc.read_text(encoding="utf-8"))[1]
+            words = [x for w in re.findall(r"<git\.worktree_root>/<task-id>-int|qa-r<N>\.md|<[^>]+>|\S+", line) for x in fill.get(w, [w])]
+            r = subprocess.run(words, cwd=self.repo, capture_output=True, text=True, stdin=subprocess.DEVNULL)
+            self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
 
 
 if __name__ == "__main__":

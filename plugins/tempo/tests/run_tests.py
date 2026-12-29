@@ -61,7 +61,7 @@ FAST = (
     "test_config.Config.test_triage_and_orchestrator_never_skip_a_ticket_body_silently",
     "test_config.Notify.test_mention_is_described_as_a_member_id",
     "test_config.Notify.test_no_criterion_tags_in_the_files_this_part_ships",
-    "test_fast_lane.Routes",
+    "test_fast_lane.Routes", "test_fast_lane.Criteria.test_the_documented_command_runs_from_the_main_checkout",
     "test_docs.OfferText", "test_docs.StampConflictText", "test_docs.Templates",
     "test_fleet.Backend.test_a_fleet_worker_text_never_opens_the_dialog",
     "test_fleet.Backend.test_resume_reads_a_retry_note_as_no_answer",

@@ -11,12 +11,14 @@ This reads the criteria from spec.md §3, else from the Work Orders' §2, else f
   AC-n | <surface> | <runs> x <minutes> = <total> min | <what it blocks>
   AC-n | <surface> | about <n> min (estimate | past runs) | unknown: <why>
   NO COST LINE: AC-n                                             a device criterion that lacks one; it counts one run
-  BAD COST LINE: AC-n says <text>                                neither form; it counts one run
+  BAD COST LINE: AC-n says <text>                                neither form, or not where it counts; it counts one run
   WRONG SUM: AC-n says <x> min, <runs> x <minutes> is <y>        the product counts
   COST: <total> min for QA, <n> expensive criteria[, <n> with no minutes]
 The minutes of a surface are the median of this machine's past first QA runs of tasks that used only that surface, per
 criterion shown there. With fewer than 3 such tasks they are a fixed default, marked `estimate`.
-The cost line is the `Cost:` after the criterion's `Live:` part, outside quotes: the words a screen shows are none.
+The cost line is the `Cost:` after the criterion's `Live:` part, outside quotes and backticks. A whole sum before `Live:`
+counts too. Any other cost (runs, minutes, `unknown`) that stands outside double quotes is a BAD COST LINE: only the words a
+screen shows are none.
 Exit 0; 1 when a cost line is missing, cannot be read or its sum is wrong; 2 on a usage error. It reads the store and writes nothing: a
 store it cannot read only means the defaults.
 """
@@ -44,7 +46,10 @@ DEVICES = ("ANDROID", "IOS")
 ENOUGH = 3  # tasks before a median counts
 SURFACE = re.compile(r"\bLive:\s*(API|WEB|ANDROID|IOS|CLI|NONE)\b")
 COST = re.compile(r"\bCost:\s*(.+?)(?=\s+(?:Design|Test|Live):|$)", re.S)
-QUOTE = re.compile(r"\"[^\"]*\"|\u201c[^\u201d]*\u201d|`[^`]*`")
+# A double quote opens before a word and closes after one, so an inch mark is none; nor does a pair reach over a `. Cost:`.
+SAID = r"(?<!\w)\"(?=\S)(?:(?![.;]\s+Cost:)[^\"])*(?<=\S)\"|\u201c(?:(?![.;]\s+Cost:)[^\u201d])*\u201d"
+QUOTE, SAID = re.compile(SAID + r"|`(?:(?![.;]\s+Cost:)[^`])*`"), re.compile(SAID)
+LIKE = re.compile(r"\bCost:\s*(?i:unknown\b|~?\d[\d.,]*\s*(?:(?:runs?|times|min\w*|h|hours?)\b|[x\u00d7=]|[,.;](?:\s|$)|$))")
 SUM = re.compile(r"(\d+)\s*[x\u00d7]\s*(\d+(?:\.\d+)?)\s*(?:min\w*)?\s*=\s*(\d+(?:\.\d+)?)\s*min\w*[,.;:]?\s*(.*)", re.S | re.I)
 
 
@@ -66,12 +71,17 @@ def criteria(d):
 
 
 def cost(text):
-    """The words after a criterion's `Cost:`, or None. One before the `Live:` part counts only when it is a whole sum."""
-    bare = QUOTE.sub(lambda m: "_" * len(m.group(0)), text)
+    """(the words after a criterion's `Cost:` or None, whether they stand where a cost line does). One before the `Live:`
+    part counts only when it is a whole sum."""
+    blank = lambda m: "_" * len(m.group(0))  # noqa: E731
+    bare = QUOTE.sub(blank, text)
     live = SURFACE.search(bare)
     after = COST.search(bare, live.end()) if live else None
     found = after or next((m for m in COST.finditer(bare, 0, live.start() if live else len(bare)) if SUM.match(text[m.start(1):m.end(1)])), None)
-    return text[found.start(1):found.end(1)].strip() if found else None
+    if found:
+        return text[found.start(1):found.end(1)].strip(), True
+    stray = LIKE.search(SAID.sub(blank, text))
+    return (COST.match(text, stray.start())[1].strip(), False) if stray else (None, False)
 
 
 def surface(text):
@@ -109,11 +119,11 @@ def report(d):
     known, rows, notes, used, total, blank = past(), [], [], [], 0, 0
     each = lambda s: known.get(s, (DEFAULTS.get(s, 0), 0))
     for tag, text in criteria(d).items():
-        at, words = surface(text), cost(text)
+        at, (words, placed) = surface(text), cost(text)
         if words is None and at not in DEVICES:
             continue
         used.append(at)
-        said = SUM.match(words) if words else None
+        said = SUM.match(words) if placed else None
         if said:
             runs, one, claimed = int(said.group(1)), float(said.group(2)), float(said.group(3))
             if abs(runs * one - claimed) > 0.5:
@@ -125,7 +135,7 @@ def report(d):
         blank += not minutes
         total += minutes
         about = f"about {minutes} min ({'past runs' if tasks else 'estimate'})" if minutes else "no minutes known"
-        unknown = re.match(r"(?i)unknown\b[,:;]?\s*(.*)", words or "", re.S)
+        unknown = re.match(r"(?i)unknown\b[,:;]?\s*(.*)", words, re.S) if placed else None
         rows.append(f"{tag} | {at} | {about} | " + ("no cost line" if words is None else f"unknown: {unknown[1]}" if unknown else "cost line not read"))
         if words is None:
             notes.append(f"NO COST LINE: {tag}")

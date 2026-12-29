@@ -5,17 +5,22 @@
 
 It reads the criteria of spec.md or repro.md and of the Work Orders (for a tag in several, the line with a `Check:` wins):
   Live: NONE (<class>: ...)   runs its `Test:` command, or the Work Order §5 command that runs the test it names
-  Live: CLI, Live: API        runs the one command the criterion gives, `Check: <command> · Expect: <text or status>`
-Expect holds an exit code (`exit 2`), an HTTP status (`201`; the command then prints the response head, `curl -sS -i`) and
-texts in backticks or quotes the output must hold; an Expect with none of these is one text. A command must exit 0 unless
-Expect names another code. For API it starts the config's one api surface, and what that needs, through tempo_procs.py, and
-stops it after; it leaves to the QA agent an address that answers already and a docker stack or an emulator.
+  Live: CLI, Live: API        runs the one command the criterion gives, `Check: <command> · Expect: <what it shows>`
+Expect is a list, with commas or `and`, of an exit code (`exit 2`), an HTTP status (`201`; API only and always there; the
+command then prints the response head, `curl -sS -i`) and texts in backticks or quotes the output must hold. Any other word
+(a `not`, a text outside quotes) is something the script cannot check. A command must exit 0 unless Expect names another code.
+For API it starts the config's api surface whose `url` (or `health` address) the command calls, and what that needs, through tempo_procs.py, and
+stops it after; it leaves to the QA agent an address that answers already, a surface with neither `url` nor `health`, and a
+docker stack or an emulator.
+A test passes when its runner exits 0, counts a passed test and skipped none. A test given by name must stand under exactly
+that name in a test file its command runs; so must the name a command filters by, since runners match a part of a name.
 Every command runs in W, at the clean commit H, through tempo_run.py: a test that passed on that commit is not run again.
 A failure is run a second time. Each output is saved as qa/AC-n.txt (API: qa/AC-n.http.txt); from round 2 on, the evidence of
 the round before moves to qa/r<N-1>/ first.
 What it cannot run is BLOCKED, never PASS, and stays for the QA agent, which writes over those lines in the same report: a
-screen, a `Design:` line, a live criterion with no `Check:`, a test that names no command, a run that tested nothing.
-The Done-when steps are filled from the map in §1 of spec.md or §2 of the first Work Order. Prints
+screen, a `Design:` line, a `Setup:`, a live criterion with no `Check:`, a test that names no command, a run that tested
+nothing. The Done-when steps are filled from the map in §1 of spec.md or §2 of the first Work Order: a step is done by its
+criteria, or by a later stage when its entry starts with Ship, PR, CI or Docs. Prints
   AC-n: PASS|FAIL|BLOCKED | <why>
   QA: <file>  RESULT: PASS|FAIL  CHECK: PASS|FAIL       CHECK is the document checker's; its findings come before
   LEFT: AC-n, AC-m                                      only when the QA agent has these to do
@@ -25,11 +30,14 @@ clean at H, or a report the checker refuses. Standard library only, plus git.
 import argparse
 import json
 import re
+import shlex
 import shutil
+import socket
 import subprocess
 import sys
 import time
 from pathlib import Path
+from urllib.parse import urlsplit
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE.parents[1] / "document-standard" / "scripts"))
@@ -51,7 +59,16 @@ if sys.platform == "win32":  # the console code page cannot carry every characte
 
 CLASSES = "cosmetic|additive|refactor|config|guard|docs|bar|race|external|fault"
 PART = r"(?=\s+(?:Test|Live|Design|Cost|Check):|\s*·\s*(?:Setup|Do|Check|Expect|Evidence):|\s*$)"
-NO_TEST = re.compile(r"\bRan 0 tests\b|\bno tests? (?:to run|ran|found|were found|collected)\b|\bcollected 0 items\b|\b0 (?:passing|tests)\b", re.I)
+NO_TEST = re.compile(r"\bRan 0 tests\b|\bno tests? (?:to run|ran|found|were found|collected|files)\b|\bcollected 0 items\b|\b0 (?:passing|tests)\b", re.I)
+# What the summaries of the common runners count (one group per form). A total that holds the skipped ones too is fine: a
+# skipped test already stops the pass.
+PASSED = re.compile(r"\b(\d+) (?:tests? )?pass(?:ed|ing)?\b|\bPassed: +(\d+)|[#\u2139] pass (\d+)|\+(\d+)(?: ~\d+)?: All tests passed|\bRan (\d+) tests?\b"
+                    r"|\bTests run: (\d+)|\bOK \((\d+) tests?\b|^Tests: (\d+), Assertions|\b(\d+) examples?, |\b(\d+) runs, |\bExecuted (\d+) tests?\b")
+SKIPPED = re.compile(r"\b(\d+) (?:tests? )?(?:skip(?:ped|s)?|pending|ignored|todo|xfailed|xpassed)\b|\b(?:skipped|expected failures)=(\d+)|\bSkipped: +(\d+)"
+                     r"|[#\u2139] (?:skipped|todo) (\d+)|\+\d+ ~(\d+)")
+GROUPS = re.compile(r"\s*(?:Test Suites|Test Files|Snapshots)\b")  # jest and vitest count files here, not tests
+LATER = re.compile(r"(?:the )?(?:ship|PR|pull request|CI|docs)\b", re.I)  # the stages after QA that do a Done-when step
+CONNECTIVE = re.compile(r"(?i)\b(?:and|with|the|a|output|body|response|holds?|contains?|prints?|shows?|HTTP|status)\b|[\s,.;:]")
 KEPT = 200_000  # characters of an output an evidence file keeps
 SHARED = re.compile(r"\bdocker\b|\bpodman\b|\bemulator\b|\bsimctl\b|\badb\b")
 
@@ -106,19 +123,82 @@ def command_in(value):
 
 
 def check_line(text):
-    """(command, expected) of `Check: <command> · Expect: <text or status>`."""
+    """(command, expected) of `Check: <command> · Expect: <what it shows>`."""
     m = re.search(r"\bCheck:\s*(?:(`+)(.+?)\1|(.+?))\s*·\s*Expect:\s*(.*?)(?=\s*·\s*Evidence:|\s+(?:Design|Cost):|\s*$)", text)
-    return ((m[2] or m[3]).strip(), m[4].strip()) if m else (None, "")
+    if not m:
+        return None, ""
+    if (m[1] or "`") in (m[2] or m[3]):
+        raise Blocked("its Check is not one command in backticks")
+    return (m[2] or m[3]).strip(), m[4].strip()
 
 
 def expected(words):
-    """(exit code, HTTP status or None, [texts]) of an Expect."""
+    """(exit code, HTTP status or None, [texts]) of an Expect. Blocked when it says anything else."""
     spans = [a or b for a, b in re.findall(r"`([^`]+)`|\"([^\"]+)\"", words)]
     rest = re.sub(r"`[^`]+`|\"[^\"]+\"", " ", words)
-    code, status = re.search(r"\bexit(?: code)?\s+(\d+)\b", rest), re.search(r"(?<!exit )(?<!code )(?<![\w.])([1-5]\d\d)(?![\w.]\w)", rest)
-    if not spans and not code and not status:
-        spans = [words.rstrip(".").strip()] if words.strip(" .") else []
+    code = re.search(r"\bexit(?: code)?\s+(\d+)\b", rest)
+    rest = rest.replace(code[0], " ", 1) if code else rest
+    status = re.search(r"(?<![\w.])([1-5]\d\d)(?![\w.]\w)", rest)
+    rest = rest[:status.start()] + " " + rest[status.end():] if status else rest
+    if left := CONNECTIVE.sub(" ", rest).split():
+        raise Blocked(f"its Expect says something it cannot check (`{flat(' '.join(left))[:60]}`): only an exit code, a status and texts in backticks")
+    if not (spans or code or status):
+        raise Blocked("its Expect names no exit code, status or text in backticks")
     return int(code[1]) if code else 0, status[1] if status else None, spans
+
+
+def tally(out):
+    """(tests that passed or None when the output counts none, tests skipped, those of them a jest or vitest name filter left out)."""
+    passed, skipped, others = None, 0, 0
+    for line in re.sub(r"\x1b\[[0-9;]*m", "", out).splitlines():
+        if GROUPS.match(line):
+            continue
+        done = [int(next(x for x in m.groups() if x)) for m in PASSED.finditer(line)]
+        done += [1] if re.match(r"\s*--- PASS:", line) else []
+        gone = sum(int(next(x for x in m.groups() if x)) for m in SKIPPED.finditer(line)) + bool(re.match(r"\s*--- SKIP:", line))
+        if done:
+            passed = (passed or 0) + sum(done)
+        skipped += gone
+        others += gone if re.match(r"\s*Tests:?\s+\d.*(?:\btotal$|\(\d+\)$)", line.rstrip()) else 0
+    return passed, skipped, others
+
+
+def defines(text, name):
+    """Whether a test file's text holds a test, or a class of tests, with exactly this name or title."""
+    n = re.escape(name)
+    forms = [rf"(?:test|it|specify|scenario|testWidgets|testGoldens|blocTest(?:<[^>\n]*>)?)(?:\.only)?\s*\(\s*(['\"`]){n}\1", rf"(?:it|test|specify|scenario)\s+(['\"]){n}\1",
+             rf"@\w*Test\b[^{{}};]*?[\s`]{n}`?\s*\(", rf"#\[(?:\w+::)?test\b[^{{}};]*?\s{n}\s*\("]
+    if re.match(r"test", name, re.I):
+        forms += [rf"(?:async\s+)?(?:def|func)\s+{n}(?!\w)"]
+    if re.search(r"Tests?|Spec", name):
+        forms += [rf"(?:[\w@]+\s+)*class\s+{n}(?!\w)"]
+    return any(re.search(r"(?m)^[ \t]*" + x, text) for x in forms)
+
+
+def filters(cmd):
+    """The test names a command's runner filters by. Paths and markers are none."""
+    out = []
+    for words, _ in ta.steps(cmd):
+        line, rest = ta.runner(words)
+        rest = line.split() if rest is not None and re.search(r"\bmvnw?\b|\bgradlew?\b", line) else rest or []  # these take the filter before the task too
+        rest = [w.replace("\x01", " ") for w in rest]
+        for w, value in zip(rest, [*rest[1:], ""]):
+            flag, eq, given = w.partition("=")
+            if ta.FILTER.match(w) and flag != "-m" and "Path" not in flag:
+                out.append((given if eq else value).strip("^$"))
+    return out
+
+
+def answers(url):
+    """Whether something listens at the address of a url."""
+    at = urlsplit(url)
+    if not at.hostname:
+        raise Blocked(f"the config's url {url} holds no address")
+    try:
+        socket.create_connection((at.hostname, at.port or (443 if at.scheme == "https" else 80)), timeout=2).close()
+        return True
+    except OSError:
+        return False
 
 
 # ---------- running ----------
@@ -127,7 +207,7 @@ class Checks:
     def __init__(self, a, d):
         self.a, self.d, self.wt = a, d, Path(a.worktree).resolve()
         self.files = set(git(self.wt, "ls-files").splitlines())
-        self.up, self.env, self.seed = None, [], None  # the api surface: None not tried, "" up, else why it is not
+        self.up, self.api, self.env, self.seed = None, None, [], None  # the api surface: None not tried, "" up, else why it is not
 
     def execute(self, cmd):
         """(exit code, output, `run <ID> TREE <sha>`)."""
@@ -147,51 +227,99 @@ class Checks:
             words = [w for w in ta.steps(cmd)[0][0] if not re.match(r"\w+=", w)] if cmd else []
         except (ValueError, IndexError):
             words = []
-        if len(words) > 1 and words[0] != "test" and (ta.runner(words)[1] is not None or shutil.which(words[0]) or (self.wt / words[0]).is_file()):
-            if why := ta.not_runnable(cmd, None, self.files):
-                raise Blocked(f"its test command cannot run: {why}")
+        if len(words) > 1 and words[0] != "test" and (ta.runner(words)[1] is not None or "`" in value and (shutil.which(words[0]) or (self.wt / words[0]).is_file())):
+            self.provable(cmd)
             return cmd
-        name = re.split(r"[\s(]", cmd)[0].strip("`\"'") if cmd else ""
-        last = re.split(r"::|[./#]", name)[-1] if not re.search(r"\.\w+$", name) or "::" in name else name
-        for p in orders(self.d) if last else []:
+        name = re.sub(r"\s*\(.*$|\s+in\s+\S*[./]\S*$", "", cmd).strip("`\"' ")
+        why = Blocked("it names no command, and no Work Order §5 command runs a test of exactly that name")
+        for p in orders(self.d) if name else []:
             for _, kind, line in ta.order_lines(read(p)):
-                if kind in ("RUN", "SLOW") and (last in line or any(last in read(self.wt / f) for f in ta.tests_in(line, self.files))):
-                    return line
-        raise Blocked("it names no command, and no Work Order §5 command runs that test")
+                if kind in ("RUN", "SLOW") and self.runs(line, name):
+                    try:
+                        self.provable(line)
+                        return line
+                    except Blocked as e:
+                        why = e
+        raise why
+
+    def runs(self, line, name):
+        """Whether a command runs the test of this name, or this whole test file."""
+        at = lambda f, path: f == path or f.endswith("/" + path)  # noqa: E731
+        module = lambda w: not re.fullmatch(r"\w+(?:\.\w+)+", w) or any(at(f, w) or at(f, w.replace(".", "/") + ".py") for f in self.files)  # noqa: E731
+        whole = not ta.filtered(line) and ("unittest" not in line or all(module(w) for w in line.split()))  # test_a.Class picks one class
+        tests = ta.tests_in(line, self.files)
+        if any(at(f, name) for f in self.files):
+            return whole and any(at(f, name) for f in tests)
+        path, _, test = name.partition("::") if "::" in name else ("", "", name)
+        *owners, test = [test] if " " in test else re.split(r"::|[./#]", test)
+        owners = [x for x in owners if x[:1].isupper()]
+        if path:
+            tests = [f for f in tests if at(f, path)]
+        said = whole or re.search(rf"(?<!\w){re.escape(test)}(?!\w)", line)
+        texts = [read(self.wt / f) for f in tests] if test and said else []
+        return any(defines(t, test) and all(re.search(rf"\bclass\s+{x}(?!\w)", t) for x in owners) for t in texts)
+
+    def provable(self, cmd):
+        """Raise Blocked when a test command cannot run, or a pass of it would not show that the test passed."""
+        if why := ta.not_runnable(cmd, None, self.files):
+            raise Blocked(f"its test command cannot run: {why}")
+        lexer = shlex.shlex(ta.bare(cmd), posix=True, punctuation_chars="&;|")
+        lexer.whitespace_split, lexer.commenters = True, ""
+        if any(set(w) <= set("&;|") and w != "&&" for w in lexer if w):
+            raise Blocked("its test command joins commands with something other than &&, which can hide a failed test")
+        if left_out := re.search(r"\s--?(?:deselect|ignore|exclude|skip|passWithNoTests)\S*", cmd):
+            raise Blocked(f"its test command leaves tests out ({left_out[0].strip()})")
+        for name in filters(cmd):
+            last = name if " " in name else re.split(r"::|[./#]", name)[-1]
+            files = ta.tests_in(cmd, self.files)
+            if not files and last:  # it names no file: any test file that holds the name
+                files = [f for f in git(self.wt, "grep", "-l", "-F", "-e", last, ok=(0, 1)).splitlines() if ta.is_test(f)]
+            if not last or not any(defines(read(self.wt / f), last) for f in files):
+                raise Blocked(f"no test of exactly the name `{flat(name)}` stands in the files its command runs")
 
     def surface(self, cmd):
         """Start what an API check calls, once. Raises Blocked when it cannot."""
-        if self.up is None:
-            try:
-                self.up = self.start(cmd) or ""
-            except (OSError, ValueError, subprocess.SubprocessError) as e:
-                self.up = f"the config's qa surfaces cannot be read ({type(e).__name__})"
+        try:
+            qa = json.loads(tempo_procs.cfg(self.a.repo, "qa")) or {}
+            fill = lambda x: x.replace("{worktree}", re.sub(r"[^a-z0-9]+", "_", self.wt.name.lower()).strip("_"))  # noqa: E731  as worktree.setup fills it
+            by = {s["name"]: s for s in qa.get("surfaces") or []}
+            apis = [s for s in by.values() if s["kind"] == "api"]
+            called = [s for s in apis if s.get("url") and re.search(re.escape(fill(s["url"]).rstrip("/")) + r"(?![\w.:-])", cmd)]
+            origin = re.search(r"https?://[^\s/'\"]+", cmd)
+            called = called or [s for s in apis if not s.get("url") and origin and origin[0] in fill(s.get("health") or "")]
+            if len(called) != 1 or qa.get("live") is False:
+                raise Blocked("the config offers no single api surface whose url or health address its command calls (qa.surfaces)")
+            if self.up is None:
+                self.api, self.up = called[0]["name"], "its service could not be started"
+                self.up = self.start(qa, by, called[0], fill) or ""
+        except (OSError, ValueError, AttributeError, subprocess.SubprocessError) as e:
+            raise Blocked(f"the config's qa surfaces cannot be read or started ({type(e).__name__})")
+        if self.api != called[0]["name"]:
+            raise Blocked(f"it calls surface {called[0]['name']}, and one run starts one api surface ({self.api})")
         if self.up:
             raise Blocked(self.up)
 
-    def start(self, cmd):
+    def start(self, qa, by, api, fill):
         """Why the service is not up, or None."""
-        qa = json.loads(tempo_procs.cfg(self.a.repo, "qa"))
-        by = {s["name"]: s for s in qa.get("surfaces") or []}
-        apis = [s for s in by.values() if s["kind"] == "api"]
-        named = [s for s in apis if s.get("url") and s["url"] in cmd]
-        if len(named or apis) != 1 or qa.get("live") is False:
-            return "the config offers no single api surface for it (qa.surfaces)"
-        chain, todo = [], [(named or apis)[0]]
+        chain, todo = [], [api]
         while todo:
             s = todo.pop()
             chain = [s, *(x for x in chain if x is not s)]
             todo += [by[n] for n in s.get("needs") or [] if n in by]
         if shared := next((s for s in chain if SHARED.search(s["start"])), None):
             return f"surface {shared['name']} is a stack or a device another task may share"
-        where, name = str(self.wt), re.sub(r"[^a-z0-9]+", "_", self.wt.name.lower()).strip("_")  # as worktree.setup fills it
-        fill = lambda x: x.replace("{worktree}", name)  # noqa: E731
+        if blind := next((s for s in chain if not (s.get("url") or s.get("health") or s is not api and s.get("ready"))), None):
+            return f"surface {blind['name']} has neither url nor health in the config, so nothing shows whose answer it is"
+        where = str(self.wt)
 
-        def ready(s):
+        def healthy(s):
             return subprocess.run(tempo_os.command([fill(s["health"])]), cwd=where, stdin=subprocess.DEVNULL, capture_output=True, timeout=30).returncode == 0
 
+        def ready(s):
+            return (not s.get("url") or answers(fill(s["url"]))) and (not s.get("health") or healthy(s))
+
         for s in chain:
-            if s.get("health") and ready(s):
+            if s.get("url") and answers(fill(s["url"])) or s.get("health") and healthy(s):
                 return f"something else already answers for surface {s['name']}"
         for s in chain:
             args = [x for k in ("ready", "stop") if s.get(k) for x in (f"--{k}", fill(s[k]))]
@@ -200,11 +328,11 @@ class Checks:
             self.env.append((s["name"], fill(s["start"])))
             if r.returncode:
                 return f"surface {s['name']} did not start: {((r.stdout + r.stderr).strip() or 'no output').splitlines()[0][:200]}"
-            for left in range(60, 0, -1) if s.get("health") else ():
+            for left in range(60, 0, -1):
                 if ready(s):
                     break
                 if left == 1:
-                    return f"surface {s['name']} does not answer its health check"
+                    return f"surface {s['name']} does not answer at its url or health check"
                 time.sleep(1)
         if qa.get("seed") and subprocess.run(tempo_os.command([fill(qa["seed"])]), cwd=where, stdin=subprocess.DEVNULL, capture_output=True).returncode:
             return "the seed command failed"
@@ -235,13 +363,19 @@ class Checks:
                 raise Blocked("its surface is a screen")
             if not kind and not re.match(r"(API|CLI)\b", live):
                 raise Blocked("its Live line names no surface and no class")
+            if not re.fullmatch(r"(?i)(?:NIL|none)?", part(text, "Setup")):
+                raise Blocked("its Setup is not done by a script")
             if kind:
                 cmd, want = self.test_command(part(text, "Test")), (0, None, [])
             else:
                 cmd, words = check_line(text)
-                want = expected(words)
                 if not cmd or not words:
-                    raise Blocked("it gives no `Check: <command> · Expect: <text or status>`")
+                    raise Blocked("it gives no `Check: <command> · Expect: <what it shows>`")
+                want = expected(words)
+                if method == "LIVE-API" and not want[1]:
+                    raise Blocked("its Expect names no HTTP status")
+                if method == "LIVE-CLI" and re.search(r"https?://|\blocalhost\b|\b127\.0\.0\.1\b", cmd):
+                    raise Blocked("its Check calls an address, and only `Live: API` starts what answers there")
                 if why := ta.not_runnable(cmd, None, self.files):
                     raise Blocked(f"its Check cannot run: {why}")
             tick = "``" if "`" in cmd else "`"
@@ -268,8 +402,14 @@ class Checks:
         if code in (124, 126, 127) and code != want[0]:
             raise Blocked(f"the command {'timed out' if code == 124 else 'cannot start here'} (exit {code}, {run})")
         kept = out if len(out) <= KEPT else out[:KEPT // 2] + "\n... cut ...\n" + out[-KEPT // 2:]
-        if kind and not code and NO_TEST.search(out):
-            raise Blocked(f"the command ran no test ({run})")
+        if kind and not code:
+            passed, skipped, others = tally(out)
+            if NO_TEST.search(out) and not passed or passed == 0:
+                raise Blocked(f"the command ran no test ({run})")
+            if skipped > (others if ta.filtered(cmd) else 0):
+                raise Blocked(f"the command skipped a test, which may be this one ({run})")
+            if passed is None and (skipped or ta.tests_in(cmd, self.files) or any(ta.runner(words)[1] is not None for words, _ in ta.steps(cmd))):
+                raise Blocked(f"the output counts no passed test ({run})")
         wrong = [f"exit {code} in place of {want[0]}"] if code != want[0] else []
         if want[1]:
             heads = re.findall(r"^HTTP/\S+ (\d{3})", out, re.M)
@@ -287,9 +427,9 @@ def flat(text):
 
 # ---------- the report ----------
 
-def git(repo, *args):
+def git(repo, *args, ok=(0,)):
     r = subprocess.run(["git", "-C", str(repo), "-c", "core.quotePath=false", *args], capture_output=True, text=True, encoding="utf-8", errors="replace")
-    if r.returncode:
+    if r.returncode not in ok:
         raise Fail((r.stderr.strip() or "git failed").splitlines()[0])
     return r.stdout.strip()
 
@@ -313,10 +453,10 @@ def done_when(d, results):
             left = [t for t in by if results.get(t) != "PASS"]
             state = "PASS" if not left else "FAIL" if any(results.get(t) == "FAIL" or t not in results for t in left) else "BLOCKED"
             out.append((dw, state, ", ".join(by), "its criteria pass" if not left else f"{', '.join(left)} not passed"))
-        elif entries.get(dw) and not re.match(r"(?:NIL|NOT BUILT)\b", entries[dw]):
+        elif LATER.match(entries.get(dw, "")):
             out.append((dw, "STAGE", entries[dw].replace(". ", ", "), "a later stage does it"))
         else:
-            out.append((dw, "FAIL", "NIL", "the Done-when map names no criterion for it"))
+            out.append((dw, "FAIL", "NIL", "the Done-when map names no criterion and no later stage (Ship, PR, CI, Docs) for it"))
     return out
 
 

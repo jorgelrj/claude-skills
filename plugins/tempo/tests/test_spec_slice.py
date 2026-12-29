@@ -124,6 +124,20 @@ class Slice(unittest.TestCase):
         self.task(work_orders={"WO-01": {"status": "DONE"}, "WO-02": {"status": "DONE"}})
         self.assertEqual(self.run_it()[0], 0)
 
+    def test_an_order_that_was_only_blocked_is_not_built(self):
+        self.scoped(1, "`tests/fake.py`")
+        self.scoped(2, "`tests/fake.py`")
+        self.task()
+        def move(*steps):
+            for wo in ("WO-01", "WO-02"):
+                for status in steps:
+                    with contextlib.redirect_stdout(io.StringIO()):
+                        self.assertEqual(tempo_state.main(["wo", str(self.d), wo, "--status", status]), 0)
+        move("ISSUED", "BLOCKED", "ISSUED")
+        self.assertEqual(self.run_it()[0], 1)
+        move("DONE", "ISSUED")  # a fix after DONE: built stays
+        self.assertEqual(self.run_it()[0], 0)
+
     def test_an_older_plan_keeps_the_rule_it_was_made_under(self):
         self.scoped(1, "`src/a.py`")
         self.scoped(2, "`src/a.py`", "WO-01 (order)")
@@ -140,6 +154,10 @@ class Slice(unittest.TestCase):
         for n in (1, 2):  # a symbol named beside its file is no path
             self.scoped(n, f"`src/{n}.py`: `refund_total` (`Order`), its caller `total`")
         self.assertEqual(self.run_it()[0], 0)
+        for note in (": add `load`, `save`", " add `load`, `save`", " - rename `foo` and `bar`", ", new `Cart` type"):
+            for n in (1, 2):
+                self.scoped(n, f"`src/{n}.py`{note}")
+            self.assertEqual(self.run_it()[0], 0, note)
 
     def test_no_spec_is_nil(self):
         (self.d / "spec.md").unlink()

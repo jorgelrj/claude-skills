@@ -5357,10 +5357,12 @@ def _edit(a, d, st, slow, out):
             st["overlap"] = {"head": head, "files": overlap_files(d), "took": None}
     elif a.cmd == "wo":
         cur = st["work_orders"].setdefault(a.wo, {})
+        if "DONE" in (a.status, cur.get("status")):
+            cur["built"] = True  # stays through a later fix; `runs` also counts an order that was only BLOCKED
         for k in ("worktree", "branch", "status", "check"):
             if getattr(a, k): cur[k] = getattr(a, k)
         if a.status in ("ISSUED", "BUILDING") and cur.get("finished"):
-            cur.setdefault("runs", []).append([cur["started"], cur["finished"]])  # a fix run after DONE
+            cur.setdefault("runs", []).append([cur["started"], cur["finished"]])  # a fix run after DONE, or one that was BLOCKED
             cur["started"] = now()
         if a.status in ("ISSUED", "BUILDING") and not cur.get("started"):
             cur["started"] = now()

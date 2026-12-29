@@ -70,7 +70,7 @@ def blocks(lines, first, end):
 # ---------- one file, one order ----------
 
 DOC = re.compile(r"\.(?:md|mdx|rst|adoc|txt)$", re.I)
-NAMES = re.compile(r"(?:Make|Docker|Gem|Pod|Proc|Jenkins|Brew|Rake|Just)file|LICENSE|CODEOWNERS")  # files with no extension
+NAMES = re.compile(r"(?:Make|Docker|Gem|Pod|Proc|Jenkins|Brew|Rake|Just)file|LICENSE|CODEOWNERS|gradlew|mvnw")  # files with no extension
 BARE = re.compile(r"[^\s,;`]*(?:\{[^{}\s]*\}[^\s,;`]*)+|[^\s,;`]+")
 ENTRY = re.compile(r"(?:^\s*(?:[-*]\s+)?|[,;]\s*|\b(?:and|new)\s+)$")  # what stands before an item of the list
 FILE = re.compile(r"(?!(?:e\.g|i\.e)$)[.\w@()\[\]{},*?+~-][^\s]*\.[A-Za-z][\w]{0,9}$|[\w.-]*\*[^\s]*$")
@@ -83,6 +83,14 @@ def expand(path):
         return [x for part in m.group(1).split(",") for x in expand(path[:m.start()] + part.strip() + path[m.end():])]
     i = path.find("**/")
     return [path[:i] + x for x in expand(path[i + 3:])] + [path[:i] + "**/" + x for x in expand(path[i + 3:])] if i >= 0 else [path]
+
+
+def listed(line, start, end):
+    """Whether what stands at start..end of an IN line is an item of its list: only items stand before it, and no word
+    after it says what it is. Behind a `:` or a verb a bare word names a symbol."""
+    before = re.sub(r"`[^`]*`|\([^()]*\)", " ", re.sub(r"^\s*[-*]\s+", "", line[:start]))
+    return (all(w in ("and", "new") or "/" in w or FILE.search(w) for w in re.split(r"[\s,;]+", before) if w)
+            and re.match(r"\s*(?:$|[,;.:(\u2014]|- |and\b)", line[end:]) is not None)
 
 
 def scope(text):
@@ -111,7 +119,7 @@ def scope(text):
                 continue
             whole = "/" in word and (quoted or word.endswith("/") or "*" in word or word.count("/") > 1
                                          or FILE.search(word))
-            named = quoted and ENTRY.search(before) and re.fullmatch(r"\.?[\w@+-][\w.@+-]*", word)  # `gradlew`, `.env`
+            named = quoted and ENTRY.search(before) and listed(line, m.start(), m.end()) and re.fullmatch(r"\.?[\w@+-][\w.@+-]*", word)  # `gradlew`, `.env`
             if whole or (not aside and (named or NAMES.fullmatch(word) or FILE.fullmatch(word))):
                 out.append(re.sub(r"^(?:\./)+", "", word))
     return list(dict.fromkeys(out))
@@ -169,7 +177,7 @@ def standing(folder):
 
     mine, parent = state(folder), re.sub(r"-s\d+$", "", folder.name)
     tasks = [mine, state(folder.with_name(parent)) if parent != folder.name else None]
-    built = {k for k, v in ((mine or {}).get("work_orders") or {}).items() if v.get("status") == "DONE" or v.get("runs")}
+    built = {k for k, v in ((mine or {}).get("work_orders") or {}).items() if v.get("status") == "DONE" or v.get("built")}
     return built, any(st is not None and int(st.get("flow_rules") or 1) < 2 for st in tasks)
 
 

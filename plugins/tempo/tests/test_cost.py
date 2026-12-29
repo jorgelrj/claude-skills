@@ -59,6 +59,18 @@ class Cost(unittest.TestCase):
             self.assertEqual(code, 1, said)
             self.assertIn(f"BAD COST LINE: AC-1 says {said}", out)
 
+    def test_a_cost_where_none_counts_is_named_and_an_inch_mark_hides_none(self):
+        for text, said in (("Live: WEB x. `Cost: 10 x 15 = 150 min, blocks`", "10 x 15 = 150 min, blocks`"),
+                           ("Cost: unknown, slow. Live: API x", "unknown, slow."),
+                           ("Cost: 30 runs x 5 min = 150 min, b. Live: API x", "30 runs x 5 min = 150 min, b.")):
+            (self.d / "spec.md").write_text(f"## 3 Acceptance criteria\n- [AC-1] WHEN a, b. Test: t. {text}\n", encoding="utf-8")
+            code, out = self.run_it()
+            self.assertEqual((code, out[-2]), (1, f"BAD COST LINE: AC-1 says {said}"))
+            self.assertIn("1 expensive criteria", out[-1])
+        (self.d / "spec.md").write_text('## 3 Acceptance criteria\n- [AC-1] WHEN a, b. Test: t. Live: WEB type 5" wide. Cost: 10 x 15 = 150 min, the "q" run\n', encoding="utf-8")
+        code, out = self.run_it()
+        self.assertEqual((code, out[-1]), (0, "COST: 150 min for QA, 1 expensive criteria"))
+
     def test_product_text_is_no_cost_line(self):
         (self.d / "spec.md").write_text('## 3 Acceptance criteria\n- [AC-1] WHEN a, show "Cost: 12 EUR". Test: t. Live: WEB /a · Expect: "Cost: 12 EUR"\n'
                                         "- [AC-2] WHEN a, show Cost: 12 EUR. Test: t. Live: IOS /a\n", encoding="utf-8")

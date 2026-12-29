@@ -440,16 +440,20 @@ def check_findings(lines, add, raw=False):
     """Findings: a confirmed MEDIUM says whether it blocks and how it fails, so the board's bar can read it. `raw`: a
     reviewer's candidates, which hold every field the findings file needs; a HIGH one too, since its check may make it MEDIUM."""
     section, in_fence, blocks = None, False, []
+    wanted = "candidate findings" if raw else "confirmed findings"
     for i, line in enumerate(lines, start=1):
-        if line.startswith("```"):
+        if line.lstrip().startswith("```"):
             in_fence = not in_fence
-        if in_fence:
+            continue
+        if in_fence:  # an Evidence line may be empty when its quote stands in a fence right under it (review-rules 4.7.7)
+            if blocks and section == wanted and line.strip() and re.match(r"\s*[-*]\s+Evidence:\s*$", next((x for x in reversed(blocks[-1]["body"]) if x.strip()), "")):
+                blocks[-1]["body"].append("- Evidence: in the fence")
             continue
         if line.startswith("## "):
             s = SECTION_RE.match(line)
             section = norm(s.group(2)) if s else None
             continue
-        if section != ("candidate findings" if raw else "confirmed findings"):
+        if section != wanted:
             continue
         f = FINDING_RE.match(line)
         if not f and FINDING_HEAD_RE.match(line):

@@ -10,7 +10,7 @@ The change is lane M when one of these holds:
   dependency    a dependency manifest, lockfile or toolchain pin changed
   CI            a CI file changed
   new screen    a page or screen file was added, or a line that registers a screen's route
-  concurrency   a changed line holds a lock, a thread, an isolate, a worker or a transaction
+  concurrency   a changed line holds a lock, a thread, a coroutine, an isolate, a worker or a transaction
   review        a findings-rN.md of the task confirms a HIGH finding, or a blocking one is left after the first fix
 New screen and concurrency are read from names and words: they prefer a false alarm to a miss.
 Prints one of
@@ -46,7 +46,11 @@ NOT_COUNTED = re.compile(
     r"|\.(g|freezed|gr|mocks|pb|pbenum|pbjson|pbgrpc)\.dart$|\.pb\.go$|_pb2(_grpc)?\.pyi?$|\.generated\.[^/]+$"
     r"|(^|/)(__generated__|generated|node_modules|vendor)/", re.I)
 DEPENDENCY = re.compile(r"(^|/)(requirements[^/]*\.(txt|in)|Pipfile(\.lock)?|setup\.(py|cfg)|composer\.(json|lock)|Gemfile|Podfile(\.lock)?|npm-shrinkwrap\.json|"
-                        r"Package\.(swift|resolved)|packages\.config|libs\.versions\.toml|[^/]+\.(csproj|fsproj|gemspec|lock|lockfile))$")
+                        r"Package\.(swift|resolved)|packages\.config|Directory\.(Packages|Build)\.props|[^/]+\.versions\.toml|environment\.ya?ml|constraints[^/]*\.txt|mix\.exs|"
+                        r"build\.sbt|deps\.edn|go\.work|Cartfile|vcpkg\.json|conanfile\.(txt|py)|[^/]+\.(csproj|fsproj|vbproj|gemspec|lock|lockfile))$"
+                        r"|(^|/)requirements/([^/]+/)*[^/]+\.(txt|in)$")
+# CI for this check only: tempo_state.CI_FILE also decides which CI fixes skip the review.
+CI = re.compile(tempo_state.CI_FILE.pattern + r"|(^|/)\.github/actions/|^\.gitlab/|(^|/)action\.ya?ml$|^\.(drone|woodpecker|appveyor)\.ya?ml$|^\.woodpecker/|^appveyor\.yml$")
 SCREEN_FILE = re.compile(r"(^|/)(pages|screens|views|activities)/([^/]+/)*[^/]+\.(tsx|jsx|vue|svelte|dart|kt|swift|html|erb)$"
                          r"|(^|/)app/([^/]+/)*page\.(tsx|jsx|ts|js)$|(^|/)\+page\.svelte$"
                          r"|(_(screen|page|view)\.dart|(Screen|Page|Activity|Fragment|ViewController|View)\.(tsx|jsx|vue|kt|java|swift|dart))$")
@@ -56,7 +60,10 @@ CONCURRENCY = re.compile(
     r"\b(?:threading|multiprocessing|concurrent\.futures|(?:Thread|Process)Pool\w*|Mutex|RwLock|RWMutex|Semaphore|ReentrantLock|synchronized|WaitGroup|"
     r"create_task|run_in_executor|CompletableFuture|ExecutorService|DispatchQueue|worker_threads|select_for_update|flock|lockf|CountDownLatch|AtomicInteger|AtomicLong)\b"
     r"|\bThread\s*\(|\b[Ll]ock(?:ed)?\s*\(|\.(?:lock|acquire)\s*\(|\bgo\s+func\b|\bmake\(chan\b|\bIsolate\.\w+|\bnew\s+(?:Shared)?Worker\s*\(|\basyncio\.(?:gather|Lock|Queue|TaskGroup)\b"
-    r"|\b(?:trans(?:action|act)|runTransaction|beginTransaction|atomic)\s*\(|\$transaction\b|@Transactional\b|\b(?:BEGIN|COMMIT|ROLLBACK)\b|\bFOR UPDATE\b")
+    r"|\b(?:trans(?:action|act)|runTransaction|beginTransaction|atomic)\s*\(|\$transaction\b|@Transactional\b|\b(?:BEGIN|COMMIT|ROLLBACK)\b|\bFOR UPDATE\b"
+    r"|\bwith\s+[\w.]*[Ll]ock\w*|\bwith(?:Transaction|Lock|Context)\b|\btransaction\s*(?:do\b|\{)|\.begin(?:_nested|Transaction)?\s*\(|\bExecutors\.|\bDispatchers\."
+    r"|\b(?:launch|async|runBlocking|coroutineScope)\s*(?:\([^()]*\)\s*)?\{|\.(?:launch|async)\s*\(|\bThread\.\w|\bTask\.(?:Run|WhenAll)\b|\b(?:thread|tokio|task)::spawn\b|\bstd::thread\b")
+IN_FILE = {".go": re.compile(r"\bgo\s+[\w.]+\("), ".dart": re.compile(r"\bcompute\s*(?:<[^>]*>)?\("), ".swift": re.compile(r"\bTask\s*(?:\.detached\s*)?\{")}  # words other languages use for other things
 
 
 def git(repo, *args):
@@ -92,7 +99,7 @@ def measure(repo, base, head):
     """(the limits this diff breaks, production files, production lines). Raises tempo_sensitive.Fail on a git error."""
     rows = files_of(repo, base, head)
     paths = [p for p, _ in rows]
-    ci = [p for p in paths if tempo_state.CI_FILE.search(p)]
+    ci = [p for p in paths if CI.search(p)]
     deps = [p for p in paths if p.rsplit("/", 1)[-1] in tempo_affected.MANIFESTS or DEPENDENCY.search(p)]
     code = [(p, n) for p, n in rows if p not in ci and not NOT_COUNTED.search(p) and not tempo_affected.no_code({}, [p])]
     lines = sum(n for _, n in code)
@@ -112,7 +119,7 @@ def measure(repo, base, head):
     added = git(repo, "diff", "--no-ext-diff", "--no-relative", "--name-only", "-M", "--diff-filter=A", "-z", base, head).split("\0")
     if new := [p for p in added if p in counted and SCREEN_FILE.search(p)] + [p for p, sign, text in changed if sign == "+" and SCREEN_LINE.search(text)]:
         out.append(f"new screen: {some(new)}")
-    if busy := [p for p, _, text in changed if CONCURRENCY.search(text)]:
+    if busy := [p for p, _, text in changed if CONCURRENCY.search(text) or (rx := IN_FILE.get(Path(p).suffix)) and rx.search(text)]:
         out.append(f"concurrency: {some(busy)}")
     return out, len(code), lines
 
