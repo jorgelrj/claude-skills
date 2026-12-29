@@ -275,6 +275,8 @@ def asked_by(session, open_asks):
 
 LOOK_S = 1.5  # seconds a hook may wait for Claude Code's answer
 TAIL = 1 << 20  # bytes of a transcript that are read for the call a prompt is about
+SUBAGENT_S = 600  # a subagent that wrote nothing for this long before the prompt is not the one that asks
+STARTS_AGENT = ("Agent", "Task")  # a call that runs for as long as its subagent, so it says nothing about a prompt
 CALL_WORDS = ("command", "file_path", "notebook_path", "url", "description")  # the first of these says what a call does
 
 
@@ -320,45 +322,86 @@ def tool_calls(transcript):
     return {k: v for k, v in calls.items() if k not in ended}, ended
 
 
+def open_calls(transcript, since):
+    """({id: (name, what it does)} of the calls a prompt open since `since` can be about, [subagent transcripts they are in]).
+    A subagent's calls are only in a transcript of its own; when one has any, the call that started it is left out."""
+    calls, logs, found = tool_calls(transcript)[0], [], []
+    if transcript:
+        for path in (Path(transcript).parent / Path(transcript).stem / "subagents").rglob("agent-*.jsonl"):
+            try:
+                found.append((path.stat().st_mtime, str(path)))
+            except OSError:
+                continue
+    for wrote, path in sorted(found, reverse=True)[:16]:
+        inner = tool_calls(path)[0] if wrote > since - SUBAGENT_S else {}
+        inner = {k: v for k, v in inner.items() if v[0] not in STARTS_AGENT}
+        if inner:
+            logs.append(path)
+            calls = {**{k: v for k, v in calls.items() if v[0] not in STARTS_AGENT}, **inner}
+    return calls, logs
+
+
+def ended_calls(item):
+    """The calls of `item` that have their result."""
+    return {c for path in (item.get("transcript"), *item.get("logs", ())) for c in tool_calls(path)[1]} & set(item.get("calls") or ())
+
+
 def prompt_item(session, transcript, cwd, since):
     """The list's item of the permission prompt that session `session` shows since `since`."""
-    calls, _ = tool_calls(transcript)
+    calls, logs = open_calls(transcript, since)
     return {"where": f"{Path(cwd).name} session", "from": "you", "who": "person", "in": cwd, "since": since, "session": session,
-            "answer": "allow or refuse it in that session", "transcript": transcript, "calls": sorted(calls),
+            "answer": "allow or refuse it in that session", "transcript": transcript, "logs": logs,
+            "calls": sorted(k for k, v in calls.items() if v[0] not in STARTS_AGENT),
             "claude": tempo_os.which("claude"), "config": os.environ.get("CLAUDE_CONFIG_DIR")}
 
 
 def prompt_open(item, looked=None, limit=5):
-    """Whether the session still shows its prompt: False once it was answered or the session is gone, None when neither Claude
-    Code nor the transcript tells. looked: what claude_sessions said, kept for the other prompts of one look."""
-    if item.get("calls") and set(item["calls"]) <= tool_calls(item.get("transcript"))[1]:
+    """Whether the session still shows its prompt: False once it was answered or Claude Code does not list the session (it
+    ended), None when neither Claude Code nor the transcript tells. looked: what claude_sessions said, kept for the other
+    prompts of one look."""
+    if item.get("calls") and set(item["calls"]) <= ended_calls(item):
         return False
     looked = {} if looked is None else looked
     of = (item.get("claude"), item.get("config"))
     if of not in looked:
         looked[of] = claude_sessions(*of, limit)
     found = looked[of]
-    if found is None or item["session"] not in found:
-        return False if found is not None and item.get("listed") else None
-    now = found[item["session"]]
-    item["listed"], item["name"] = True, now.get("name")
+    if found is None:
+        return None
+    now = found.get(item["session"])
+    if now is None:
+        return False
+    item["name"] = now.get("name")
     return now.get("status") == "waiting" and now.get("waitingFor") != "input needed"  # that is a question of its own
+
+
+def next_prompt(item):
+    """Whether one of the calls of `item` got its result since the last look, so that a prompt that is open now is about another
+    one. That call is then no longer of `item`, so this happens once for each at most."""
+    done = ended_calls(item)
+    item["calls"] = [c for c in item["calls"] if c not in done]
+    return bool(done)
 
 
 def add_prompt(item):
     """Write the prompt of `item` as an ask. Whether it did: not when it was answered, when nothing says that it is open, or
-    when a row stands for it already (one session shows one prompt at a time)."""
-    calls, _ = tool_calls(item.get("transcript"))
+    when a row stands for it already. One session shows one prompt at a time, so a row of an earlier prompt is closed."""
+    calls, logs = open_calls(item.get("transcript"), item["since"])
     still = prompt_open(item)
     if still is False or still is None and not (item["calls"] and calls):
         return False
     for a in tempo_state.asks():
         if a["source"] == "prompt" and a["item"].get("session") == item["session"]:
-            if prompt_open(a["item"]) is not False:
+            old = a["item"]
+            same = old.get("calls") and not ended_calls(old) or old["since"] >= item["since"]
+            if same and prompt_open(old) is not False:
                 return False
             tempo_state.change_ask(a["key"], lambda value, state: value.update(why="answered") or "CLOSED")
     import tempo_evidence
-    said = " or ".join(f"{name}: {what}" if what else name for name, what in calls.values())
+    own = {k: v for k, v in calls.items() if k in item["calls"]}
+    if not own:  # what it was about first has ended
+        item, own = {**item, "logs": logs, "calls": sorted(k for k, v in calls.items() if v[0] not in STARTS_AGENT)}, calls
+    said = " or ".join(f"{name}: {what}" if what else name for name, what in own.values())
     said = " ".join(tempo_evidence.redact(tempo_state.shown(said)).split())  # an alert may leave this machine
     item = {**item, "what": "a permission prompt is open" + (f": {said[:200]}{'...' if len(said) > 200 else ''}" if said else "")}
     if item.get("name"):

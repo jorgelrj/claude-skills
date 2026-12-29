@@ -49,6 +49,8 @@ def main():
         time.sleep(max(0.0, min(LOOK_S, since + OPEN_S - time.time())))
         if tempo_asks.prompt_open(item) is False:
             return
+        if tempo_asks.next_prompt(item):  # answered, and the session shows its next prompt: that one has two minutes of its own
+            since = item["since"] = time.time()
     try:
         if tempo_state.hook_dirs(0, raw, 20) is None:
             return

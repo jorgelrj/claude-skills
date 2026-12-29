@@ -361,12 +361,18 @@ class Asks(unittest.TestCase):
     def session(self, waiting=None, sid="p-1"):
         return {sid: {"sessionId": sid, "name": "demo", "status": "waiting" if waiting else "busy", **({"waitingFor": waiting} if waiting else {})}}
 
-    def transcript(self, *ended, calls=(("c-1", "Bash", {"command": "npm test --token=abc123def"}),)):
+    def transcript(self, *ended, calls=(("c-1", "Bash", {"command": "npm test --token=abc123def"}),), file="t.jsonl"):
         lines = [{"type": "assistant", "message": {"id": "m-1", "content": [{"type": "tool_use", "id": i, "name": n, "input": g}]}} for i, n, g in calls]
         lines += [{"type": "user", "message": {"content": [{"type": "tool_result", "tool_use_id": i}]}} for i in ended]
-        path = self.tmp / "t.jsonl"
+        path = self.tmp / file
+        path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text("".join(json.dumps(x) + "\n" for x in lines), encoding="utf-8")
         return path
+
+    @staticmethod
+    def look(looks):
+        now = looks.pop(0) if len(looks) > 1 else looks[0]
+        return now() if callable(now) else now
 
     def notified(self, *looks, cwd=None, **data):
         """Run the notification hook on a clock of its own: `looks` is what Claude Code says at each look, the last one from
@@ -378,7 +384,7 @@ class Asks(unittest.TestCase):
                    "message": "Claude needs your permission", "notification_type": "permission_prompt", **data}
         out = io.StringIO()
         with mock.patch.object(ask_prompt, "time", clock), mock.patch.object(sys, "stdin", io.StringIO(json.dumps(payload))), \
-                mock.patch.object(tempo_asks, "claude_sessions", lambda *a: looks.pop(0) if len(looks) > 1 else looks[0]), \
+                mock.patch.object(tempo_asks, "claude_sessions", lambda *a: self.look(looks)), \
                 contextlib.redirect_stdout(out):
             ask_prompt.main()
         self.assertEqual(out.getvalue(), "")  # it says and decides nothing
@@ -405,6 +411,47 @@ class Asks(unittest.TestCase):
         self.assertEqual(tempo_state.asks(), [])
         self.due(3600)
         self.assertEqual(len(self.sent), 1)
+
+    def test_a_session_that_ended_before_the_first_look_is_never_listed(self):
+        (self.root / ".tempo").mkdir()
+        tempo_state.person_here()
+        self.transcript()
+        self.assertLess(self.notified({}), 15)
+        self.assertEqual(tempo_state.asks(closed=True), [])
+
+    def test_the_next_prompt_of_one_answer_has_two_minutes_of_its_own(self):
+        (self.root / ".tempo").mkdir()
+        tempo_state.person_here()
+        two = [(c, "Bash", {"command": f"touch {c}"}) for c in ("a", "b")]
+        shown = self.session("permission prompt")
+        self.transcript(calls=two)
+
+        def answered():  # the first one, and the session still waits
+            self.transcript("a", calls=two)
+            return shown
+        self.assertAlmostEqual(self.notified(*[shown] * 5, answered, shown), 60 + 120, delta=1)
+        [a] = tempo_state.asks()
+        self.assertEqual(a["item"]["what"], "a permission prompt is open: Bash: touch b")
+
+    def test_a_subagents_prompt_names_its_call_and_its_next_one_replaces_it(self):
+        (self.root / ".tempo").mkdir()
+        tempo_state.person_here()
+        shown = self.session("permission prompt")
+        self.transcript(calls=[("g", "Agent", {"description": "look"})])
+        now = time.time()
+
+        def add(since):
+            with mock.patch.object(tempo_asks, "claude_sessions", lambda *a: shown):
+                wrote = tempo_asks.add_prompt(tempo_asks.prompt_item("p-1", str(self.tmp / "t.jsonl"), str(self.root), since))
+            [a] = tempo_state.asks()
+            return wrote, a["item"]["what"].partition(": ")[2], a["item"]["since"]
+        self.assertEqual(add(now - 900), (True, "Agent: look", now - 900))  # its own transcript cannot be read
+        log = "t/subagents/agent-1.jsonl"
+        self.transcript(calls=[("s-1", "Bash", {"command": "one"})], file=log)
+        self.assertEqual(add(now - 600), (True, "Bash: one", now - 600))
+        self.assertEqual(add(now - 500), (False, "Bash: one", now - 600))  # still the same call
+        self.transcript("s-1", calls=[("s-1", "Bash", {"command": "one"}), ("s-2", "Bash", {"command": "two"})], file=log)
+        self.assertEqual(add(now - 120), (True, "Bash: two", now - 120))
 
     def test_a_prompt_that_is_answered_or_not_tempos_is_never_written(self):
         shown = self.session("permission prompt")
