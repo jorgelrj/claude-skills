@@ -558,6 +558,8 @@ export function toCampaigns(body: unknown): Campaign[] {
       progress: num(c.progress),
       running: num(counts.running),
       eta: numOrNull(c.eta),
+      etaLow: numOrNull(c.eta_low),
+      etaHigh: numOrNull(c.eta_high),
       weightUsed: num(weight.used),
       weightMax: num(weight.max),
       usd: numOrNull(c.usd),
@@ -628,12 +630,14 @@ export function usageText(u: CampaignUsage, now: number): string {
   return `usage ${parts.join(' · ')}${age}${u.state !== 'stale' ? '' : u.oneAtATime ? ': unknown now, one node at a time' : ': unknown now'}`
 }
 
-// The campaign's one-line progress: `[#####-----] 5/12  ETA 16:40  w4/6`. Done counts skipped nodes, as progress does.
-// An ETA 20 hours or more ahead names its weekday and date (`Sun 20 Dec 14:55`); `-` is no estimate.
-export function barText(c: Pick<Campaign, 'done' | 'total' | 'eta' | 'weightUsed' | 'weightMax'>, width = 10, now: number = Date.now() / 1000): string {
+// The campaign's one-line progress: `[#####-----] 5/12  ETA 16:40-18:10  w4/6`. Done counts skipped nodes, as progress does.
+// The ETA is a range (one time from an engine of 0.54.0 or older, or when both ends are under 10 minutes apart). An ETA 20 hours or more ahead names its weekday and date (`Sun 20 Dec 14:55`); `-` is no estimate.
+export function barText(c: Pick<Campaign, 'done' | 'total' | 'eta' | 'weightUsed' | 'weightMax'> & Partial<Pick<Campaign, 'etaLow' | 'etaHigh'>>, width = 10, now: number = Date.now() / 1000): string {
   const share = c.total ? Math.min(1, c.done / c.total) : 0
   const full = Math.round(share * width)
-  return `[${'#'.repeat(full)}${'-'.repeat(width - full)}] ${c.done}/${c.total}  ETA ${whenAt(c.eta, now)}  w${c.weightUsed}/${c.weightMax}`
+  const { etaLow: low, etaHigh: high } = c
+  const eta = low == null || high == null || high - low < 600 ? whenAt(low ?? c.eta, now) : `${whenAt(low, now)}-${whenAt(high, now)}`
+  return `[${'#'.repeat(full)}${'-'.repeat(width - full)}] ${c.done}/${c.total}  ETA ${eta}  w${c.weightUsed}/${c.weightMax}`
 }
 
 // The Campaign tab's label: done of total over every listed campaign, and how many needs wait on you.

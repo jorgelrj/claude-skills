@@ -43,6 +43,18 @@ Inputs: spec.md, integration.md · Issued by: qa
 """
 
 
+class Critical(unittest.TestCase):
+    def test_an_open_escalation_needs_a_plain_critical_line(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            p = Path(tmp) / "esc-1.md"
+            for line, answer, ok in (("Critical: NO", "NIL", True), ("Critical: DATA: rows", "NIL", True), ("", "NIL", False), ("Critical: data", "NIL", False),
+                                     ("**Critical:** DATA", "NIL", False), ("Critical: NO | DATA", "NIL", False), ("", "(a), 2026-01-01", True)):
+                p.write_text(f"# Escalation: T-1 / ESC-1\n\n## 1 Question\nq\n\n## 2 Kind\nASK\n{line}\n\n## 3 Context\n- x\n\n## 4 Options\n- (a) x\n\n"
+                             f"## 5 Recommendation\na, because x.\n\n## 6 Answer\n{answer}\n", encoding="utf-8")
+                findings, _ = check_doc.check_file(str(p), check_doc.load_templates())
+                self.assertEqual(not findings, ok, (line, findings))
+
+
 class QaRules(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
@@ -522,7 +534,7 @@ class AssumptionRules(unittest.TestCase):
         self.assertTrue(any("ASSUMPTION" in x for x in f), f)
 
     def test_spec_and_pr_summary_assumptions(self):
-        spec = check_doc.PLACEHOLDER_RE.sub("x", (Path(check_doc.TEMPLATE_DIR) / "spec.md").read_text(encoding="utf-8"))
+        spec = check_doc.PLACEHOLDER_RE.sub("x", (Path(check_doc.TEMPLATE_DIR) / "spec.md").read_text(encoding="utf-8")).replace("Critical: x", "Critical: NO")
         self.assertEqual(check_text(spec), [])
         bad = spec.replace("- Assumption: x", "- Assumption: active members -- instead of all of them")
         self.assertTrue(any("ASSUMPTION" in x for x in check_text(bad)))
@@ -533,7 +545,7 @@ class AssumptionRules(unittest.TestCase):
 
     def test_a_costly_reading_taken_without_words(self):
         # orchestrator 4.5.1 COSTLY: a bare resume turns the COSTLY D-n into a tagged three-part assumption.
-        spec = check_doc.PLACEHOLDER_RE.sub("x", (Path(check_doc.TEMPLATE_DIR) / "spec.md").read_text(encoding="utf-8"))
+        spec = check_doc.PLACEHOLDER_RE.sub("x", (Path(check_doc.TEMPLATE_DIR) / "spec.md").read_text(encoding="utf-8")).replace("Critical: x", "Critical: NO")
         taken = spec.replace("- Assumption: x", "- Assumption: admins only export — instead of every member — if wrong: "
                                                 "AC-3 and the role check change. (COSTLY ACCESS, taken without words)")
         self.assertEqual(check_text(taken), [])
@@ -642,12 +654,12 @@ class NotBuiltRules(unittest.TestCase):
 class CostlyRules(unittest.TestCase):
     """COSTLY: on a D-n or Q-n question with a recommendation, one of three classes, at most 3 per document."""
 
-    OK = ("- D-{n}: Who may export? Options: (a) admins (b) every member. Recommended: a, because the role table says so. "
+    OK = ("- D-{n}: Who may export? Options: (a) admins (b) every member. Recommended: a, because the role table says so. Critical: NO. "
           "COSTLY: ACCESS: two readings, no source decides, and a wrong one exposes member data.")
 
     def spec(self, lines):
         text = check_doc.PLACEHOLDER_RE.sub("x", (Path(check_doc.TEMPLATE_DIR) / "spec.md").read_text(encoding="utf-8"))
-        return text.replace("- D-1: x Options: (a) x (b) x. Recommended: x, because x. x", "\n".join(lines))
+        return text.replace("- D-1: x Options: (a) x (b) x. Recommended: x, because x. Critical: x. x", "\n".join(lines))
 
     def test_a_well_formed_marker_passes(self):
         self.assertEqual(check_text(self.spec([self.OK.format(n=1)])), [])
@@ -659,6 +671,14 @@ class CostlyRules(unittest.TestCase):
             with self.subTest(line=bad):
                 f = check_text(self.spec([bad]))
                 self.assertTrue(any("COSTLY" in x for x in f), f)
+
+    def test_each_decision_says_whether_it_is_critical(self):
+        ok = "- D-1: Which? Options: (a) x (b) y. Recommended: a, because z. Critical: NO."
+        self.assertEqual(check_text(self.spec([ok])), [])
+        for bad in ("", " Critical: maybe.", " Critical: NO | DATA."):
+            f = check_text(self.spec([ok.replace(" Critical: NO.", bad), ok.replace("D-1", "D-2")]))
+            self.assertEqual([("CRITICAL" in x, "D-1" in x) for x in f], [(True, True)], (bad, f))
+        self.assertEqual(check_text(self.spec(["- D-1: Which?", "  - (a) x", "  - (b) y", "  Recommended: a, because z. Critical: DATA."])), [])
 
     def test_at_most_three(self):
         self.assertEqual(check_text(self.spec([self.OK.format(n=k) for k in (1, 2, 3)])), [])

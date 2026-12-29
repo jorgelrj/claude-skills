@@ -156,7 +156,8 @@ one whatever its supervisor's state). That cap
 counts the workers of its repo only, linked worktrees included; the optional machine-wide cap (`max_sessions`,
 tempo_procs.machine_cap) also counts every repo's workers and the TEMPO sessions you started by hand. A worker that
 comes back on its own (a headless worker's CI verdict, a usage limit's reset) waits for a slot and the account's
-limit as a queued worker does; one you answer or resume runs at once, even over the cap. An hc or tmux worker's own
+limit as a queued worker does. One you answer runs at once, unless its question is over 10 minutes old and no slot is
+free: then its answer is kept and sent when one is. One you resume runs at once, even over the cap. An hc or tmux worker's own
 CI watcher wakes its session without the fleet, so its CI round runs even over the cap.
 """
 import argparse
@@ -306,7 +307,7 @@ def _clean(rec):
         for k in ("launching", "sending", "sending_words", "closing", "typed_unsure"):
             if rec.get(k) is not None:
                 rec[k] = None
-    for k in ("pause", "paused_from", "wakes_due"):  # an ended worker has none; a cleared one leaves no key behind
+    for k in ("pause", "paused_from", "wakes_due", "held_answer"):  # an ended worker has none; a cleared one leaves no key behind
         if rec.get("status") in ENDED or not rec.get(k):
             rec.pop(k, None)
 
@@ -2266,7 +2267,7 @@ def wake(rec, words=None, only_from=None, by_you=False, lift=None, drop_mark=Fal
     """Continue the worker: type `/tempo:resume <task> [words]` into its live session, else start a new run.
     only_from: a set of statuses; the relaunch is recorded only while the record still has one of them (checked under
     its lock), so a wake that comes late never replaces one already recorded (e.g. Jorge's words).
-    by_you: Jorge asked for it (answer, resume): the new run starts at once, even over the cap; any other relaunch
+    by_you: Jorge asked for it (answer, resume), and hold_answer did not keep it: the new run starts at once; any other relaunch
     waits for a slot as a queued worker does (queue_step).
     A `sending` mark goes into the record before anything is typed (Unsent when it cannot); a write after the typing
     that a command cannot make is SentUnrecorded.
@@ -2310,7 +2311,7 @@ def wake(rec, words=None, only_from=None, by_you=False, lift=None, drop_mark=Fal
             if statuses is not None and cur.get("status") not in statuses:
                 return False
             cur.update(fields)
-            cur.update(sending=None, sending_words=None, typed_unsure=None, reopened=None, not_taken=None)
+            cur.update(sending=None, sending_words=None, typed_unsure=None, reopened=None, not_taken=None, held_answer=None)
             if not relaunch:
                 cur["session_closed"] = None  # it took the words, so it is open
             if rec.get("task"):  # a `/tempo:resume` is on its way: its `--clear` takes it off (on_clear). A new run
@@ -2418,6 +2419,72 @@ def wake(rec, words=None, only_from=None, by_you=False, lift=None, drop_mark=Fal
         silence()
         hush()
     return out
+
+
+def hold_answer(rec, words):
+    """Keep an answer whose question is over tempo_asks.FREES_AFTER_S old, by which time others may have its place, while no
+    slot is free: the supervisor sends it once one is (held_step). Whether it was kept. A campaign has its own queue and
+    says TEMPO_FLEET_ADMITTED=1. The record says why in `reason`."""
+    waits = [tempo_state.read(folder) or {} for folder, _ in tempo_notify.question_waits(rec.get("task_dir"))]
+    if (os.environ.get("TEMPO_FLEET_ADMITTED") == "1" or rec.get("status") != "WAITING" or not waits
+            or not all(tempo_asks.gave_place(st) for st in waits)):
+        return False
+    q, kept = asked(task_state(rec)), []
+    with tempo_state.lease("fleet-slots"):
+        why = slot_wait(rec)
+
+        def keep(cur):
+            if cur.get("status") != "WAITING" or cur.get("stop"):
+                return False
+            cur.update(held_answer={"words": words, "asked": q, "at": now()}, reason=held_reason(now(), why), wake=True)
+            kept.append(True)
+
+        if why:
+            _change(rec["key"], keep)
+    if kept:
+        for folder, seq in tempo_notify.question_waits(rec.get("task_dir")):
+            tempo_notify.answered(folder, seq)  # no reminder of a question you answered
+        log(rec["key"], f"answer kept: {why}")
+    return bool(kept)
+
+
+def held_reason(at, why):
+    return f"answer given {hhmm(at)} waits for a place: {why}"
+
+
+def print_held(key, rec):
+    try:
+        ensure_supervisor(key, rec)
+    except RuntimeError as e:
+        sys.exit(f"tempo_fleet: the answer is kept, but nothing sends it: {e}; run `repair`")
+    except tempo_os.Unreadable as e:
+        warn_unread(e, key)
+    rec = reread(key, rec)
+    print(line_of(rec))
+    print(f"HELD: {key} the answer is sent when a place is free, nothing else to do")
+    print_notify(key)
+    return 0
+
+
+def held_step(rec):
+    """The supervisor's step for a worker whose answer waits for a slot (hold_answer)."""
+    held = rec["held_answer"]
+    if rec["status"] != "WAITING" or asked(task_state(rec)) != held["asked"]:  # it was answered in its session, or went on
+        update(rec["key"], held_answer=None, reason=None)
+        return 0
+    with tempo_state.lease("fleet-slots"):
+        why = slot_wait(rec)
+        if why:
+            if rec.get("reason") != held_reason(held["at"], why):
+                update(rec["key"], reason=held_reason(held["at"], why))
+            return poll_seconds(rec)
+        try:
+            wake(rec, held["words"], by_you=True, only_from={"WAITING"})  # its status takes the slot
+        except (RuntimeError, NotOurs, Unsent, Unreachable, SentUnrecorded) as e:
+            log(rec["key"], f"kept answer not sent: {e}")
+            return poll_seconds(rec)
+    log(rec["key"], "kept answer sent")
+    return 0
 
 
 def wait_pr(st):
@@ -2600,8 +2667,8 @@ def wake_after_limit(rec, what="the usage limit reset", by_you=None):
         return rec
 
 
-def pr_watches(d, st, checkout):
-    """The OPEN PRs of one task folder as orchestrator 3.12.1 step 0 watches them, the main PR first: (url, number,
+def pr_watches(d, st, checkout, over=False):
+    """The OPEN PRs (`over`: also those that merged or closed) of one task folder as orchestrator 3.12.1 step 0 watches them, the main PR first: (url, number,
     checkout, files dir). The main PR keeps <dir>/ci/, every other PR uses <dir>/ci/<KEY>/. A state.json written
     before `prs` reads as its one `pr`; a list written before the main flag takes `pr` as the main one."""
     prs = [dict(e) for e in st.get("prs") or [] if isinstance(e, dict) and e.get("url")]
@@ -2613,7 +2680,7 @@ def pr_watches(d, st, checkout):
     out = []
     for e in sorted(prs, key=lambda x: not x.get("main")):
         m = re.search(r"/pull/(\d+)", e["url"])
-        if (e.get("state") or "OPEN") != "OPEN" or not m:
+        if not over and (e.get("state") or "OPEN") != "OPEN" or not m:
             continue
         files = d / "ci" if e.get("main") else d / "ci" / str(e.get("key") or f"pr-{m.group(1)}")
         out.append((e["url"], m.group(1), e.get("checkout") or checkout, files))
@@ -2782,6 +2849,8 @@ def tick(rec):
         return judge_typed(rec)
     if rec.get("launching"):
         return launching_step(rec)
+    if rec.get("held_answer"):
+        return held_step(rec)
     if status == "PAUSED":
         return paused_step(rec)
     if rec.get("pause") and (status == "QUEUED" or (status == "RELAUNCH" and not rec.get("by_you"))):
@@ -3403,6 +3472,9 @@ def resolve_config(repo):
     return fleet, int(cap), list((cfg.get("pr") or {}).get("required_checks") or [])
 
 
+LANDED = "ticket already merged:"  # a campaign reads it in the refusal
+
+
 def cmd_start(a):
     key = a.key
     if not KEY_RE.match(key):
@@ -3459,6 +3531,13 @@ def cmd_start(a):
         sys.exit(f"tempo_fleet: {e}")
     if not tempo_os.which("gh"):
         print("WARN: gh is not on PATH; the worker cannot open its PR", file=sys.stderr)
+    planned = a.flow == "plan" or a.plan_only  # it builds nothing: a plan for a merged ticket's next part may start
+    done, said = ({}, []) if planned else tempo_procs.landed(repo, f"{key}={request}")
+    for line in said:
+        print(line)
+    if done:
+        sys.exit(f"tempo_fleet: {LANDED} {done[key]}. Nothing was started. When there is work left, say in the request "
+                 f"what it is, as `{tempo_procs.LANDED_OK}: <what is left>`")
     rec = {"key": key, "repo": str(repo), "cwd": str(cwd), "request": request, "flow": a.flow, "lane": a.lane,
            "plan_only": a.plan_only, "after": after, "stack_on": (stacks_on or [None])[0],
            "stacks_on": stacks_on, "backend": backend,
@@ -3685,7 +3764,7 @@ def watch_sig(rec, st, status):
 def needs_who(rec, st, status):
     """JORGE or SESSION, whose move a worker's stop is, None when nobody's: the kind of its questions says it, a dialog
     needs a person, and a stalled or lost worker is looked at by the session first."""
-    if status == "WAITING":
+    if status == "WAITING" and not rec.get("held_answer"):
         own = st and st.get("status") == "WAITING-ON-JORGE"
         found = [(rec.get("task_dir"), st)] if own else child_waits(st) if st else []
         files = [Path(folder) / cs["waiting"] for folder, cs in found if folder and cs.get("waiting")]
@@ -3700,7 +3779,7 @@ def open_line(told):
     for rec in records([]):
         try:
             status = shown_status(rec)
-            if status not in NEEDS_YOU | {"ORPHANED"} or not allowed(rec) or any(x.split(" ", 1)[0] == rec["key"] for x in told):
+            if status not in NEEDS_YOU | {"ORPHANED"} or rec.get("held_answer") or not allowed(rec) or any(x.split(" ", 1)[0] == rec["key"] for x in told):
                 continue
             st = task_state(rec) if rec.get("cwd") else None
             asks = (waiting_line(rec, st) or "").replace("TEMPO WAITING: ", "").replace("\n", ", ") if status == "WAITING" else ""
@@ -4093,6 +4172,9 @@ def cmd_answer(a):
         return cmd_resume(argparse.Namespace(key=a.key, words=[text], keep_pause=True))
     if rec["status"] != "WAITING":
         sys.exit(f"tempo_fleet: {a.key} is {rec['status']}, not waiting on a question; use `resume`")
+    refuse_pick(rec, text)
+    if hold_answer(rec, text):
+        return print_held(a.key, rec)
     try:
         rec = wake(rec, text, by_you=True)
     except SentUnrecorded as e:
@@ -4110,6 +4192,14 @@ def cmd_answer(a):
     print_sent(rec, text)
     print_notify(a.key)
     return 0
+
+
+def refuse_pick(rec, words):
+    """A session's own pick never answers a question of the critical list, nor takes an option that is not recommended."""
+    mark = tempo_notify.SESSION_PICK.rstrip()
+    why = (words or "").startswith(mark) and tempo_asks.pick_refused(rec.get("task_dir"), words[len(mark):].strip())
+    if why:
+        sys.exit(f"NOT SENT: {rec['key']} {why}")
 
 
 def sent_unrecorded(key, why, rec):
@@ -4278,6 +4368,9 @@ def cmd_resume(a):
             else:
                 sys.exit(f"tempo_fleet: {a.key} waits on you: {wait_text(rec, st)}"
                          f"; give your answer: answer {a.key} -- <words> (or resume {a.key} <words>)")
+        refuse_pick(rec, words)
+        if q and words and not pr_wait(st) and not words.lstrip().lower().startswith(NOTE_KEY) and hold_answer(rec, words):
+            return print_held(a.key, rec)
         # A task that ended (ABORTED, FAILED, DONE) keeps that status until the new session's resume writes the
         # state: remember it, so the supervisor does not take the old status for the new session's end.
         ended = st.get("status") if st and st.get("status") in TASK_ENDED else None

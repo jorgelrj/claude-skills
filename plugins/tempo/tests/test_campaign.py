@@ -399,7 +399,7 @@ class Check(Base):
         self.assertIn("WARN: edge A > B (after-pr) only orders: B waits, and starts without A's code. Drop it, or make it `code` or "
                       "`merged`", lines)
         ok = [x for x in lines if x.startswith("CHECK:")][0]
-        self.assertEqual(ok, "CHECK: OK 4 nodes, 3 edges, 3 waves, critical path A > B > C (~6.8 h)")
+        self.assertEqual(ok, "CHECK: OK 4 nodes, 3 edges, 3 waves, critical path A > B > C (~6.8 h), estimate 4-10.8 h")
         md = (self.repo / ".tempo" / "campaigns" / "camp-1" / "plan.md")
         self.assertEqual(lines[-1], f"PLAN: {md}")
         text = md.read_text()
@@ -534,6 +534,14 @@ class Check(Base):
         a = tc.analyze(self.plan([node("A"), node("B", lane="L"), node("C", estimate_hours=0.5)]),
                        tc.merge_settings({}))
         self.assertEqual(a["est"], {"A": 1.0, "B": 4.0, "C": 0.5})
+        self.assertEqual((a["est_range"], a["guess"]), ({"A": [0.5, 1.5], "B": [2.4, 6.4], "C": [0.3, 0.8]}, ["B", "C"]))
+        self.assertEqual(a["range"], [2.4, 6.4])
+        _, lines = self.check(self.plan([node("A"), node("C", estimate_hours=9)]))
+        text = (self.repo / ".tempo" / "campaigns" / "camp-1" / "plan.md").read_text()
+        self.assertIn("Estimate: 5.4-14.4 h for the whole campaign", text)
+        self.assertIn("(feature, M, w2, 0.5-1.5 h", text)
+        self.assertIn("WARN: C is estimated at 9 h, while half of the finished M tasks took 0.5-1.5 h: leave estimate_hours out "
+                      "unless you know why", lines)
 
     def test_the_cli_exit_codes(self):
         f = self.write_plan(self.plan([node("A"), node("B")], [edge("A", "B"), edge("B", "A")]))
@@ -681,6 +689,25 @@ class Edges(Base):
             said["3" * 40] = True  # updated: the merge is offered again
             tc.look_at_stacks(self.rec())
             self.assertEqual(self.needs(), [("merge", "B")])
+
+    def test_a_conflict_in_a_stack_is_moved_and_never_rebuilt(self):
+        r = self.stack()
+        r["nodes"]["A"]["prs"][0]["merge"] = "conflicts"
+        r["nodes"]["A"]["task"] = "T-1"
+        tc._save(r)
+        [need] = [x for x in tc.status_body()["campaigns"][0]["needs_you"] if x["node"] == "A"]
+        self.assertEqual((need["kind"], need["session"]), ("blocked-pr", False))
+        self.assertIn("cannot merge: conflicts; B builds on it, so it is moved and not rebuilt: /tempo:feature --onto T-1 ", need["text"])
+        self.run_main("retry", "camp-1", "A", "--rebuild", code=1)
+        self.assertEqual((self.st("A"), len(self.rec()["nodes"]["A"]["prs"])), ("DONE", 1))
+        r = self.rec()  # the top one: its base moved under it
+        r["nodes"]["A"]["prs"][0].pop("merge")
+        r["nodes"]["B"].update(below=["feat/A"])
+        r["nodes"]["B"]["prs"][0]["merge"] = "conflicts"
+        tc._save(r)
+        [need] = [x for x in tc.status_body()["campaigns"][0]["needs_you"] if x["node"] == "B"]
+        self.assertFalse(need["session"])
+        self.assertIn("it builds on another PR, so it is moved", need["text"])
 
     def test_the_one_request_names_drafts_and_prs_without_checks(self):
         with mock.patch.object(tc, "contains", lambda *a: (True, "")):
@@ -1148,6 +1175,15 @@ class Admission(Base):
         still says RUNNING and nothing says the worker ended (its pid, here this test's own, is alive)."""
         self.fleet_set(key, status="RUNNING", shown="ORPHANED", terminal=f"t-{key}", pid=os.getpid())
 
+    def test_the_need_of_an_orphaned_node_names_its_repair(self):
+        self.campaign(self.plan([node("A")]))
+        self.tick()
+        self.orphan_live("A")
+        self.tick()
+        [need] = tc.status_body()["campaigns"][0]["needs_you"]
+        self.assertEqual((need["kind"], need["session"]), ("orphaned", True))
+        self.assertIn("/tempo:fleet repair", need["text"])
+
     def test_an_orphaned_node_whose_worker_lives_keeps_its_weight(self):
         # #223: weight 4 of 4 at work, then every supervisor died; the workers still run
         self.campaign(self.plan([node(x) for x in "ABCD"]), max_weight=4)
@@ -1469,6 +1505,16 @@ class Admission(Base):
         with mock.patch.dict(os.environ, env, clear=True), mock.patch.object(tc.sys, "platform", "darwin"), \
                 mock.patch.object(tc.subprocess, "run", fake_run):
             self.assertIsNone(tc.machine()["free_pct"])
+
+    def test_low_memory_holds_new_starts_on_windows_too(self):
+        env = {k: v for k, v in os.environ.items() if k != "TEMPO_CAMPAIGN_MACHINE"}
+        with mock.patch.dict(os.environ, env, clear=True), mock.patch.object(tc.sys, "platform", "win32"), \
+                mock.patch.object(tc.tempo_os, "memory", lambda: (32000, 1600)):
+            m = tc.machine()
+            self.assertEqual((m["ram_mb"], m["free_pct"], m["swap_mb"]), (32000, 5, None))
+            self.assertEqual(tc.machine_hold(m, tc.merge_settings({"max_load": 0}), [], 1000), "memory: 5% free (min 10)")
+            with mock.patch.object(tc.tempo_os, "memory", lambda: None):
+                self.assertIsNone(tc.machine()["free_pct"])
 
     def test_an_oversized_node_runs_alone(self):
         self.campaign(self.plan([node("A", lane="S"), node("BIG", weight=9)]))
@@ -3815,7 +3861,7 @@ class Replan(Base):
         self.assertEqual(self.st("C"), "READY")  # waits for weight
         real = tc.analyze
 
-        def analyze(plan, settings):  # the replan's last step before it applies: the supervisor starts C now
+        def analyze(plan, settings, cap=None):  # the replan's last step before it applies: the supervisor starts C now
             if calls.append(1) or len(calls) == 2:
                 tc.update("camp-1", lambda r: r["nodes"]["C"].update(status="STARTING", started_at=self.clock))
             return real(plan, settings)
@@ -3886,7 +3932,7 @@ class Body(Base):
         self.assertEqual(sorted(c), sorted([
             "id", "title", "repo", "plan", "plan_md", "summary", "state", "reason", "hold", "started", "ended",
             "elapsed_hours", "counts", "progress", "weight", "fleet", "usd", "caps", "eta", "eta_hours",
-            "critical_path", "waves", "needs_you", "limit", "usage"]))
+            "eta_low", "eta_high", "eta_waits", "not_started", "critical_path", "waves", "needs_you", "limit", "usage"]))
         self.assertIsNone(c["limit"])
         self.assertEqual(c["usage"], {"state": "none", "age_s": None, "one_at_a_time": False, "five_hour": None,
                                       "seven_day": None})
@@ -4684,14 +4730,94 @@ class Ending(Base):
         self.assertEqual(self.rec()["state"], "DONE")
         self.assertEqual([(x["kind"], x["node"]) for x in tc.status_body()["campaigns"][0]["needs_you"]], [("merge", "A")])
 
-    def test_a_session_pick_is_marked_and_listed(self):
+    def test_a_session_pick_is_marked_and_listed_and_never_answers_the_critical_list(self):
         self.campaign(self.plan([node("A")]))
         self.tick()
         self.ask("A")
+        d = self.repo / ".tempo" / "A"
+        d.mkdir(parents=True)
+
+        def esc(option):
+            (d / "esc-1.md").write_text(f"# E\n\n## 1 Question\nWhat to do with F-1?\n\n## 2 Kind\nFIX-CHAIN\nCritical: NO\n\n## 3 Context\n"
+                                        f"- F-1 MEDIUM\n\n## 4 Options\n- (a) {option}\n- (b) ship it\n\n## 5 Recommendation\n(a), it is small.\n")
+        esc("delete the old rows of the table")
+        state_seed.seed_task(d.parent, d.name, {
+            "status": "WAITING-ON-JORGE", "stage": "BUILD", "waiting": "esc-1.md", "wait_seq": 1, "task": "A", "fleet": "A",
+            "decisions": [{"at": "2026-01-01 10:00", "kind": "GATE-SPEC", "question": "Which label?", "choice": "Save", "why": "the screen says it"}]})
         self.tick()
+        out = self.run_main("answer", "camp-1", "A", "--by", "session", "--", "(a) keep it", code=1)
+        self.assertIn("only a person answers this one (real data lost or migrated", out)
+        self.assertEqual(self.calls("answer"), [])
+        esc("re-spec the area")
+        self.assertIn("does not recommend (b)", self.run_main("answer", "camp-1", "A", "--by", "session", "--", "(b)", code=1))
+        self.assertEqual(self.calls("answer"), [])
         self.run_main("answer", "camp-1", "A", "--by", "session", "--", "(a) keep it")
         self.assertEqual(self.calls("answer")[0][-1], tc.SESSION_PICK + "(a) keep it")
-        self.assertIn("- A: (a) keep it", tc.write_summary(self.rec()).read_text())
+        text = tc.write_summary(self.rec()).read_text()
+        self.assertIn("- A: FIX-CHAIN, What to do with F-1?: (a) keep it", text)
+        self.assertIn("- A: GATE-SPEC: Which label? Chose: Save. Why: the screen says it", text)
+
+    def test_a_question_over_ten_minutes_old_frees_its_place_and_its_answer_goes_first(self):
+        self.cap = 1
+        self.campaign(self.plan([node("A"), node("B"), node("C", priority=9)]), max_weight=2)
+        r = self.rec()
+        r["nodes"]["C"]["status"] = "SKIPPED"
+        tc._save(r)
+        self.tick()
+        self.ask("A")
+        self.tick()
+        self.at(self.clock + 540)
+        self.tick()
+        self.assertEqual(self.started(), ["A"])
+        self.at(self.clock + 120)
+        self.tick()
+        self.assertEqual(self.started(), ["A", "B"])
+        self.assertIn("queued: your answer is sent when admission lets it", self.run_main("answer", "camp-1", "A", "--", "(a)"))
+        self.tick()
+        self.assertEqual(self.calls("answer"), [])
+        r = self.rec()
+        r["nodes"]["C"]["status"] = "READY"
+        tc._save(r)
+        self.fleet_set("B", status="DONE")
+        self.tick()
+        self.assertEqual((len(self.calls("answer")), self.started()), (1, ["A", "B"]))  # before C, whatever its priority
+
+    def test_ready_work_that_does_not_start_is_told_once(self):
+        """#351: a campaign that waits for its own work says nothing; one that something else holds back says so after 10 minutes."""
+        self.campaign(self.plan([node("A"), node("B")]), max_weight=2)
+        self.tick()
+        mem = {}
+        for _ in range(3):
+            self.at(self.clock + 400)
+            self.tick()
+            self.assertFalse([x for x in tc.watch_step(mem, 0)[0] if x.startswith("NOT")])  # B waits for A's weight
+        self.fleet_set("A", status="DONE")
+        self.set_machine(free_pct=1)
+        got = []
+        for _ in range(4):
+            self.tick()
+            got.append([x for x in tc.waking(tc.watch_step(mem, 0)[0]) if x.startswith("NOT")])
+            self.at(self.clock + 400)
+        self.assertEqual([len(x) for x in got], [0, 0, 1, 0])
+        self.assertRegex(got[2][0], r"^NOT STARTED: camp-1 B ready 13 min: held: memory: 1% free")
+        self.assertIn(got[2][0].split(" ready")[0], self.run_main("status", "camp-1"))
+
+    def test_a_ticket_that_is_merged_already_stops_at_the_start(self):
+        plan = self.plan([node("A"), node("B")])
+        with mock.patch.object(tempo_procs, "landed", lambda repo, *items: ({"B": "B is merged already (PR u1)"}, [])):
+            self.settings = {}
+            out = self.run_main("start", self.write_plan(plan), code=1)
+        self.assertIn("B: ticket already merged:", out)
+        self.assertIsNone(tc.load("camp-1"))
+        self.campaign(plan, retries=2)
+        self.fleet_conf(refuse={"B": "ticket already merged: B is merged already (PR u1). Nothing was started."})
+        for _ in range(3):
+            self.tick()
+        self.assertEqual((self.st("B"), self.started().count("B")), ("FAILED", 1))  # no automatic retry
+        self.fleet_conf(refuse={})
+        self.run_main("retry", "camp-1", "B")
+        self.tick()
+        self.assertIn(tempo_procs.LANDED_OK, [c for c in self.calls("start") if c[1] == "B"][-1][-1])
 
 
 class Guard(Base):

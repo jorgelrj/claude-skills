@@ -132,6 +132,8 @@ export type Campaign = {
   running: number
   // seconds since the epoch, null when the engine gave none
   eta: number | null
+  etaLow: number | null
+  etaHigh: number | null
   weightUsed: number
   weightMax: number
   usd: number | null

@@ -418,8 +418,10 @@ def _is_worker(p):
 
 
 def session_tasks():
-    """[[(state, folder), ...]]: the open tasks (not ended, not waiting on CI) of each live Claude Code session
-    (register) that is no fleet worker's. One process listing."""
+    """[[(state, folder), ...]]: the open tasks (not ended, not waiting on CI, not over 10 minutes at a question) of each
+    live Claude Code session (register) that is no fleet worker's. One process listing. A session that gets its answer
+    counts again, even when that passes the cap: a session you started by hand is never held."""
+    import tempo_asks
     import tempo_state
     found = tempo_state.sessions()
     if not found:
@@ -435,7 +437,7 @@ def session_tasks():
             except tempo_state.StoreError:  # what it is at cannot be told: it counts as open, under its folder's name
                 held.append(({}, d))
                 continue
-            if st is None or st.get("status") in ENDED or st.get("stage") == "CI-WAIT":
+            if st is None or st.get("status") in ENDED or st.get("stage") == "CI-WAIT" or tempo_asks.gave_place(st):
                 continue
             held.append((st, d))
         out.append(held)
@@ -513,6 +515,29 @@ def cfg(repo, *args):
     how = config_python()
     return subprocess.run([*how, str(CONFIG), "--repo", str(repo), *map(str, args)], stdin=subprocess.DEVNULL,
                           capture_output=True, text=True, timeout=60, check=True).stdout
+
+
+LANDED_OK = "LANDED-OK"  # in a request: a person knows that its ticket merged before, and wants this work
+
+
+def landed(repo, *items):
+    """{label: why} of the items (`LABEL=text`) whose ticket is merged already (tempo_config.py landed), and the NOTE and
+    WARN lines. One whose text says LANDED_OK is not looked at. Never raises: a check that cannot run stops no start."""
+    items = [i for i in items if LANDED_OK not in i]
+    if not items:
+        return {}, []
+    try:
+        p = subprocess.run([*config_python(), str(CONFIG), "--repo", str(repo), "landed", *[f"--item={i}" for i in items]],
+                           stdin=subprocess.DEVNULL, capture_output=True, text=True, encoding="utf-8", errors="replace",
+                           timeout=CLAIM_MAX)
+    except (OSError, subprocess.SubprocessError) as e:
+        return {}, [f"WARN: whether the tickets are merged already was not checked: {type(e).__name__}"]
+    if p.returncode not in (0, 3):
+        said = (p.stderr or p.stdout).strip().splitlines() or [f"exit {p.returncode}"]
+        return {}, [f"WARN: whether the tickets are merged already was not checked: {said[-1]}"]
+    lines = p.stdout.splitlines()
+    return dict(x[len("LANDED: "):].split(" ", 1) for x in lines if x.startswith("LANDED: ")), \
+        [x for x in lines if x.startswith(("NOTE: ", "WARN: "))]
 
 
 CLAIM_MAX = 90  # seconds: a session's command has two minutes

@@ -312,10 +312,20 @@ class ReviewDisciplineTest(unittest.TestCase):
         self.assertIn("--accept-audit 6", orch)
         self.assertIn("reviews <dir> --head <that head> --record", orch)
 
-    def test_costly_stops_on_autopilot(self):
+    def test_one_place_says_what_stops_on_autopilot(self):
+        """#337: the texts point at tempo_asks.critical, and none keeps a list of kinds of its own."""
+        for rel in ("skills/orchestrator/SKILL.md", "commands/campaign.md", "commands/fleet.md", "agents/verifier.md"):
+            self.assertIn("`<asks> critical", self.read(rel), rel)
+        for rel in ("commands/campaign.md", "commands/fleet.md"):
+            self.assertIn("rubric's costly readings (2.11)", self.read(rel), rel)  # asked before the start
+        orch = self.read("skills/orchestrator/SKILL.md")
+        self.assertNotRegex(orch, r"(?m)^\| (?:NO-REPRO|FIX-CHAIN, the second)[^|]*\| the (?:next|first)")
+        template = self.read("skills/artifact-templates/templates/escalation.md")
+        self.assertRegex(template, r"(?m)^Critical: \{\{NO \| DATA \| SECRETS \| ACCESS \| HIGH \| SCOPE \| SOURCE")
+
+    def test_costly_questions_are_raised_and_a_bare_resume_takes_them(self):
         orch = self.read("skills/orchestrator/SKILL.md")
         self.assertRegex(orch, r"(?m)^\| COSTLY \| an open decision marked `COSTLY:`")
-        self.assertRegex(orch, r"(?m)^\| COSTLY \(4\.1\), even when the architect is confident \|")
         self.assertIn("resumed without words", orch)
         self.assertIn("never COSTLY", self.read("agents/architect.md"))
         self.assertIn("2.11 Costly readings", self.read("skills/triage-rubric/SKILL.md"))
@@ -323,10 +333,6 @@ class ReviewDisciplineTest(unittest.TestCase):
 
     def test_costly_stop_in_every_lane_and_on_resume(self):
         orch = self.read("skills/orchestrator/SKILL.md")
-        rows = {l.split("|")[1].strip(): l for l in orch.splitlines() if l.startswith("| GATE-")}
-        for gate in ("GATE-SPEC", "GATE-PLAN"):
-            row = next(v for k, v in rows.items() if k.startswith(gate + ",") and "autopilot" not in k)
-            self.assertIn("a D-n is COSTLY (4.5.1)", row.split("|")[1], gate)
         self.assertIn("A \"COSTLY stop\" below, in resume step 5 and in verifier check 2 means either form", orch)
         resume = self.read("commands/resume.md").splitlines()
         answer = next(l for l in resume if l.startswith("   - IF an answer is given above"))

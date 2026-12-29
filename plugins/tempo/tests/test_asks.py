@@ -1,4 +1,5 @@
-"""Tests for the waiting list's record (tempo_asks.py), its alerts and the hook that shows it (hooks/prompt_list.py).
+"""Tests for the waiting list's record (tempo_asks.py), its alerts and the hooks that show it (hooks/prompt_list.py) and
+put a permission prompt on it (hooks/ask_prompt.py).
 
 Run: python3 -m unittest discover -s <plugin>/tests -v
 """
@@ -18,6 +19,7 @@ PLUGIN = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(PLUGIN / "skills" / "orchestrator" / "scripts"))
 sys.path.insert(0, str(PLUGIN / "hooks"))
 import state_seed  # noqa: E402
+import ask_prompt  # noqa: E402
 import prompt_list  # noqa: E402
 import tempo_asks  # noqa: E402
 import tempo_campaign  # noqa: E402
@@ -72,6 +74,23 @@ class Asks(unittest.TestCase):
             return tempo_dash.waiting_lines(tempo_dash.waiting(check=check))
 
     live = staticmethod(lambda targets, real=tempo_dash.live: real(targets, ttl=0))
+
+    def test_a_stack_of_drafts_is_one_request_for_its_top(self):
+        def pr(n, **st):
+            return self.done(f"T-{n}", n, task_branch=f"b{n}", linked=n > 1, below=[{"branch": f"b{n - 1}", "head": "x", "url": URL.format(n - 1)}] if n > 1 else [], **st)
+        folders = [pr(n) for n in range(1, 5)]
+        self.looks = {URL.format(n): {**GREEN, "isDraft": True} for n in range(1, 5)}
+        with mock.patch("tempo_base.out_of_line", return_value=[]):
+            [line] = self.lines()
+            self.assertIn(f"PR {URL.format(4)} waits on your merge; one GitHub stack: it merges the 3 below it too; mark the drafts as ready first: "
+                          + ", ".join(URL.format(n) for n in range(1, 5)), line)
+            self.looks[URL.format(2)] = GREEN  # it can merge now, whatever the drafts above it do
+            self.assertEqual(sorted(x.split("root/")[1][:3] for x in self.lines()), ["T-2", "T-4"])
+            self.looks[URL.format(2)] = {**GREEN, "isDraft": True}
+            self.campaign(folders[3], state="DONE", ended=time.time())  # the top is in an ended campaign: its request covers all four
+            tempo_state.change_record("campaign", "camp-1", lambda r: r["nodes"]["A"]["prs"][0].update(url=URL.format(4)))
+            [line] = self.lines()
+            self.assertIn("campaign camp-1/A", line)
 
     def due(self, later=0):
         """Bring the rows in line and send what is due, `later` seconds from now."""
@@ -139,6 +158,68 @@ class Asks(unittest.TestCase):
         self.due(300 * 60)
         self.assertEqual((tempo_state.asks(), self.sent), ([], []))
 
+    def ended(self, low, top, **top_state):
+        """A campaign that ended with B (PR 2) stacked on A (PR 1); low and top: what it last read of each PR."""
+        a = self.done("T-1", 1, task_branch="b1")
+        b = self.done("T-2", 2, task_branch="b2", linked=True, below=[{"branch": "b1", "head": "x", "url": URL.format(1)}], **top_state)
+        rec = self.campaign(a)
+        node = {"key": "T-2", "ticket": None, "title": "x", "flow": "feature", "lane": "S", "heavy": False, "request": "x",
+                "decided": [], "questions": []}
+
+        def change(r):
+            r.update(state="DONE", ended=time.time())
+            r["settings"]["delivery"] = "stack"
+            r["plan"]["nodes"].append({"id": "B", **node})
+            r["plan"]["edges"].append({"from": "A", "to": "B", "kind": "code", "on": "green", "reason": "x"})
+            r["nodes"]["B"] = {**tempo_campaign.new_node(), "status": "DONE", "task": "T-2", "task_dir": str(b), "linked": True, "branch": "b2"}
+            for i, n, read in (("A", 1, low), ("B", 2, top)):
+                r["nodes"][i].update(prs=[{"url": URL.format(n), "state": "OPEN", "ci": "green", **read}], prs_at=1)
+        tempo_state.change_record("campaign", rec["id"], change)
+
+    def listed(self):
+        with mock.patch("tempo_base.holds", return_value=True), \
+                mock.patch.object(tempo_dash, "live", lambda targets, ttl=0: self.live(targets)):
+            return [(i["kind"], i["pr"][-1]) for i in tempo_dash.waiting()["items"]]
+
+    def test_an_ended_campaign_hides_no_open_pr_and_keeps_no_old_verdict(self):
+        clash = {**GREEN, "mergeable": "CONFLICTING"}
+        for low, top, looks, want in (
+                ({}, {}, (GREEN, GREEN), [("merge", "2")]),
+                ({}, {}, (GREEN, clash), [("merge", "1"), ("blocked-pr", "2")]),
+                ({}, {}, (clash, GREEN), [("blocked-pr", "1")]),  # a merge of the upper one would be refused
+                ({}, {}, (GREEN, {**GREEN, "state": "CLOSED"}), [("merge", "1")]),
+                ({}, {"merge": "conflicts"}, (GREEN, GREEN), [("merge", "2")]),  # rebased since the end
+                ({"ci": "?"}, {"ci": "?"}, (GREEN, GREEN), [("merge", "2")])):  # its last look failed
+            with self.subTest(top=top, looks=looks):
+                self.ended(low, top)
+                self.looks = {URL.format(1): looks[0], URL.format(2): looks[1]}
+                self.assertEqual(sorted(self.listed(), key=lambda x: x[1]), want)
+
+    def test_an_ended_campaigns_new_conflict_has_an_answer_that_is_taken(self):
+        self.ended({}, {})
+        self.looks = {URL.format(1): GREEN, URL.format(2): {**GREEN, "mergeable": "CONFLICTING"}}
+        with mock.patch("tempo_base.holds", return_value=True):
+            text = "\n".join(self.lines())
+        self.assertIn("/tempo:feature --onto T-2 <what to do>", text)  # retry --rebuild goes by the campaign's own look
+
+    def test_a_stack_out_of_line_offers_no_merge_from_a_pr_above_it(self):
+        self.done("T-1", 1, pr=URL.format(1), task_branch="b1")
+        for n in (2, 3):
+            self.done(f"T-{n}", n, pr=URL.format(n), task_branch=f"b{n}", linked=True,
+                      below=[{"branch": f"b{n - 1}", "head": "x", "url": URL.format(n - 1)}])
+        self.looks = {URL.format(n): GREEN for n in (1, 2, 3)}
+        with mock.patch("tempo_base.holds", side_effect=lambda repo, st, branch: branch != "b1"):
+            [line] = self.lines()
+        self.assertIn("b2 (PR " + URL.format(2) + ") lacks the last change", line)
+
+    def test_a_pr_left_on_the_branch_of_a_merged_one_is_not_offered(self):
+        self.done("T-2", 2, below=[{"branch": "b1", "head": "x", "url": URL.format(1)}])
+        self.looks = {URL.format(1): {**GREEN, "state": "MERGED"}, URL.format(2): {**GREEN, "baseRefName": "b1"}}
+        self.assertIn("its base is still b1", self.lines()[0])
+        self.assertIn("/tempo:feature --onto T-2 move the PR onto its new base", self.lines()[0])
+        self.looks[URL.format(2)]["baseRefName"] = "main"
+        self.assertIn("waits on your merge", self.lines()[0])
+
     def test_a_second_cap_is_alerted_again(self):
         d = self.done("T-1", 1)
         self.looks = {URL.format(1): {**GREEN, "state": "MERGED"}}
@@ -155,6 +236,16 @@ class Asks(unittest.TestCase):
         [_, line] = self.lines()
         self.assertTrue(line.startswith("SESSION: "), line)
         self.assertIn("/tempo:campaign retry camp-1 A --rebuild", line)
+        def chain(r):  # another node builds on it: a rebuild would cut that one off
+            r["plan"]["nodes"].append({**r["plan"]["nodes"][0], "id": "B", "key": "T-2"})
+            r["plan"]["edges"].append({"from": "A", "to": "B", "kind": "code", "on": "green", "reason": "x"})
+            r["nodes"]["B"] = {**tempo_campaign.new_node(), "status": "DONE", "prs": [{"url": URL.format(2), "state": "OPEN", "ci": "green"}]}
+        tempo_state.change_record("campaign", "camp-1", chain)
+        [line] = [x for x in self.lines() if URL.format(1) in x]
+        self.assertTrue(line.startswith("WAITS: "), line)
+        self.assertIn("answer: /tempo:feature --onto T-1 bring the PR up to date", line)
+        self.assertNotIn("--rebuild", line)
+        tempo_state.change_record("campaign", "camp-1", lambda r: r["nodes"]["B"].update(status="SKIPPED"))
         tempo_state.forget_record("watcher", "campaign:camp-1")
         self.assertTrue(self.lines()[0].startswith("WAITS: "))  # nobody watches: it is the person's again
 
@@ -190,6 +281,20 @@ class Asks(unittest.TestCase):
         self.run_asks(*again)  # asked anew: told anew
         self.due(60)
         self.assertEqual(len(self.sent), 2, self.sent)
+
+    def test_a_question_about_a_pr_hides_no_merge(self):
+        self.done("T-1", 1)
+        self.looks = {URL.format(1): GREEN}
+        self.run_asks("add", "--kind", "scope", "--text", "Split it?", "--pr", URL.format(1), "--repo", str(self.root))
+        self.assertIn("waits on your merge", "\n".join(self.lines()))
+
+    def test_a_question_at_the_checks_stays_when_its_pr_is_over(self):
+        self.done("T-1", 1, stage="CI-WAIT", status="WAITING-ON-JORGE", waiting="esc-1.md", wait_seq=1)
+        for state, words in (("CLOSED", "answer: /tempo:resume T-1 <answer>"), ("MERGED", "(its PR merged: resume the task to finish it)")):
+            self.looks = {URL.format(1): {**GREEN, "state": state}}
+            [line] = self.lines()
+            self.assertIn(words, line)
+        self.assertIn("answer: /tempo:resume T-1 its PR merged", line)
 
     def test_a_question_about_a_pr_closes_when_it_merged(self):
         self.run_asks("add", "--kind", "merge", "--text", "Merge it?", "--pr", URL.format(5), "--repo", str(self.root))
@@ -289,20 +394,115 @@ class Asks(unittest.TestCase):
         self.assertNotIn("blocked", self.sent[-1])
 
     def test_whose_question_it_is(self):
-        def esc(n, kind, recommend="Take (a).", context="", header="Raised by: architect"):
+        def esc(n, kind, recommend="(a), because it is smaller. Reply \"yes\" to accept.", context="", header="Raised by: architect", critical="", a="keep it", ask="Which?"):
+            for old in self.tmp.glob("esc-*.md"):
+                if int(old.stem[4:]) >= n:
+                    old.unlink()
             p = self.tmp / f"esc-{n}.md"
-            p.write_text(f"# Escalation\n{header}\n\n## 1 Question\nWhich?\n\n## 2 Kind\n{kind}\n\n## 3 Context\n{context}\n\n"
-                         f"## 4 Options\n(a) (b)\n\n## 5 Recommendation\n{recommend}\n")
+            p.write_text(f"# Escalation\n{header}\n\n## 1 Question\n{ask}\n\n## 2 Kind\n{kind}\n{critical and 'Critical: ' + critical}\n\n"
+                         f"## 3 Context\n{context}\n\n## 4 Options\n- (a) {a}\n- (b) leave it\n\n## 5 Recommendation\n{recommend}\n")
             return str(p)
-        self.assertEqual(tempo_asks.audience(esc(1, "BEHAVIOUR-CHANGE")), "session")
-        self.assertEqual(tempo_asks.audience(esc(1, "BEHAVIOUR-CHANGE"), refused="no"), "person")
-        self.assertEqual(tempo_asks.audience(esc(2, "BEHAVIOUR-CHANGE")), "person")  # the second of its kind
-        self.assertEqual(tempo_asks.audience(esc(3, "COSTLY")), "person")
-        self.assertEqual(tempo_asks.audience(esc(4, "CI-STUCK", recommend="NIL")), "person")
-        self.assertEqual(tempo_asks.audience(esc(5, "FIX-CHAIN", context="a DATA risk stays")), "person")
-        self.assertEqual(tempo_asks.audience(esc(6, "LOOP-LIMIT", header="Raised by: QA")), "person")
-        self.assertEqual(tempo_asks.audience(esc(7, "OUT-OF-ORDER-DECISION")), "session")
+
+        def code(*a, refused=None, **kw):
+            return (tempo_asks.critical(esc(*a, **kw), refused) or (None,))[0]
+        for kind in ("BEHAVIOUR-CHANGE", "OUT-OF-ORDER-DECISION", "CI-STUCK", "COSTLY", "HARD-TO-UNDO", "ASK", "AUDIT", "REPRO-TEST", "CHILD-STOPPED"):
+            self.assertEqual((code(1, kind), code(1, kind, critical="NO"), code(1, kind, critical="DATA")),
+                             ("NO-RECOMMENDATION", None, "DATA"), kind)
+        self.assertEqual(code(1, "AUDIT", critical="NO", a="accept the branch as it is"), "HIGH")
+        self.assertEqual(code(1, "BEHAVIOUR-CHANGE", refused="no"), "NO-RECOMMENDATION")
+        self.assertEqual(code(1, "CI-STUCK", recommend="NIL"), "NO-RECOMMENDATION")
+        self.assertEqual((code(1, "GATE-PR"), code(1, "MISSING-SOURCE"), code(1, "NO-REPRO")), ("HIGH", "SOURCE", "SOURCE"))
+        for mark in ("DATA: rows", "data", "`DATA`", "**DATA**"):
+            self.assertEqual(code(1, "BEHAVIOUR-CHANGE", critical=mark), "DATA", mark)
+        for mark in ("no", "**NO**", "", "maybe", "NO | DATA"):  # what cannot be read is a person's
+            self.assertEqual(code(1, "BEHAVIOUR-CHANGE", critical=mark or "(none)"), None if "no" in mark.lower() and "|" not in mark else "NO-RECOMMENDATION", mark)
+        # a recommendation that names no option is none, however it says so; one that names it in any way is judged
+        for said in ("None", "- NIL \u2014 nothing favours one", "No recommendation: both are equal.", "No recommendation: (a) and (b) are equal.", "I cannot recommend one", "Ask."):
+            self.assertEqual(code(1, "ASK", critical="NO", recommend=said), "NO-RECOMMENDATION", said)
+        for said in ("(a)", "Option a, because it is simpler", "**a**, because", "a because it is simpler", "a - it is simpler", "Take (a).", "(b) is slower, so (a)"):
+            self.assertEqual(code(1, "ASK", critical="NO", recommend=said, a="Delete every old row"), "DATA", said)
+        self.assertIsNone(code(2, "FIX-CHAIN", critical="NO", a="re-spec the area", context="F-2 MEDIUM, no HIGH finding is open"))
+        # an open HIGH finding: only another round or a re-spec goes without a person
+        for a, want in (("one extension round", None), ("re-spec that area", None), ("Go on with F-1 left open and listed in the PR", "HIGH"),
+                        ("Stop fixing, continue to QA with F-1 noted", "HIGH"), ("Go on to QA and open pull request with F-1 listed", "HIGH")):
+            self.assertEqual(code(1, "LOOP-LIMIT", critical="NO", a=a, context="F-1 HIGH: token leak; round 3 failed"), want, a)
+        # the reason for another round may name what is wrong now
+        self.assertIsNone(code(1, "LOOP-LIMIT", critical="NO", a="one extension round", context="F-1 HIGH: token leak",
+                               recommend="(a), because F-1 leaves AC-1 unmet and a HIGH finding must not ship."))
+        self.assertEqual(code(1, "LOOP-LIMIT", critical="NO", a="one extension round", context="F-1 HIGH: token leak", recommend="(a), and leave F-1 open."), "HIGH")
+        for kind in ("CI-STUCK", "AUDIT", "REPRO-TEST"):
+            esc(1, kind)
+            self.assertEqual(code(2, kind, critical="NO"), "NO-RECOMMENDATION", kind)  # its recommendation was taken once
+        self.assertIsNone(code(1, "AUDIT", critical="NO", a="go back: QA runs again on the head", recommend="(a), then the audit continues."))
+        # what the recommended choice does, whatever the file claims
+        for want, a in (("DATA", "delete the old rows"), ("DATA", "migrate the production database"), ("SECRETS", "ask for the API key"),
+                        ("ACCESS", "open the export without a login"), ("SCOPE", "drop AC-3"), ("HIGH", "ship F-1 (HIGH) as a known risk"),
+                        ("SOURCE", "use a stand-in icon"), (None, "add a column; no row is lost"), (None, "remove the unused helper"),
+                        ("DATA", "delete customers without orders"), ("DATA", "convert the stored values in place"), ("ACCESS", "disable RLS on the invoices table"),
+                        ("ACCESS", "allow every origin"), ("SECRETS", "upgrade the subscription to Pro"), ("SCOPE", "deploy the function"),
+                        ("SCOPE", "leave AC-4 for a follow-up"),
+                        (None, "remove the old button from the table toolbar"), (None, "show the login error under the password field"),
+                        (None, "add a migration with an index on the orders table"), (None, "drop unsaved form data, as today"),
+                        (None, "open the access log in a new tab")):
+            self.assertEqual(code(1, "HARD-TO-UNDO", critical="NO", a=a), want, a)
+        self.assertEqual(code(1, "FIX-CHAIN", context="a DATA risk stays", critical="NO"), "DATA")
+        spec = self.tmp / "spec.md"
+        for want, line in (  # no COSTLY marker on any of them
+                ("DATA", "What about the old invoices? Options: (a) delete all old customer rows (b) keep them. Recommended: a, because it is simplest."),
+                ("ACCESS", "Who reads? Options: (a) anyone without login can read all invoices (b) admins. Recommended: (a)."),
+                ("SCOPE", "Which repos? Options: (a) drop the web repo from scope (b) both. **Recommended:** a."),
+                ("DATA", "Which?\n  - (a) delete every old row\n  - (b) keep\n  Recommended: option a"),
+                ("DATA", "Which? Options: (a) x (b) y. Recommended: a. Critical: NO\n2. D-2: Which? Options: (a) delete all rows (b) keep. Recommended: a"),
+                ("NO-RECOMMENDATION", "Which? Options: (a) x (b) y."), ("NO-RECOMMENDATION", "Which? Options: (a) x (b) y. Recommended: none."),
+                ("NO-RECOMMENDATION", "Which? Options: (a) x (b) y. **Recommended:** NIL"),
+                (None, "Which? Options: (a) delete all old rows (b) keep them. Recommended: b, because a reader may remain.")):
+            spec.write_text(f"# Spec\n\n## 1 Assumptions and open decisions\n- D-1: {line} Critical: NO\n")
+            self.assertEqual((tempo_asks.critical(spec) or (None,))[0], want, line)
+        # its mark decides: one with a code, with none, or one that cannot be read is the person's; so is a NO that the option contradicts
+        for want, line in (
+                (None, "Which? Options: (a) x (b) y. Recommended: a. Critical: NO."), (None, "Which? Options: (a) x (b) y. Recommended: a. Critical: NO. COSTLY: CONTRACT: w"),
+                (None, "Which rows show when a filter is reset? Options: (a) all rows (b) none. Recommended: a. Critical: NO"),
+                ("ACCESS", "Which? Options: (a) x (b) y. Recommended: a. Critical: ACCESS."), ("NO-RECOMMENDATION", "Which? Options: (a) x (b) y. Recommended: a."),
+                ("NO-RECOMMENDATION", "Which? Options: (a) x (b) y. Recommended: a. Critical: maybe"),
+                ("NO-RECOMMENDATION", "Which? Options: (a) x (b) y. Recommended: a. Critical: NO | DATA"),
+                ("DATA", "Delete the old rows? Options: (a) yes (b) no. Recommended: a. Critical: NO"),
+                ("DATA", "Invoices with no customer? Options: (a) delete them (b) keep. Recommended: a. Critical: NO"),
+                ("ACCESS", "Who can export? Options: (a) everyone (b) admins. Recommended: a. Critical: NO"),
+                ("DATA", "Idle for a year? Options: (a) remove inactive users (b) hide them. Recommended: a. Critical: NO"),
+                # a reason that says what the options not taken would do
+                (None, "A file it cannot read? Options: (a) raise and leave it (b) skip the lines (c) return {}. Recommended: a, because with (b) or (c) "
+                       "the next save overwrites the file without the data. Critical: NO"),
+                ("DATA", "Old file? Options: (a) convert (b) keep. Recommended: a, because with (b) it is slow, and the old rows are deleted. Critical: NO"),
+                ("DATA", "Old file? Options: (a) delete the old rows (b) keep. Recommended: a, because with (b) the table grows. Critical: NO"),
+                (None, "Unused control? Options: (a) remove the users filter (b) keep it. Recommended: a. Critical: NO"),
+                ("SCOPE", "Old branch? Options: (a) delete the remote branch (b) leave it. Recommended: a. Critical: NO")):
+            spec.write_text(f"# Spec\n\n## 1 Assumptions and open decisions\n- D-1: {line}\n")
+            self.assertEqual((tempo_asks.critical(spec) or (None,))[0], want, line)
+        # only the recommended option goes without a person
+        spec.write_text("# Spec\n\n## 1 Assumptions and open decisions\n- D-1: Which name? Options: (a) total (b) sum. Recommended: a. Critical: NO.\n"
+                        "- D-2: Which side? Options: (a) left (b) right. Recommended: b. Critical: NO.\n")
+        kept = esc(1, "ASK", critical="NO", a="keep them")
+        Path(kept).write_text(Path(kept).read_text().replace("leave it", "delete all old rows"))
+        for file, words, question, fits in (
+                (kept, "(a) keep them", "", True), (kept, "yes", "", True), (kept, "(b) delete all old rows", "", False), (kept, "option b", "", False),
+                (kept, "delete all old rows", "", False), (spec, "(a)", "D-1: Which name?", True), (spec, "(a)", "Which side?", False),
+                (spec, "(a)", "", False), (spec, "D-1: a, D-2: b", "", True), (spec, "D-1: a, D-2: a", "", False), (spec, "as recommended", "", True)):
+            self.assertEqual(tempo_asks.not_recommended(file, words, question) is None, fits, (words, question))
+        gate = esc(1, "GATE-SPEC", critical="NO", a="approve")  # the options of the esc file are not those of D-2
+        for words, question, fits in (("(b)", "D-2: Which side?", True), ("(b)", "", False), ("(a), D-2: a", "", False), ("(a), D-2: b", "", True)):
+            self.assertEqual(tempo_asks.not_recommended(gate, words, question) is None, fits, (words, question))
+        # one escalation with several questions: each is read and held to its own recommendation
+        several = Path(esc(1, "COSTLY", critical="NO", recommend="D-1: a, because it is shorter.\nD-2: b, because D-1 needs it."))
+        several.write_text(several.read_text().replace("- (a) keep it\n- (b) leave it", "- D-1: Which name?\n  - (a) total\n  - (b) sum\n- D-2: Which side?\n  - (a) left\n  - (b) right"))
+        self.assertIsNone(tempo_asks.critical(several))
+        for words, question, fits in (("D-1: a, D-2: b", "", True), ("D-1: b, D-2: a", "", False), ("yes", "", True), ("(b)", "D-2: Which side?", True), ("(b)", "D-1: Which name?", False)):
+            self.assertEqual(tempo_asks.not_recommended(several, words, question) is None, fits, (words, question))
+        several.write_text(several.read_text().replace("D-2: b, because D-1 needs it.", "D-2: NIL"))
+        self.assertEqual((tempo_asks.critical(several) or (None,))[0], "NO-RECOMMENDATION")
+        (self.tmp / "plan.md").write_text("# Plan\n\n## 7 Open decisions\n- D-1: Which name? Options: (a) x (b) y. Recommended: a. Critical: NO.\n")
         self.assertEqual(tempo_asks.audience(str(self.tmp / "plan.md")), "session")
+        (self.tmp / "plan.md").write_text("# Plan\n\n## 7 Open decisions\n- D-1: Which name? Recommended: NIL\n")
+        self.assertEqual(tempo_asks.audience(str(self.tmp / "plan.md")), "person")
         self.assertEqual(tempo_asks.audience(str(self.tmp / "esc-9.md")), "person")  # it cannot be read
 
     def test_an_export_loads_again_after_the_person_wrote_and_more_was_asked(self):
@@ -353,6 +553,149 @@ class Asks(unittest.TestCase):
     def test_the_session_is_told_what_it_asked(self):
         self.run_asks("add", "--kind", "scope", "--text", "Leave B out?", "--repo", str(self.root))
         self.assertIn("you asked A-1: Leave B out?", self.prompt("yes")[1])
+
+    # ---------- permission prompts ----------
+
+    def session(self, waiting=None, sid="p-1"):
+        return {sid: {"sessionId": sid, "name": "demo", "status": "waiting" if waiting else "busy", **({"waitingFor": waiting} if waiting else {})}}
+
+    def transcript(self, *ended, calls=(("c-1", "Bash", {"command": "npm test --token=abc123def"}),), file="t.jsonl"):
+        lines = [{"type": "assistant", "message": {"id": "m-1", "content": [{"type": "tool_use", "id": i, "name": n, "input": g}]}} for i, n, g in calls]
+        lines += [{"type": "user", "message": {"content": [{"type": "tool_result", "tool_use_id": i}]}} for i in ended]
+        path = self.tmp / file
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text("".join(json.dumps(x) + "\n" for x in lines), encoding="utf-8")
+        return path
+
+    @staticmethod
+    def look(looks):
+        now = looks.pop(0) if len(looks) > 1 else looks[0]
+        return now() if callable(now) else now
+
+    def notified(self, *looks, cwd=None, **data):
+        """Run the notification hook on a clock of its own: `looks` is what Claude Code says at each look, the last one from
+        then on. Returns the seconds it took."""
+        now, looks = [time.time()], list(looks)
+        start = now[0]
+        clock = mock.Mock(time=lambda: now[0], sleep=lambda s: now.__setitem__(0, now[0] + s))
+        payload = {"session_id": "p-1", "cwd": str(cwd or self.root), "transcript_path": str(self.tmp / "t.jsonl"), "hook_event_name": "Notification",
+                   "message": "Claude needs your permission", "notification_type": "permission_prompt", **data}
+        out = io.StringIO()
+        with mock.patch.object(ask_prompt, "time", clock), mock.patch.object(sys, "stdin", io.StringIO(json.dumps(payload))), \
+                mock.patch.object(tempo_asks, "claude_sessions", lambda *a: self.look(looks)), \
+                contextlib.redirect_stdout(out):
+            ask_prompt.main()
+        self.assertEqual(out.getvalue(), "")  # it says and decides nothing
+        return now[0] - start
+
+    def test_a_prompt_open_for_two_minutes_is_listed_alerted_once_and_gone_when_answered(self):
+        (self.root / ".tempo").mkdir()
+        tempo_state.person_here()  # a store is there
+        self.transcript()
+        shown = self.session("permission prompt")
+        self.assertAlmostEqual(self.notified(shown), 114, delta=1)  # with the 6 s before the notification
+        self.notified(shown)  # another prompt of the same answer: the session shows one at a time
+        with mock.patch.object(tempo_asks, "claude_sessions", lambda *a: shown):
+            [line] = self.lines()
+            self.assertIn("WAITS: A-1 root session demo", line)
+            self.assertIn("a permission prompt is open: Bash: npm test --token=<redacted>  answer: allow or refuse it in that session", line)
+            self.due()
+            self.due(60)
+            self.assertEqual(len(self.sent), 1)
+        for gone in (self.session(), {}):  # allowed, its command still runs; or the session is gone
+            with mock.patch.object(tempo_asks, "claude_sessions", lambda *a: gone):
+                self.assertEqual(tempo_asks.rows(), [])
+                self.assertIn("nothing waits on you", self.lines()[0])
+        self.assertEqual(tempo_state.asks(), [])
+        self.due(3600)
+        self.assertEqual(len(self.sent), 1)
+
+    def test_a_session_that_ended_before_the_first_look_is_never_listed(self):
+        (self.root / ".tempo").mkdir()
+        tempo_state.person_here()
+        self.transcript()
+        self.assertLess(self.notified({}), 15)
+        self.assertEqual(tempo_state.asks(closed=True), [])
+
+    def test_the_next_prompt_of_one_answer_has_two_minutes_of_its_own(self):
+        (self.root / ".tempo").mkdir()
+        tempo_state.person_here()
+        two = [(c, "Bash", {"command": f"touch {c}"}) for c in ("a", "b")]
+        shown = self.session("permission prompt")
+        self.transcript(calls=two)
+
+        def answered():  # the first one, and the session still waits
+            self.transcript("a", calls=two)
+            return shown
+        self.assertAlmostEqual(self.notified(*[shown] * 5, answered, shown), 60 + 120, delta=1)
+        [a] = tempo_state.asks()
+        self.assertEqual(a["item"]["what"], "a permission prompt is open: Bash: touch b")
+
+    def test_a_subagents_prompt_names_its_call_and_its_next_one_replaces_it(self):
+        (self.root / ".tempo").mkdir()
+        tempo_state.person_here()
+        shown = self.session("permission prompt")
+        self.transcript(calls=[("g", "Agent", {"description": "look"})])
+        now = time.time()
+
+        def add(since):
+            with mock.patch.object(tempo_asks, "claude_sessions", lambda *a: shown):
+                wrote = tempo_asks.add_prompt(tempo_asks.prompt_item("p-1", str(self.tmp / "t.jsonl"), str(self.root), since))
+            [a] = tempo_state.asks()
+            return wrote, a["item"]["what"].partition(": ")[2], a["item"]["since"]
+        self.assertEqual(add(now - 900), (True, "Agent: look", now - 900))  # its own transcript cannot be read
+        log = "t/subagents/agent-1.jsonl"
+        self.transcript(calls=[("s-1", "Bash", {"command": "one"})], file=log)
+        self.assertEqual(add(now - 600), (True, "Bash: one", now - 600))
+        self.assertEqual(add(now - 500), (False, "Bash: one", now - 600))  # still the same call
+        self.transcript("s-1", calls=[("s-1", "Bash", {"command": "one"}), ("s-2", "Bash", {"command": "two"})], file=log)
+        self.assertEqual(add(now - 120), (True, "Bash: two", now - 120))
+
+    def test_a_prompt_is_listed_when_the_result_of_the_listed_one_is_far_back_in_the_transcript(self):
+        (self.root / ".tempo").mkdir()
+        tempo_state.person_here()
+        shown = self.session("permission prompt")
+        self.transcript()
+        self.notified(shown)
+        first = self.transcript("c-1").read_text(encoding="utf-8")  # answered, and nobody looked at the list since
+        path = self.transcript(calls=[("c-2", "Bash", {"command": "two"})])
+        path.write_text(first + " " * tempo_asks.TAIL + "\n" + path.read_text(encoding="utf-8").replace("m-1", "m-2"), encoding="utf-8")
+        with mock.patch.object(tempo_asks, "claude_sessions", lambda *a: shown):
+            self.assertTrue(tempo_asks.add_prompt(tempo_asks.prompt_item("p-1", str(path), str(self.root), time.time() + 60)))
+        [a] = tempo_state.asks()
+        self.assertEqual(a["item"]["what"], "a permission prompt is open: Bash: two")
+
+    def test_a_prompt_that_is_answered_or_not_tempos_is_never_written(self):
+        shown = self.session("permission prompt")
+        self.transcript()
+        tempo_state.person_here()
+        self.assertEqual(self.notified(shown), 0)  # no .tempo here
+        (self.root / ".tempo").mkdir()
+        self.assertLess(self.notified(shown, self.session(), shown), 25)
+        self.assertEqual(self.notified(shown, notification_type="idle_prompt"), 0)
+        for name, value in (("TEMPO_FLEET", "K"), ("CLAUDE_CODE_ENTRYPOINT", "sdk-cli")):
+            with mock.patch.dict(os.environ, {name: value}):
+                self.assertEqual(self.notified(shown), 0)
+        self.assertEqual(tempo_state.asks(closed=True), [])
+
+    def test_without_claude_codes_answer_the_transcript_tells(self):
+        (self.root / ".tempo").mkdir()
+        tempo_state.person_here()
+        self.notified(None)  # neither says that a prompt is open
+        self.assertEqual(tempo_state.asks(), [])
+        self.transcript()
+        self.notified(None)
+        with mock.patch.object(tempo_asks, "claude_sessions", lambda *a: None):
+            self.assertIn("A-1 root session", self.lines()[0])
+            self.transcript("c-1")
+            self.assertIn("nothing waits on you", self.lines()[0])
+
+    def test_the_prompt_hook_runs_in_the_background_and_on_no_other_event(self):
+        hooks = json.loads((PLUGIN / "hooks" / "hooks.json").read_text(encoding="utf-8"))["hooks"]
+        found = {event: h for event, entries in hooks.items() for e in entries for h in e["hooks"] if "ask_prompt.py" in h["command"]}
+        self.assertEqual(list(found), ["Notification"])
+        self.assertIs(found["Notification"]["async"], True)
+        self.assertEqual([e["matcher"] for e in hooks["Notification"]], ["permission_prompt"])
 
 
 if __name__ == "__main__":

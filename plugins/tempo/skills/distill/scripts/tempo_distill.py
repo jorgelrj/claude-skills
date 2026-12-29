@@ -9,6 +9,7 @@ Usage: tempo_distill.py <command> --repo R [args]
   list     [--abandoned-after D] [--json]
                                          every task folder under R/.tempo:
                                          ELIGIBLE <id> <reason> | SOURCES: <files to read for rules>
+                                           | SAVED: <git-ignored files, an edited .env say, whose only copy is here>
                                            | CORRECTIONS: <what reviewers, CI and QA sent back: findings-ext-*,
                                              findings-ci-*, ci/round-*, ci/reviews.md, qa-r*/qa-joint-r* that FAIL>
                                            | LEARNED: <one lesson>  (<report it came from>), one per line, from
@@ -24,11 +25,13 @@ Usage: tempo_distill.py <command> --repo R [args]
                                          record stay, the others go on) for a DROPPED task whose fleet worker
                                          is still not ended after `tempo_fleet.py status <K> --json` settled it;
                                          deletes the folders, or moves them to .tempo/archive/<id> with an
-                                         .archived stamp; an archived task keeps its state and events in the
+                                         .archived stamp. --delete too moves a folder with SAVED files there:
+                                         ARCHIVED ... (not deleted: ...). An archived task keeps its state and events in the
                                          store, a deleted one leaves the task list. Clears the DUE mark, so
                                          `due` can suggest distill again
   archive  --days N [--delete NAME ...]  OLD <name> <age>d for each folder under .tempo/archive/ archived N
-                                         or more days ago, then TOTAL: <n> archived, <n> older than N days.
+                                         or more days ago, with ` SAVED: <files>` when it holds the only copy
+                                         of some, then TOTAL: <n> archived, <n> older than N days.
                                          N 0 prints ARCHIVE: PRUNING-OFF. --delete removes the named folders,
                                          and refuses the whole call when one is not OLD
   due      --threshold N [--mark]        DISTILL: DUE <n> finished sessions (exit 0) once ELIGIBLE reaches N,
@@ -46,7 +49,8 @@ Usage: tempo_distill.py <command> --repo R [args]
 
 Eligibility. A session is ELIGIBLE only when all of these hold:
   - its stage or status is DONE (a FAILED or ABORTED task never shipped and can be resumed);
-  - it has a PR and gh says MERGED; or it has no PR and is a child (a slice ships with its parent's PR),
+  - it has a PR, gh says MERGED and tempo_land.py finished what follows the merge (its ticket, staged docs and
+    branches; a merge an older TEMPO recorded counts as finished); or it has no PR and is a child (a slice ships with its parent's PR),
     a parent whose every child folder is eligible, or PLAN-ONLY (a plan delivered). An open PR,
     a PR closed without merge, and any other DONE task with no PR are KEPT;
   - git lists no linked worktree named after it (<id> or <id>-...);
@@ -74,6 +78,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "orchestrator" / "s
 if __name__ == "__main__":  # on a fixed Python, before anything else
     import tempo_python  # noqa: E402
     tempo_python.switch(required=not tempo_python.helps())
+import tempo_branches  # noqa: E402
 import tempo_state  # noqa: E402
 
 MAX_RULE = 200
@@ -200,6 +205,28 @@ def idle_days(d):
     return int((time.time() - newest_write(d)) // DAY)
 
 
+def landed(s):
+    """Whether tempo_land.py finished what follows the merge. A workspace child lands with its parent. A merge that an older
+    TEMPO recorded has no landing record and counts as finished."""
+    if s.get("flow") in ("QA", "INV"):  # it only looked at the PR
+        return True
+    p = Path(s["parent"]) if s.get("parent") else None
+    try:
+        up = load(p) if p and p.is_dir() else None
+    except tempo_state.StoreError:
+        return False
+    if up and up.get("status") != "DROPPED" and (up.get("landing") or {}).get("done"):
+        return True
+    here = s.get("landing")
+    return bool(here.get("done")) if here else all(e.get("state") in ("MERGED", "CLOSED") for e in s.get("prs") or [])
+
+
+def saved(d):
+    """The git-ignored files that `tempo_branches.py finish` copied out of the task's worktrees: the only copies."""
+    root = Path(d) / tempo_branches.SAVED
+    return sorted(p.relative_to(d).as_posix() for p in root.rglob("*") if not p.is_dir() or p.is_symlink())
+
+
 def own_verdict(repo, d, s, worktrees, abandon_days=0, depth=0):
     """(verdict, reason) from the task's own state, before parent and child links.
     verdict is ELIGIBLE, ABANDONED or KEPT."""
@@ -233,6 +260,8 @@ def own_verdict(repo, d, s, worktrees, abandon_days=0, depth=0):
                 left = [f for f in (s.get("followups") or []) if f.get("status") == "OPEN"]
                 if left:
                     return "KEPT", f"follow-up still open: {left[0].get('id')}: {left[0].get('text')}"
+                if not landed(s):
+                    return "KEPT", "PR merged, but not landed yet (its ticket, local docs or branches): run /tempo:cleanup"
                 return "ELIGIBLE", "done, PR merged"
             if state != "CLOSED":
                 return "KEPT", f"PR still {state or 'unknown'}: {pr}"
@@ -384,6 +413,7 @@ def cmd_list(repo, abandon_days, as_json):
             print(f"NOT IMPORTED: {e}", file=sys.stderr)
         print(json.dumps([{"id": i, "verdict": v, "eligible": v == "ELIGIBLE", "reason": why,
                            "sources": sources(d) if v != "KEPT" else [],
+                           "saved": saved(d) if v != "KEPT" else [],
                            "corrections": corrections(d) if v != "KEPT" else [],
                            "learned": [{"text": t, "file": f} for t, f in learned(d)] if v != "KEPT" else []}
                           for i, d, v, why in rows], indent=2))
@@ -394,6 +424,8 @@ def cmd_list(repo, abandon_days, as_json):
                 print(f"{v} {i} {why}")
                 if v != "KEPT":
                     print(f"  SOURCES: {' '.join(str(d / f) for f in sources(d)) or 'NIL'}")
+                    if saved(d):
+                        print(f"  SAVED: {' '.join(str(d / f) for f in saved(d))}")
                     fixes = corrections(d)
                     if fixes:
                         print(f"  CORRECTIONS: {' '.join(str(d / f) for f in fixes)}")
@@ -444,7 +476,7 @@ def fleet_block(d, s):
 
 
 def cmd_apply(repo, tasks, abandoned, abandon_days, archive):
-    if archive:  # before anything is listed, archived or moved
+    if archive or any(saved(tempo(repo) / t) for t in tasks if "/" not in t):  # before anything is listed, archived or moved
         tempo_state.require_import("tasks", "fleet")
     if abandoned and (abandon_days <= 0 or not archive):
         print("REFUSED: --abandoned needs --abandoned-after D above 0 (distill.abandoned_after_days) and --archive:"
@@ -471,7 +503,8 @@ def cmd_apply(repo, tasks, abandoned, abandon_days, archive):
     failed = False
     for t in dict.fromkeys(tasks + abandoned):
         d = rows[t][0]
-        if archive:
+        only = saved(d)
+        if archive or only:
             st = load(d) or {}
             if st.get("status") == "DROPPED":
                 why = fleet_block(d, st)
@@ -484,7 +517,7 @@ def cmd_apply(repo, tasks, abandoned, abandon_days, archive):
             except (OSError, shutil.Error):
                 failed = True  # archive_folder printed the FAILED line
                 continue
-            print(f"ARCHIVED {t} -> {dest}")
+            print(f"ARCHIVED {t} -> {dest}" + (f" (not deleted: it holds the only copy of {', '.join(only)})" if only and not archive else ""))
         else:
             shutil.rmtree(d)
             tempo_state.prune(d)  # so that no scan reports it as gone
@@ -560,7 +593,8 @@ def cmd_archive(repo, days, delete):
             print(f"DELETED archive/{n}")
         return 0
     for n, a in old:
-        print(f"OLD {n} {a}d")
+        only = saved(tempo(repo) / "archive" / n)
+        print(f"OLD {n} {a}d" + (f" SAVED: {' '.join(only)}" if only else ""))
     for e in skipped.values():
         print(f"NOT IMPORTED: {e}")
     print(f"TOTAL: {total} archived, {len(old)} older than {days} days")

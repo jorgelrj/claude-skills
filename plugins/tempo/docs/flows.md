@@ -83,7 +83,7 @@ Every stop comes with a recommended answer, so "yes" is always enough. A stop is
 | CHILD-STOPPED | a repo of a workspace task cannot go on | fix and resume it, drop it, or abort |
 | REPRO-TEST | the reproduction test changed in a way the guard cannot judge (the guard compares the reproduction test's own source, a test source hash, and falls back to the file blob for a non-Python test or a test it cannot find) | accept its current content, or treat the change as a finding |
 | COSTLY | a decision whose wrong reading costs data, access or a cross-repo contract ([below](#costly-decisions)); in L and M lanes it rides on GATE-SPEC, in a workspace task on GATE-PLAN | pick the reading, or resume with no words to take the recommendations |
-| AUDIT | the read-only audit before the PR opens or a push found the run off its rules, including a review lens the task owed that never ran (check 6); or QA is due, a lens is missing and the review limit is reached | let TEMPO go back (for a missing lens, a full review round), or accept the branch as it is for that head (on autopilot TEMPO accepts it itself when the only files no review saw are ADDS-ONLY or BOOKKEEPING conflict resolutions, and lists that decision in the PR) |
+| AUDIT | the read-only audit before the PR opens or a push found the run off its rules, including a review lens the task owed that never ran (check 6); or QA is due, a lens is missing and the review limit is reached | let TEMPO go back (for a missing lens, a full review round), or accept the branch as it is for that head (on autopilot TEMPO accepts it itself only when the only files no review saw are ADDS-ONLY or BOOKKEEPING conflict resolutions, and lists that decision in the PR) |
 | ASK | any other stop that needs your word: a duplicate PR or branch of the same ticket, the Critical flag, a config fix | answer |
 
 TEMPO has one approver by design: you answer every gate and escalation, merge, and run distill, sweep and config. Deploys and operations after merge, design and user-facing copy have no TEMPO agent; you or the named sources own them.
@@ -94,23 +94,25 @@ Bug reporters: TEMPO cannot reach them. The investigator's questions go into the
 
 With `--auto` (or `task.autopilot: true`), TEMPO answers its own questions with its recommendation and keeps going. Each accepted stop is logged with `tempo_state.py decide` into `decisions.md`, and Ship copies the list into the PR body, so you review them at the PR.
 
-It no longer stops for: clarify questions that have a recommendation, the Spec and the workspace plan, review loop limits, the first fix chain, small config asks, and an AUDIT whose only mismatches are files no review saw that a conflict resolution changed by adding only the base's lines (ADDS-ONLY) or that are bookkeeping (BOOKKEEPING), on a head QA and the integrate passed.
+It stops only for the critical list, the same one a campaign or a fleet batch stops for after your yes:
 
-It still stops for:
+- real data lost or migrated;
+- secrets, accounts or money;
+- permissions opened;
+- a HIGH finding shipped;
+- scope added, or a ticket line dropped (a deploy, a force-push or a deleted remote branch counts);
+- a missing source. A stand-in TEMPO could pick (an older version, another brand's file) is never a recommendation;
+- a question with no recommendation, or the second stop of one kind whose first recommendation did not settle it (stuck checks, a stopped child, the audit, the bug's test, failed QA or a failed integrate). Repeated review rounds with only medium or low findings are not on the list.
 
-- a clarify question triage marks NEEDS-JORGE (the outcome is missing, or the code offers nothing to recommend), and one that would set aside a line the ticket's "done when" states because a project rule argues against it (`NEEDS-JORGE DONE-WHEN DW-n`): only you drop a ticket line;
-- NO-REPRO, BEHAVIOUR-CHANGE, OUT-OF-ORDER-DECISION and HARD-TO-UNDO;
-- a COSTLY decision, and GATE-SPEC or GATE-PLAN while the Spec or plan holds one;
-- MISSING-SOURCE, including a missing secret or test account a live check needs. A stand-in TEMPO could pick (an older version, another brand's file) is never a recommendation;
-- a second fix chain, CI-STUCK, CHILD-STOPPED, REPRO-TEST, any other AUDIT, a QA loop limit, an integrate that is red at the round limit, and any open decision with no recommended option;
-- GATE-EXPLAIN, when you asked for it;
-- GATE-PR: a HIGH known risk needs your yes before the PR opens. Merging is always yours.
+The list lives in one script. `tempo_asks.py critical` prints it, and `tempo_asks.py critical <esc-N.md>` judges one question by what its recommended choice does. Every other question takes its recommendation, a COSTLY decision and a third fix round with only MEDIUM or LOW findings included. When the script cannot tell, or the question has no `Critical:` mark it can read, the question is yours. An escalation has one such mark, and so does each open decision of a Spec or plan; a `NO` that the recommended choice plainly contradicts is not believed.
+
+It also stops for an explanation you asked for (`--explain`), and for a ticket that somebody else works on or that is merged already. Merging is always yours.
 
 `/tempo:plan --auto` still stops at the plan, and remembers autopilot for `/tempo:resume <task-id> build`. Autopilot never widens what TEMPO may do: it never merges, never pushes to the base branch, and never force-pushes except the leased push of its own task branch.
 
 ## COSTLY decisions
 
-Most open decisions have a cheap wrong answer: autopilot takes the recommendation and you see it at the PR. A few do not. A decision is marked `COSTLY: DATA|ACCESS|CONTRACT` only when all three hold:
+Most open decisions have a cheap wrong answer. A few do not. A decision is marked `COSTLY: DATA|ACCESS|CONTRACT` only when all three hold:
 
 1. the request has two defensible readings;
 2. no source (the ticket, the docs, the code) decides between them;
@@ -120,7 +122,7 @@ At most 3 per task, in Spec §1, `plan.md` or an S-lane `wo-01.md`. Triage flags
 
 | | What happens |
 |---|---|
-| Any lane, on autopilot too | the run stops before BUILD; `decide` refuses the decision and, while the Spec or plan holds one, the gate that carries it |
+| Any lane | the run stops before BUILD. On autopilot only when the recommended choice is on the [critical list](#autopilot); else it is taken and listed in the PR |
 | L and M | it rides on GATE-SPEC, so you get one stop |
 | Workspace | it rides on GATE-PLAN |
 | `/tempo:resume <id>` with no words | each recommendation is taken as an assumption tagged `(COSTLY <class>, taken without words)`, and the Spec or plan is approved |

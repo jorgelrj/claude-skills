@@ -36,9 +36,11 @@ Lines of `run`, each `<WORD>: <project>/<task> ...`:
   ENDED: DONE                          a task that still waited on its PR
   RETRY: <what failed>                 the next run tries it again
   LEFT: <what>                         a person has to look: a local doc they changed or that conflicts, a ticket that
-                                       could not be moved, work that never shipped
+                                       could not be moved, work that never shipped, a PR that merged into a branch
+                                       which had merged or closed already. It is on /tempo:waiting until a later run finds it gone
   LAND: <n> landed, <n> open, <n> to retry, <n> left
 
+A PR that closed unmerged is looked at again every 6 hours for 14 days: one that was opened again lands as any other.
 A local doc that the person changed since the task staged its copy is skipped and listed, never merged over.
 The ticket moves only from a status TEMPO itself gave it (sync.start, sync.pr), so a ticket someone moved on since stays
 where it is. A branch that an open PR or a waiting task builds on is kept, and tried again later.
@@ -48,6 +50,7 @@ Exit 0; 1 when the landing of another process did not end in time; 4 when old fi
 import argparse
 import contextlib
 import datetime as dt
+import hashlib
 import io
 import json
 import os
@@ -139,6 +142,10 @@ def script(path, *args):
         raise Unread(f"{path.name}: {e}") from e
 
 
+class Stranded(str):
+    """Why a merged PR reaches the final base only once a person does something."""
+
+
 class Reads:
     """What one run already read: each PR, config and final branch is asked for once."""
 
@@ -222,6 +229,11 @@ def landed_in(url, pr, checkout, reads):
             for final in finals:  # brought there some other way
                 if holds(host, repo, final, commit):
                     return final, commit
+            if above and not any(p.get("state") == "OPEN" for p in above):
+                how = f"after {base} itself had merged" if any(p.get("state") == "MERGED" for p in above) else \
+                    f"but the PR of {base} was closed without a merge"
+                return None, Stranded(f"merged into {base}, {how}: its work is not in {finals[0]}. "
+                                      f"Open a new PR from {base} into {finals[0]}")
             return None, f"merged into {base}, which is not in {finals[0]} yet"
         commit, base = step["mergeCommit"]["oid"], step["baseRefName"]
     raise Unread("too many PRs above each other")
@@ -312,12 +324,14 @@ def put_off(st, url, now):
     return now < float((((st.get("landing") or {}).get("unread") or {}).get(url) or {}).get("next") or 0)
 
 
-def to_ask(st, waits):
-    """The PRs of a task whose merge the scheduled run still has to look at: the open ones, and those a session recorded
-    as merged without landing them, which tempo_state.py marks `pending` and a task parked at its merge shows itself."""
+def to_ask(st, waits, now):
+    """The PRs of a task whose merge the scheduled run still has to look at: the open ones, those that closed a short while
+    ago and may be opened again, and those a session recorded as merged without landing them, which tempo_state.py marks
+    `pending` and a task parked at its merge shows itself."""
     here = st.get("landing") or {}
-    return unread_prs(st) + [e for e in st.get("prs") or [] if e.get("state") == "MERGED" and (waits or here.get("pending"))
-                             and e["url"] not in (here.get("prs") or {})]
+    closed = {u for u, x in (here.get("closed") or {}).items() if x["next"] <= now < x["until"]}
+    return unread_prs(st) + [e for e in st.get("prs") or [] if e.get("state") == "CLOSED" and e["url"] in closed
+                             or e.get("state") == "MERGED" and (waits or here.get("pending")) and e["url"] not in (here.get("prs") or {})]
 
 
 def due(st, kids, scheduled, now):
@@ -328,12 +342,12 @@ def due(st, kids, scheduled, now):
         return False
     here = st.get("landing") or {}
     if scheduled:
-        if any(not put_off(s, e["url"], now) for s in found for e in to_ask(s, parked(st))):
+        if any(not put_off(s, e["url"], now) for s in found for e in to_ask(s, parked(st), now)):
             return True
         # a child's record counts too: a run that was cut short may have written that one only
         return not here.get("done") and any((s.get("landing") or {}).get("prs") for s in found) \
             and now >= float(here.get("next") or 0)
-    return any(unread_prs(s) for s in found) or not here.get("done") or bool(here.get("left"))
+    return any(to_ask(s, False, now) for s in found) or not here.get("done") or bool(here.get("left"))
 
 
 def later(here, at):
@@ -350,6 +364,7 @@ class Landing:
         self.d, self.st, self.kids, self.reads, self.dry, self.own = Path(d), st, kids, reads, dry, own
         self.out = lambda word, text, d=None: say(f"{word}: {name_of(d or self.d)} {text}")
         self.retry, self.left, self.landed, self.open = [], [], 0, 0
+        self.held = 0  # of `retry`, the PRs that only wait for the PR below them
         self.asked_for, self.by_hand = False, True  # --task: its own session is at it; not the scheduled job
 
     def again(self, what, d=None):
@@ -385,9 +400,12 @@ class Landing:
                         continue  # said by the run that found it
                     self.landed += 1
                     self.out("LANDED", f"{e['url']} in {v['final']}", d)
+                elif isinstance(v["why"], Stranded):
+                    self.leave(f"{e['url']}: {v['why']}", d)
                 else:
                     self.out("HOLD", f"{e['url']}: {v['why']}", d)
                     self.retry.append(f"{e['url']}: {v['why']}")
+                    self.held += 1
             else:
                 self.open += v["state"] == "OPEN"
                 self.out(v["state"], e["url"], d)
@@ -412,9 +430,8 @@ class Landing:
                         del here["unread"]
                     if not here:
                         del s["landing"]
-                if v["state"] not in ("MERGED", "CLOSED"):
-                    continue
-                if e.get("state") != v["state"]:
+                changed = tempo_state.note_closed(s, e, v["state"]) or changed
+                if (e.get("state") or "OPEN") != v["state"]:  # one that was opened again is open again
                     e["state"], changed = v["state"], True
                 if v["state"] == "MERGED":
                     keep = {k: v[k] for k in ("state", "final", "commit", "head", "branch")}
@@ -516,6 +533,9 @@ class Landing:
             self.out("TICKET", line)
         return lines, not any(x.startswith("WARN:") for x in lines)
 
+    def title(self):
+        return tempo_state.ticket_title(self.st.get("task"), self.st.get("title"))
+
     def ticket(self):
         """Move the ticket once, and with a ledger each card whose items are all done."""
         if self.st.get("parent") or "merged" in (self.st.get("synced") or {}):
@@ -523,7 +543,7 @@ class Landing:
         repo = root_of(self.d)
         tried = int((self.st.get("landing") or {}).get("ticket_tries") or 0)
         try:
-            m = re.search(r"^TICKET: (\S+)", cfg(repo, "ticket", "--text", self.st.get("title") or ""), re.M)
+            m = re.search(r"^TICKET: (\S+)", cfg(repo, "ticket", "--text", self.title()), re.M)
             key = m.group(1) if m else "NONE"
             if key == "NONE":
                 return
@@ -549,7 +569,7 @@ class Landing:
                         with contextlib.redirect_stdout(io.StringIO()):
                             tempo_ticket.main(["moved", str(repo / ".tempo"), key, "--card", card, "--event", "merged"])
             else:
-                lines, ok = self.sync(repo, self.st["title"])
+                lines, ok = self.sync(repo, self.title())
                 result = "; ".join(lines)
             why = None if ok else "the ticket was not moved"
         except Unread as e:
@@ -673,6 +693,21 @@ class Landing:
                 later(here, at)
             return json.dumps(here, sort_keys=True) != before
         tempo_state.change(self.d, record, event={"ev": "land", "left": len(left), "retry": len(self.retry)})
+        if whole or again or merged:
+            self.ask(left, len(self.retry) > self.held)  # a PR on HOLD hides nothing that was left
+
+    def ask(self, left, again):
+        """Put what is left on the waiting list, as one item for each task, and take an older one off it."""
+        mine = f"landing|{self.d}|"
+        key = mine + hashlib.sha256("\n".join(sorted(left)).encode()).hexdigest()[:12] if left else None
+        for a in tempo_state.asks():
+            if a["key"].startswith(mine) and a["key"] != key and (left or not again):  # a step to try again may find it again
+                tempo_state.change_ask(a["key"], lambda value, state: "CLOSED")
+        if key:
+            more = f" (and {len(left) - 1} more)" if len(left) > 1 else ""
+            tempo_state.put_asks([{"key": key, "source": "landing", "kind": "cleanup", "item": {
+                "where": name_of(self.d), "what": f"left after the merge: {left[0]}{more}", "from": "you", "who": "person",
+                "answer": "/tempo:cleanup", "in": str(root_of(self.d)), "folder": str(self.d)}}])
 
 
 # lines of `finish` that another run may settle, and those that name work found nowhere else
@@ -854,7 +889,7 @@ def probe():
         found = []
     for d, st in reversed(found):
         if not st.get("parent"):
-            seen.setdefault(root_of(d), []).append(st.get("title") or "")
+            seen.setdefault(root_of(d), []).append(tempo_state.ticket_title(st.get("task"), st.get("title")))
     for root, titles in seen.items():
         for title in titles[:20]:  # one ticket that syncs at the merge is enough to try the tool
             try:

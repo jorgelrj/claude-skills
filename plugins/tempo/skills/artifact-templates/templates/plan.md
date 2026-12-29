@@ -31,7 +31,7 @@ Scope: {{REPO | WORKSPACE}} · Inputs: {{task.md, spec.md or NIL}} · Issued by:
 - Wave 1: {{slices with no blocks-start dependency}}
 
 ## 7 Open decisions
-- D-{{n}}: {{question}} Options: (a) {{option}} (b) {{option}}. Recommended: {{a}}. {{COSTLY: DATA | ACCESS | CONTRACT: <why all three conditions hold>, only as architect PLAN 6.1 allows}}
+- D-{{n}}: {{question}} Options: (a) {{option}} (b) {{option}}. Recommended: {{a}}. Critical: {{NO | DATA | SECRETS | ACCESS | HIGH | SCOPE | SOURCE | NO-RECOMMENDATION, as architect SPEC 3.4 says}}. {{COSTLY: DATA | ACCESS | CONTRACT: <why all three conditions hold>, only as architect PLAN 6.1 allows}}
 
 ## 8 Assumptions
 - {{Each assumption the slices rely on}}

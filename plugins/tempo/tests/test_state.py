@@ -147,6 +147,15 @@ class Lock(Base):
         self.assertEqual(r.stdout.split(), [], r.stderr)  # the state is in the store: no file of it is in the folder
 
 
+class TicketTitle(unittest.TestCase):
+    def test_a_title_names_its_own_ticket_before_any_other(self):
+        for task, title, want in (("AB-2", "Add x with the helper of AB-1", "AB-2 Add x with the helper of AB-1"),
+                                  ("AB-3", "AB-3 Add y of AB-2", "AB-3 Add y of AB-2"), ("AB-1-2", "the rest", "AB-1 the rest"),
+                                  ("215", "Fix what #214 left", "#215 Fix what #214 left"), ("215", "#215 fix", "#215 fix"),
+                                  ("T-004", "like AB-1", "like AB-1"), ("add-csv", "Add it", "Add it")):
+            self.assertEqual(tempo_state.ticket_title(task, title), want)
+
+
 class Counters(Base):
     def test_a_qa_report_raises_the_counter_and_prints_the_limit_line(self):
         self.init("--qa-limit", "2")
@@ -1393,8 +1402,8 @@ class TicketSync(Base):
         (self.repo / ".tempo" / "config.yaml").write_text(SYNC_CONFIG)
         self.env["CLAUDE_CONFIG_DIR"] = str(self.tmp / "claude")  # no atlassian-multi: the sync writes nowhere
 
-    def init(self, *extra, title="POD-7: Tidy up"):
-        self.state("init", "--task", "POD-7", "--flow", "FEATURE", "--title", title, "--base-branch", "main",
+    def init(self, *extra, title="POD-7: Tidy up", task="POD-7"):
+        self.state("init", "--task", task, "--flow", "FEATURE", "--title", title, "--base-branch", "main",
                    "--base-commit", "abc", *extra)
 
     def sync(self, *extra):
@@ -1429,11 +1438,11 @@ class TicketSync(Base):
 
     def test_tasks_that_never_sync_are_not_stopped(self):
         cases = {"a child": dict(extra=("--parent", "/x/.tempo/POD-7"), title="POD-7: Tidy up"),
-                 "no ticket in the request": dict(extra=(), title="Tidy up the scan")}
+                 "no ticket in the request": dict(extra=(), title="Tidy up the scan", task="T-004")}
         for name, case in cases.items():
             with self.subTest(name):
                 shutil.rmtree(self.d, ignore_errors=True)
-                self.init(*case["extra"], title=case["title"])
+                self.init(*case["extra"], title=case["title"], task=case.get("task", "POD-7"))
                 self.state("log", "HANDOFF", "wo-01.md", "PASS", "--to", "BUILD")
         with self.subTest("no sync in the config"):
             shutil.rmtree(self.d)
@@ -2162,44 +2171,49 @@ class Costly(Base):
         self.init("--autopilot")
         (self.d / "spec.md").write_text(
             "# Spec: T-001\n\n## 1 Assumptions and open decisions\n"
-            "- D-1: Which label? Options: (a) Save (b) Store. Recommended: a, because the screen says Save.\n"
+            "- D-1: Which label? Options: (a) Save (b) Store. Recommended: a, because the screen says Save. Critical: NO.\n"
             "- D-2: Who may export? Options: (a) admins (b) every member. Recommended: a, because the role table "
             "has export for admins only. COSTLY: ACCESS: the code and ticket leave it open, and a wrong choice exposes data.\n")
         r = self.decide("COSTLY", "--question", "q", "--choice", "c", "--why", "w")
         self.assertEqual((r.returncode, "does not accept COSTLY" in r.stderr), (1, True), r.stderr)
-        r = self.decide("GATE-SPEC", "--question", "D-2: Who may export?", "--choice", "(a)", "--why", "w", "--from", "spec.md §1")
-        self.assertEqual((r.returncode, "D-2 in spec.md is marked COSTLY" in r.stderr), (1, True), r.stderr)
-        r = self.decide("GATE-SPEC", "--question", "Who may export?", "--choice", "(a)", "--why", "w", "--from", "spec.md §1")
-        self.assertEqual((r.returncode, "COSTLY line of spec.md" in r.stderr), (1, True), r.stderr)
+        # D-1 is not COSTLY, but the GATE-SPEC carries D-2's stop: autopilot takes none of its decisions.
+        for q in ("D-2: Who may export?", "D-1: Which label?"):
+            r = self.decide("GATE-SPEC", "--question", q, "--choice", "(a)", "--why", "w", "--from", "spec.md §1")
+            self.assertEqual((r.returncode, "permissions opened (D-2 is COSTLY ACCESS)" in r.stderr), (1, True), r.stderr)
         r = self.decide("GATE-SPEC", "--question", "COSTLY: who may export?", "--choice", "(a)", "--why", "w")
         self.assertEqual(r.returncode, 1, r.stderr)
-        # D-1 is not COSTLY, but the GATE-SPEC carries D-2's COSTLY stop: autopilot takes none of its decisions.
-        r = self.decide("GATE-SPEC", "--question", "D-1: Which label?", "--choice", "(a)", "--why", "w", "--from", "spec.md §1")
-        self.assertEqual((r.returncode, "GATE-SPEC while D-2 in spec.md is marked COSTLY" in r.stderr), (1, True), r.stderr)
         # The same through the gate's esc file: GATE-SPEC reads spec.md whatever --from names.
         (self.d / "esc-1.md").write_text("# Escalation: T-001 / ESC-1\nRaised by: architect\n\n## 1 Question\nq\n\n"
-                                         "## 2 Kind\nGATE-SPEC\n\n## 3 Context\n- x\n")
+                                         "## 2 Kind\nGATE-SPEC\nCritical: NO\n\n## 3 Context\n- x\n\n"
+                                         "## 5 Recommendation\nTake the recommendations.\n")
         r = self.decide("GATE-SPEC", "--question", "D-1: Which label?", "--choice", "(a)", "--why", "w", "--from", "esc-1.md")
-        self.assertEqual((r.returncode, "GATE-SPEC while D-2 in spec.md is marked COSTLY" in r.stderr), (1, True), r.stderr)
+        self.assertEqual((r.returncode, "D-2 is COSTLY ACCESS" in r.stderr), (1, True), r.stderr)
+        # A COSTLY choice that touches nothing of the critical list goes through.
+        spec = (self.d / "spec.md").read_text()
+        (self.d / "spec.md").write_text("# Spec\n\n## 1 Assumptions and open decisions\n- D-1: Which field name? Options: (a) total (b) sum. "
+                                        "Recommended: a, because the client reads it. Critical: NO. COSTLY: CONTRACT: other code depends on it.\n")
+        self.assertEqual(self.decide("GATE-SPEC", "--question", "D-1: Which field name?", "--choice", "(a)", "--why", "w",
+                                     "--from", "spec.md §1").returncode, 0)
+        (self.d / "spec.md").write_text(spec)
         # A bare resume took D-2's recommendation as an assumption and closed it: the gate's other decisions go through.
         (self.d / "spec.md").write_text(
             "# Spec: T-001\n\n## 1 Assumptions and open decisions\n"
             "- Assumption: admins only export — instead of every member — if wrong: AC-3 and the role check change. "
             "(COSTLY ACCESS, taken without words)\n"
-            "- D-1: Which label? Options: (a) Save (b) Store. Recommended: a, because the screen says Save.\n")
+            "- D-1: Which label? Options: (a) Save (b) Store. Recommended: a, because the screen says Save. Critical: NO.\n")
         self.assertEqual(self.decide("GATE-SPEC", "--question", "D-1: Which label?", "--choice", "(a)", "--why", "w",
                                      "--from", "spec.md §1").returncode, 0)
-        self.assertEqual(len(self.json()["decisions"]), 1)
+        self.assertEqual(len(self.json()["decisions"]), 2)
 
     def test_decide_refuses_a_plan_gate_that_carries_a_costly_decision(self):
         self.init("--autopilot")
         (self.d / "plan.md").write_text(
             "# Plan: T-001\n\n## 1 Assumptions and open decisions\n"
-            "- D-1: Which label? Options: (a) Save (b) Store. Recommended: a, because the screen says Save.\n"
+            "- D-1: Which label? Options: (a) Save (b) Store. Recommended: a, because the screen says Save. Critical: NO.\n"
             "- D-3: Drop the old column? Options: (a) keep (b) drop. Recommended: a, because a reader may remain. "
             "COSTLY: DATA: a drop cannot be undone and no source says who reads it.\n")
         r = self.decide("GATE-PLAN", "--question", "D-1: Which label?", "--choice", "(a)", "--why", "w", "--from", "plan.md")
-        self.assertEqual((r.returncode, "GATE-PLAN while D-3 in plan.md is marked COSTLY" in r.stderr), (1, True), r.stderr)
+        self.assertEqual((r.returncode, "real data lost or migrated (D-3" in r.stderr), (1, True), r.stderr)
         # Another kind reading plan.md is judged by the D-n it names only.
         r = self.decide("LOOP-LIMIT", "--question", "D-1: Which label?", "--choice", "(a)", "--why", "w", "--from", "plan.md")
         self.assertEqual(r.returncode, 0, r.stderr)
@@ -2210,7 +2224,7 @@ class Costly(Base):
             "## 6 Questions for Jorge\n"
             "- Q-1: Delete old rows on migrate? Options: (a) keep (b) delete. Recommended: a, because safe. "
             "COSTLY: DATA: rows are stored\n"
-            "- Q-2: Which label? Options: (a) Save (b) Store. Recommended: a, because the screen says Save.\n")
+            "- Q-2: Which label? Options: (a) Save (b) Store. Recommended: a, because the screen says Save. Critical: NO.\n")
         r = self.decide("GATE-CLARIFY", "--question", "Q-1: Delete old rows on migrate?", "--choice", "(a) keep",
                         "--why", "safe", "--from", "task.md")
         self.assertEqual((r.returncode, "Q-1 in task.md is marked COSTLY" in r.stderr), (1, True), r.stderr)
@@ -2225,7 +2239,31 @@ class Costly(Base):
         (self.d / "esc-1.md").write_text("# Escalation: T-001 / ESC-1\nRaised by: architect\n\n## 1 Question\nq\n\n"
                                          "## 2 Kind\nCOSTLY\n\n## 3 Context\n- x\n")
         r = self.decide("GATE-SPEC", "--question", "q", "--choice", "(a)", "--why", "w", "--from", "esc-1.md")
-        self.assertEqual((r.returncode, "COSTLY escalation" in r.stderr), (1, True), r.stderr)
+        self.assertEqual((r.returncode, "it recommends nothing" in r.stderr), (1, True), r.stderr)
+
+    def test_the_third_fix_round_with_only_medium_findings_takes_the_recommendation(self):
+        """#352: and it stands in decisions.md, which the PR body copies. A HIGH one, or lost data, still stops."""
+        self.init("--autopilot")
+
+        def esc(n, finding, kind="FIX-CHAIN"):
+            (self.d / f"esc-{n}.md").write_text(
+                f"# Escalation: T-001 / ESC-{n}\nRaised by: review\n\n## 1 Question\nRe-spec the area?\n\n## 2 Kind\n{kind}\nCritical: NO\n\n"
+                f"## 3 Context\n- F-{n} {finding}\n\n## 4 Options\n- (a) re-spec the area: one more round\n- (b) ship as known risks\n\n"
+                "## 5 Recommendation\n(a), because the fixes introduced it.\n\n## 6 Answer\nNIL\n")
+            return self.decide(kind, "--question", "Re-spec the area?", "--choice", "(a)", "--why", "the fixes introduced it",
+                               "--from", f"esc-{n}.md", *(["--session-pick"] if n == 3 else []))
+        for n in (1, 2, 3):
+            self.assertEqual(esc(n, "MEDIUM: a label is cut").returncode, 0)
+        text = (self.d / "decisions.md").read_text()
+        self.assertRegex(text, r"D-3 .*FIX-CHAIN \| Re-spec the area\? .*From: esc-3.md \| Picked by: the session")
+        self.assertIn("a HIGH finding shipped", esc(4, "HIGH: the export is empty").stderr)
+        (self.d / "esc-4.md").unlink()
+        r = esc(5, "MEDIUM: cut", kind="HARD-TO-UNDO")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        p = self.d / "esc-5.md"
+        p.write_text(p.read_text().replace("Re-spec the area?", "Drop the old rows of the table?"))
+        r = self.decide("HARD-TO-UNDO", "--question", "q", "--choice", "(a)", "--why", "w", "--from", "esc-5.md")
+        self.assertIn("real data lost or migrated", r.stderr)
 
     def test_a_decision_in_the_three_part_form(self):
         self.init("--autopilot")

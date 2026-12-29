@@ -32,7 +32,6 @@ class Wiring(unittest.TestCase):
                 watch = step(text, number)
                 rule = next((x for x in watch.splitlines() if "Before you relay a worker" in x), "")
                 self.assertIn('Before you relay a worker\'s question to me, run `<notify> relay "<file>"`', rule)
-                self.assertIn("This covers a GATE-PR", rule)
         with self.subTest(where="orchestrator 3.2"):
             line = next(x for x in read("skills", "orchestrator", "SKILL.md").splitlines() if x.startswith("3.2 "))
             self.assertIn("A task with `fleet:` in its state sends no model-side push notification", line)

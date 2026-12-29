@@ -607,6 +607,7 @@ def waiting_body(found, unread=(), check=False):
     by_dir = {t["dir"]: t for t in found}
     done, keys = set(), set()  # the task folders and fleet keys that were judged
     told = set()  # the PRs a campaign names as ones that cannot merge
+    last, askew = {}, {}  # by PR: the last look of an ended campaign that lists it; the item of one that is out of line
 
     def real(d):
         return str(Path(d).resolve()) if d else None
@@ -643,6 +644,8 @@ def waiting_body(found, unread=(), check=False):
             d = real(nd["task_dir"])
             if nd["kind"] == "blocked-pr":
                 told.add(nd["pr"])
+            if nd["kind"] in ("merge", "blocked-pr") and nd["last"]:
+                last[nd["pr"]] = nd["last"]
             what, who, file, since = nd["text"], "you", nd["question"], nd["ended"]
             fill = nd["actions"][0]["fill"] if nd["actions"] else ""
             st, task = state(d), None
@@ -697,7 +700,7 @@ def waiting_body(found, unread=(), check=False):
             elif status in ("BLOCKED", "STALLED"):
                 add(status.lower(), f"fleet {key}", f"{status}: {rec.get('reason') or 'the session went quiet'}",
                     f"/tempo:fleet resume {key}", rec["repo"], since=quiet, **row)
-            elif tempo_fleet.answer_hold(rec, st):
+            elif rec.get("held_answer") or tempo_fleet.answer_hold(rec, st):
                 continue  # your answer is on its way
             else:
                 own = st and st.get("status") == "WAITING-ON-JORGE"
@@ -745,19 +748,23 @@ def waiting_body(found, unread=(), check=False):
 
     def questions():
         """What a session asked itself, and every other open ask that no part above finds anew."""
+        looked = {}
         for a in tempo_state.asks():
             i = a["item"]
             if a["source"] not in tempo_asks.DERIVED and i.get("where"):
                 items.append({"file": None, "answer": None, "in": None, "from": "you", "who": "person", "pr": None, **i, "id": a["id"],
-                              "kind": a["kind"], "source": a["source"], "key": a["key"], "since": i.get("since") or a["asked"]})
+                              "kind": a["kind"], "source": a["source"], "key": a["key"], "since": i.get("since") or a["asked"],
+                              **({"settled": "answered"} if a["source"] == "prompt" and tempo_asks.prompt_open(i, looked) is False else
+                                 {"settled": "its task folder is gone"} if a["source"] == "landing" and not os.path.isdir(i["folder"]) else {})})
 
     def prs():
         """Drop what a merge settled, and list the PRs of finished tasks that no campaign lists."""
-        nodes = set()  # a campaign lists its own, also for a day after its end (tempo_campaign.person_waits)
+        nodes = set()  # a live campaign lists its own; what one that ended leaves out is listed here
         import tempo_campaign
         for rec in tempo_campaign.records([]):
-            if rec["state"] != "STOPPED" and tempo_campaign.listed(rec, 24, tempo_campaign.now()):
-                nodes |= {real(n["task_dir"]) for n in rec["nodes"].values() if n.get("task_dir")}
+            live_ = rec["state"] not in tempo_campaign.FINAL_STATES
+            if live_ or rec["state"] != "STOPPED" and tempo_campaign.listed(rec, 24, tempo_campaign.now()):
+                nodes |= {real(n["task_dir"]) for n in rec["nodes"].values() if n.get("task_dir") and (live_ or n["status"] != "DONE")}
         ended = [t for t in found if t["state"].get("status") == "DONE" and t["dir"] not in nodes]
         targets = [(i["pr"], i["in"]) for i in items if i.get("pr")]
         stuck = {t["dir"]: open_prs(t["state"]) for t in found
@@ -772,9 +779,24 @@ def waiting_body(found, unread=(), check=False):
         def over(url):
             return (looks.get(url) or {}).get("state") in CLOSED
 
+        def outdated(i):
+            """Whether GitHub's answer since the last look of the ended campaign that lists this PR says otherwise."""
+            was, look = last.get(i.get("pr")), looks.get(i.get("pr")) or {}
+            if was is None or i.get("source") != "campaign" or i["kind"] not in ("merge", "blocked-pr") or look.get("error") \
+                    or look.get("state") != "OPEN" or float(look.get("ok_at") or 0) < float(was.get("at") or 0):
+                return False
+            stopped = bool(was.get("merge") or was.get("review") == "changes-requested")
+            return bool(was.get("base") and look.get("baseRefName") and was["base"] != look["baseRefName"]
+                        or (pr_trouble(look) if i["kind"] == "merge" else stopped and not pr_trouble(look)))
+
         for i in list(items):
             url, gone = i.get("pr"), i["kind"] == "closed-pr"
-            if url and i["kind"] != "gate-pr" and not gone and over(url):
+            if outdated(i):  # listed below as any finished task's PR
+                items.remove(i)
+                if url in askew:
+                    add(*askew[url][0], **askew[url][1])
+                continue
+            if url and i["kind"] != "gate-pr" and not gone and over(url) and not (i.get("task") and i["kind"] == "question"):
                 items.remove(i)
                 if i.get("source") == "session":
                     items.append({**i, "settled": f"its PR is {looks[url]['state'].lower()}"})
@@ -783,50 +805,103 @@ def waiting_body(found, unread=(), check=False):
                 if i.get("source") == "campaign":
                     cid, _, node = i["where"].removeprefix("campaign ").partition("/")
                     conflict = "conflict" in i["what"]
-                    i.update(answer=f"/tempo:campaign retry {cid} {node} --rebuild" if conflict else "",
-                             who="session" if conflict and tempo_notify.campaign_watched(cid) else "person")
+                    move = conflict and tempo_campaign.moves_it(tempo_campaign.load(cid), node)
+                    if move:  # one of a chain
+                        i.update(what=f"{i['what']}; {move}", answer="/tempo:feature" + move.rpartition("/tempo:feature")[2], who="person")
+                    else:
+                        i.update(answer=f"/tempo:campaign retry {cid} {node} --rebuild" if conflict else "",
+                                 who="session" if conflict and tempo_notify.campaign_watched(cid) else "person")
             elif url and i["kind"] == "merge" and check and unverified(looks.get(url)):
                 i.update(what=i["what"] + " (GitHub was not read: it may be merged)", unsure=True)
             elif i.get("task") and stuck.get(i["task"][0]) and all(over(e["url"]) for e in stuck[i["task"][0]]):
-                items.remove(i)  # the check it asks about was on a PR that has merged or closed since
-        listed, mine, upper = {i.get("pr") for i in items}, [], {}
+                # its check was on a PR that is over, but the task still waits: only an answer ends it
+                if i["kind"] == "merge":  # an older TEMPO's wait for it, which tempo_land.py ends
+                    items.remove(i)
+                elif all(looks[e["url"]]["state"] == "MERGED" for e in stuck[i["task"][0]]):
+                    i.update(what=f"{i['what']} (its PR merged: resume the task to finish it)",
+                             answer=str(i.get("answer") or "").replace("<answer>", "its PR merged"))
+        rows, mine, upper = [], [], {}
         for t in ended:
-            st = t["state"]
-            below = [b["url"] for b in st.get("below") or [] if (b.get("url") or "-") != "-" and not over(b["url"])]
+            st, below, left = t["state"], [], set()  # left: the branches below whose PR merged or closed
+            for b in st.get("below") or []:
+                if (b.get("url") or "-") != "-":
+                    left.add(b.get("branch")) if over(b["url"]) else below.append(b["url"])
             for e in open_prs(st):
-                url, words = e["url"], merge_words(looks.get(e["url"]))
-                if url in listed and st.get("linked"):  # out of line: those below wait with it, one request per stack
-                    upper.update(dict.fromkeys(below, url))
-                if url in listed or not words:
-                    continue
-                if below and e.get("main", True):
-                    if not st.get("linked"):
-                        continue  # it comes after the one below
-                    if words[0] == "merge" and not (looks.get(url) or {}).get("isDraft"):
-                        upper.update(dict.fromkeys(below, url))
-                mine.append((t, e, words, below if st.get("linked") else []))
+                words, base = merge_words(looks.get(e["url"])), (looks.get(e["url"]) or {}).get("baseRefName")
+                if words and not words[1] and not st.get("linked") and e.get("main", True) and base and base in left:
+                    words = "blocked-pr", f"its base is still {base}, so a merge would not reach the base branch"
+                rows.append((t, e, words, below))
+        # a stack merges from a PR only when nothing below it is stopped: the one to act on is that lower PR
+        stopped, held, more = {i["pr"] for i in items if i["kind"] == "blocked-pr"} | {e["url"] for _, e, w, _ in rows if w and w[1]}, set(), True
+        while more:
+            more = {e["url"] for t, e, _, below in rows if t["state"].get("linked") and e.get("main", True)
+                    and e["url"] not in stopped and stopped & set(below)}
+            stopped |= more
+            held |= more
+
+        direct = {e["url"]: below for t, e, _, below in rows if t["state"].get("linked") and e.get("main", True)}
+
+        def under(url):
+            """Every open PR below this one in its GitHub stack: a task names only the one its own PR is based on."""
+            out, todo = [], list(direct.get(url, ()))
+            while todo:
+                u = todo.pop(0)
+                if u != url and u not in out:
+                    out.append(u)
+                    todo += direct.get(u, ())
+            return out
+
+        def draft(url):
+            return bool((looks.get(url) or {}).get("isDraft"))
+
+        def covered(url):
+            """Those whose merge the request for `url` stands for. One that is ready keeps its own under a draft."""
+            return [u for u in under(url) if not draft(url) or draft(u)]
+
+        def drop(urls):  # merge requests of ended campaigns that no longer hold
+            items[:] = [i for i in items if not (i.get("pr") in urls and i["pr"] in last and i["kind"] == "merge" and i.get("source") == "campaign")]
+        drop(held)
+        # a question about a PR does not stand for its merge
+        listed = {i.get("pr") for i in items if i.get("source") != "session" or i["kind"] == "merge"}
+        for t, e, words, below in rows:
+            st, url = t["state"], e["url"]
+            if url in listed and st.get("linked") and not pr_trouble(looks.get(url)):  # those below wait with it, one request per stack
+                upper.update(dict.fromkeys(under(url), url))
+            if url in listed or url in held or not words:
+                continue
+            if below and e.get("main", True):
+                if not st.get("linked"):
+                    continue  # it comes after the one below
+                if words[0] == "merge":
+                    upper.update(dict.fromkeys(covered(url), url))
+            mine.append((t, e, words, under(url)))
+        drop({u for _, e, (kind, _), _ in mine if kind == "merge" for u in covered(e["url"])})
         for t, e, (kind, stops), below in mine:
             url, st = e["url"], t["state"]
-            if url in upper:
+            if url in upper and not stops:
                 continue  # the merge of the one above it merges it too
             look, onto = looks.get(url) or {}, f"/tempo:feature --onto {t['task']}"
             what = (f"PR {url} cannot merge: {stops}" if stops else
-                    f"PR {url} is a draft: mark it ready, then merge it" if look.get("isDraft") else
+                    f"PR {url} is a draft: mark it ready, then merge it" if look.get("isDraft") and not below else
+                    f"PR {url} waits on your merge; one GitHub stack: it merges the {len(below)} below it too; mark the drafts as ready "
+                    f"first: {', '.join(u for u in [*below[::-1], url] if draft(u))}" if any(map(draft, [url, *below])) else
                     f"PR {url} waits on your merge" + (f"; one GitHub stack: it merges the {len(below)} below it too" if below else ""))
+            todo = "move the PR onto its new base" if stops and stops.startswith("its base is still") else "<what to do>"
             unsure = check and unverified(look) or not look.get("state")
             what += " (GitHub was not read: it may be merged)" if unsure else ""
-            add(kind, f"{t['checkout']}/{t['task']}", what, f"{onto} <what to do>" if stops else None,
+            add(kind, f"{t['checkout']}/{t['task']}", what, f"{onto} {todo}" if stops else None,
                 str(Path(t["dir"]).parent.parent), since=t["mtime"], source="pr", key=f"pr|{url}", pr=url)
             items[-1].update(unsure=unsure or None, told=["desktop"] if st.get("fleet") else None)  # the fleet's DONE banner
 
     def stacks():
         import tempo_base
         for d, st, low, url in tempo_base.out_of_line([(t["dir"], t["state"]) for t in found]):
+            askew[st["pr"]] = (("blocked-pr", f"{Path(d).parent.parent.name}/{Path(d).name}",
+                                f"{st['task_branch']} (PR {st['pr']}) lacks the last change of the PR below it, {url} ({low}): update that branch "
+                                f"before you merge the stack", f"/tempo:feature --onto {Path(d).name} move the PR onto its new base",
+                                str(Path(d).parent.parent)), {"source": "pr", "key": f"pr|{st['pr']}", "pr": st["pr"]})
             if st["pr"] not in told | {i["pr"] for i in items}:
-                add("blocked-pr", f"{Path(d).parent.parent.name}/{Path(d).name}",
-                    f"{st['task_branch']} (PR {st['pr']}) lacks the last change of the PR below it, {url} ({low}): update that branch before "
-                    f"you merge the stack", f"/tempo:feature --onto {Path(d).name} move the PR onto its new base", str(Path(d).parent.parent),
-                    source="pr", key=f"pr|{st['pr']}", pr=st["pr"])
+                add(*askew[st["pr"]][0], **askew[st["pr"]][1])
 
     for name, part in (("campaigns", campaigns), ("fleet", fleet), ("tasks", sessions), ("asks", questions), ("stacks", stacks), ("PRs", prs)):
         try:

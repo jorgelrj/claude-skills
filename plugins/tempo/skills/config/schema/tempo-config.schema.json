@@ -554,7 +554,7 @@
           "type": "object",
           "propertyNames": {"enum": ["S", "M", "L"]},
           "additionalProperties": {"type": "number", "exclusiveMinimum": 0},
-          "description": "The time estimate per node by lane, used while the fleet ledger has fewer than 3 DONE rows for that lane. Default {S: 0.75, M: 2, L: 4}."
+          "description": "The middle of the estimated range per node by lane, used while the fleet ledger has fewer than 3 DONE rows for that lane. Default {S: 0.75, M: 2, L: 4}."
         },
         "retries": {
           "type": "integer",
@@ -858,7 +858,7 @@
         },
         "autopilot": {
           "type": "boolean",
-          "description": "Run every task as if --auto were given: TEMPO accepts its own recommendation at each gate and escalation, logs it in decisions.md, and stops only for the questions orchestrator §4.5 keeps. --no-auto on a command turns it off for that task."
+          "description": "Run every task as if --auto were given: TEMPO accepts its own recommendation at each gate and escalation, logs it in decisions.md, and stops only for the critical list (tempo_asks.py critical). --no-auto on a command turns it off for that task."
         },
         "explain": {
           "type": "boolean",
