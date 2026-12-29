@@ -162,8 +162,7 @@ def _read(path):
 
 
 def _section(text, n):
-    m = re.search(rf"^##\s+{n}\b[^\n]*\n(.*?)(?=^##\s|\Z)", text, re.M | re.S)
-    return m.group(1).strip() if m else ""
+    return tempo_state.section(text, n).strip()
 
 
 def _kind_in(text):

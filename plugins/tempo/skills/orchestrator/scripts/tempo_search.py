@@ -31,6 +31,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import tempo_affected as ta  # noqa: E402
+from tempo_state import section  # noqa: E402
 
 if sys.platform == "win32":  # the console code page cannot carry every character a task or a hook holds
     for _s in (sys.stdin, sys.stdout, sys.stderr):
@@ -72,11 +73,6 @@ class Term:
         self.defines = re.compile(DEFINES.format(t=(r"[-_ ]?".join(words) if kind == "phrase" else re.escape(text))), re.I)
         self.files = {}  # path: [(line number, text, defines)]
         self.there = kind != "path"  # a path: whether the commit holds it. A line that has only its file name is a hint
-
-
-def section(text, number):
-    m = re.search(rf"(?ms)^## {number} [^\n]*\n(.*?)(?=^## |\Z)", text)
-    return m.group(1) if m else ""
 
 
 def words_of(text):

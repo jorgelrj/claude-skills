@@ -80,5 +80,21 @@ class SkillReferences(unittest.TestCase):
             self.assertLess(len(p.read_bytes()), 20_000, p.name)
 
 
+class Sections(unittest.TestCase):
+    def test_every_reader_takes_a_heading_inside_a_fence_as_quoted_text(self):
+        import sys
+        sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "skills" / "orchestrator" / "scripts"))
+        import tempo_asks, tempo_evidence, tempo_notify, tempo_search, tempo_spec_slice  # noqa: E401
+        text = "# Doc\n\n## 3 Scope\n- one\n```\n## 4 Quoted\n- no\n```\n- two\n\n## 4 Real\n- four\n"
+        lines = text.splitlines()
+        first, end = tempo_spec_slice.section(lines, 3)
+        for body in ("\n".join(lines[first:end]), tempo_asks._section(text, 3), tempo_notify.section(text, 3), tempo_search.section(text, 3)):
+            self.assertIn("- two", body)
+            self.assertNotIn("- four", body)
+        found = tempo_evidence.sections(text)
+        self.assertEqual((found[3][-1], found[4]), ("two", ["four"]))
+        self.assertEqual(tempo_asks._section(text.replace("```\n- two", "- two"), 4), "- no\n- two")  # a fence left open quotes nothing
+
+
 if __name__ == "__main__":
     unittest.main()

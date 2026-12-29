@@ -115,6 +115,20 @@ class PowerShell(Bash):
         self.assertEqual(self.powershell("git push origin develop; Start-Process node server.js"), "")
 
 
+class Notes(unittest.TestCase):
+    """The text of a note written from a heredoc is no command (#367)."""
+
+    def test_an_ampersand_in_a_note_is_no_background_process(self):
+        sys.path.insert(0, str(PLUGIN / "hooks"))
+        import guard_spawn
+        note = "cat > notes.md <<'EOF'\nescape: escapes < > ' &.\nserver &\nnohup is a word\nEOF\n"
+        for command, starts in ((note + "ls", False), (note + "node x.js &", True), (note + "bash notes.md", True),
+                                (note.replace("'EOF'", "EOF"), True), ("cat <<'EOF' | sh\nserver &\nEOF", True),
+                                ("bash <<'EOF'\nserver &\nEOF", True), (note.replace("\nEOF\n", "\n"), True)):
+            with self.subTest(command):
+                self.assertEqual(guard_spawn.detaches(command), starts)
+
+
 @unittest.skipIf(os.name == "nt", "needs a shell script as the other Python")
 class RunAgain(Base):
     """On a Python that may not open the store: `sqlite3` is taken from it."""

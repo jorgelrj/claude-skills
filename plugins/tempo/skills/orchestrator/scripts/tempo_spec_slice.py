@@ -45,11 +45,16 @@ HOLE = re.compile(r"^\s*(?:[-*]\s+)?\{\{\s*(AC-\d+)\s*\}\}\s*$")
 
 def section(lines, number):
     """(first, end) line indexes of the body of `## <number> ...`, or None."""
-    start = next((i for i, x in enumerate(lines) if re.match(rf"##\s+{number}\s", x)), None)
+    marks = [x.lstrip().startswith("```") for x in lines]
+    closed, quoted, heads = sum(marks) % 2 == 0, False, []  # a heading inside a closed ``` fence is quoted text
+    for i, x in enumerate(lines):
+        quoted ^= closed and marks[i]
+        if not quoted and x.startswith("## "):
+            heads.append(i)
+    start = next((i for i in heads if re.match(rf"##\s+{number}\s", lines[i])), None)
     if start is None:
         return None
-    end = next((i for i in range(start + 1, len(lines)) if lines[i].startswith("## ")), len(lines))
-    return start + 1, end
+    return start + 1, next((i for i in heads if i > start), len(lines))
 
 
 def blocks(lines, first, end):

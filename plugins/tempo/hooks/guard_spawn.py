@@ -111,7 +111,26 @@ def quoted_parens_hidden(command):
     return QUOTED.sub(lambda m: m[0].replace("(", "_").replace(")", "_"), command)
 
 
+def _blank_notes(command):
+    """The command without the text a `cat` or `tee` writes to a file from a heredoc with a quoted delimiter: a note is no
+    command. A body piped on, or written to a file the same command names again, may be run, so it stays."""
+    lines, k = command.split("\n"), 0
+    while k < len(lines):
+        m, line = HEREDOC.search(lines[k]), lines[k]
+        k += 1
+        to = m and m[1] and "|" not in line and re.search(r"(?:^|[;&]\s*)cat\s*>>?\s*(\S+)\s*<<|(?:^|[;&]\s*)cat\s*<<\S+\s*>>?\s*(\S+)|(?:^|[;&]\s*)tee\s+(?:-a\s+)?(\S+)\s*<<", line)
+        end = next((i for i in range(k, len(lines)) if lines[i].strip() == m[2]), None) if to else None
+        if end is None:
+            continue
+        name = os.path.basename((to[1] or to[2] or to[3]).strip("'\""))
+        if name and name not in "\n".join(lines[:k - 1] + lines[end + 1:]) and line.count(name) == 1:
+            lines[k:end] = [""] * (end - k)
+            k = end + 1
+    return "\n".join(lines)
+
+
 def detaches(command):
+    command = _blank_notes(command)
     if WORDS.search(command):
         return True
     bare = QUOTED.sub("''", command)
