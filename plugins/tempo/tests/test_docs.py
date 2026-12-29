@@ -1153,8 +1153,6 @@ class StampConflictText(unittest.TestCase):
                       "a CI round that also changes code still runs its QA before its push"):
             self.assertIn(words, step)
         self.assertNotIn("smoke pass of every LIVE", step)
-        audit = self.text("agents/verifier.md", "## Mode AUDIT", "4. Repro guard")
-        self.assertEqual(audit.count("stamp-moves.txt") >= 2, True, audit)
 
 
 class OfferText(unittest.TestCase):

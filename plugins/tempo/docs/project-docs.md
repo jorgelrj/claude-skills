@@ -12,7 +12,7 @@ Read this before your first task on a repo. TEMPO's agents work from the project
 - The architect follows the ADRs and the conventions.
 - Reviewers treat rule-stating docs as rules (with `docs.rules: true`).
 - QA reads the QA harness or runbook before choosing how to check a criterion.
-- Triage, the investigator, the reproducer, builders and the verifier read them too.
+- Triage, the investigator, the reproducer and builders read them too.
 
 Tracked docs are read as the base commit holds them; uncommitted ones get a one-line warning. See `skills/config/SKILL.md` §2.6 for every key.
 

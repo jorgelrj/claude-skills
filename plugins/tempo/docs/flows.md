@@ -20,7 +20,7 @@ Read this to know which stages a task runs, where it stops for you, and what aut
 | Handoff | `architect` | `wo-NN.md` Work Orders with non-overlapping file scopes | every flow |
 | Build | `builder`, one per Work Order, in parallel | code, tests, `report-NN.md` | every flow |
 | Integrate | `tempo_integrate.py`, or `integrator` when there is something to decide | the task branch, `integration.md` | after each wave and each fix |
-| Review | `reviewer` per lens, then `verifier` | `review/<lens>-rN.md`, `findings-rN.md` | every flow |
+| Review | `reviewer` per lens, then `tempo_findings.py` | `review/<lens>-rN.md`, `findings-rN.md` | every flow |
 | QA | `qa` | `qa-rN.md` and evidence in `qa/` | every flow and lane |
 | Ship | (the orchestrator) | the pushed branch, the PR, `pr.md` | every flow |
 | CI-WAIT | (the orchestrator) | `findings-ci-N.md` per red round | unless `limits.ci_rounds` is 0 |
@@ -48,9 +48,9 @@ Triage sizes the task from the request; Explore re-sizes it from the files it ac
 | M | 4 to 8, one area | 2 scouts, Spec and Work Orders in one architect call, Build, correctness and spec review (plus security when it applies), QA, PR | ~25 min |
 | L | more than 8, a new design, schema or dependency | 3 scouts, Spec, spec pre-check, spec gate, parallel Build, three-lens review, QA, PR | 60+ min |
 
-- A pattern task, an M feature that copies a sibling feature, skips the per-order check and reviews at a lighter depth. QA still checks every criterion.
+- A pattern task, an M feature that copies a sibling feature, reviews at a lighter depth. QA still checks every criterion.
 - Locale and generated files do not count toward the size.
-- An S lane rises to M on evidence. After Handoff (and after each amend of its orders), when the orders hold more than 3 production files, or change a schema on real data, add a screen or flow design, or add a dependency, the lane becomes M: M's review depth, order check and time estimate. It does not go back for Explore or Spec, so its criteria stay the Work Order's. You get one line, `Lane S → M: <reason>`, kept in `.tempo/<task-id>/lane.md` until Ship copies it into the PR summary. A lane you set yourself (`--quick`, `--lane`) stays, with a note.
+- An S lane rises to M on evidence. After Handoff (and after each amend of its orders), when the orders hold more than 3 production files, or change a schema on real data, add a screen or flow design, or add a dependency, the lane becomes M: M's review depth and time estimate. It does not go back for Explore or Spec, so its criteria stay the Work Order's. You get one line, `Lane S → M: <reason>`, kept in `.tempo/<task-id>/lane.md` until Ship copies it into the PR summary. A lane you set yourself (`--quick`, `--lane`) stays, with a note.
 - A task past `limits.split_orders` Work Orders (default 4) or `limits.split_criteria` criteria (default 30) is cut into stacked slices of 1 to 3 orders. Each slice builds and gets a short review; slice n builds while slice n-1 is in review. One QA and one PR at the end.
 
 ## Where you are needed
@@ -75,8 +75,8 @@ Every stop comes with a recommended answer, so "yes" is always enough. A stop is
 | NO-REPRO | the bug did not reproduce within the budget | relay the questions for the reporter, or give more detail |
 | BEHAVIOUR-CHANGE | the fix changes intended behaviour | decide whether that is wanted |
 | OUT-OF-ORDER-DECISION | a builder's question cannot be answered without changing the goal | pick an option |
-| LOOP-LIMIT | review or QA passed its round limit | grant an extension round, ship open review findings as known risks, or re-spec |
-| FIX-CHAIN | fixes keep causing new findings in the same area | re-spec that area, ship as known risks, or revert the last fix |
+| LOOP-LIMIT | review or QA passed its round limit | grant an extension round, ship open review findings as known risks, or go back to the plan |
+| FIX-CHAIN | the last fix introduced a new blocking finding | go back to the plan for that area, cut that scope, or ship as known risks |
 | HARD-TO-UNDO | a new dependency, a migration on real data, secrets, a deploy, a force-push, deleting a remote branch | say yes or no |
 | MISSING-SOURCE | a linked ticket, design, doc or asset the work depends on cannot be opened | share it, name a stand-in per item, or drop those items |
 | CI-STUCK | the PR ran out of fix rounds, its checks did not move for an hour, or it cannot move without a person | watch it again, raise the CI round limit, or end the task |

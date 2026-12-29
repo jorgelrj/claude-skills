@@ -1,4 +1,4 @@
-"""The shell rules in the agent prompts: scratch folders removed by literal path (six), no zsh expansion flags (all ten).
+"""The shell rules in the agent prompts: scratch folders removed by literal path (five), no zsh expansion flags (all nine).
 
 Claude Code stops `cd ... && rm -rf <glob>` (#235), an rm of a variable set in the same command and `${(f)VAR}`
 (#307, #257) with a permission prompt even under bypassPermissions, so an agent that writes one waits on Jorge.
@@ -9,7 +9,7 @@ import unittest
 from pathlib import Path
 
 PLUGIN = Path(__file__).resolve().parents[1]
-AGENTS = ["reviewer", "qa", "builder", "reproducer", "verifier", "integrator"]  # those with a scratch line
+AGENTS = ["reviewer", "qa", "builder", "reproducer", "integrator"]  # those with a scratch line
 ALL = AGENTS + ["architect", "investigator", "scout", "triage"]  # every agent has the Bash tool
 
 
@@ -19,7 +19,7 @@ class AgentShellRules(unittest.TestCase):
         self.assertIn("\n## Rules", text, name)
         return text, text.split("\n## Rules", 1)[1].split("\n## ", 1)[0].splitlines()
 
-    def test_six_agents_rules_sections_have_the_scratch_rule(self):
+    def test_five_agents_rules_sections_have_the_scratch_rule(self):
         need = ("mktemp -d", "literal absolute path", "later call", "cd X && rm -rf <glob>", "Never")
         for name in AGENTS:
             with self.subTest(agent=name):

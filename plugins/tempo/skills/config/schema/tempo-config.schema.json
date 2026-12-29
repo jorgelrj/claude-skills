@@ -180,6 +180,16 @@
           "type": "string",
           "description": "Path to a markdown file used as the PR body layout, relative to the repo root. Default: .github/pull_request_template.md when present."
         },
+        "review_max_lines": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "Changed lines above which TEMPO says that the PR is too large to review well and advises a split, in the progress line, the PR body and the final message. It never stops a run. Tests count, lockfiles and generated files do not. 0: off. Default 2000."
+        },
+        "review_max_files": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "The same for changed files. 0: off. Default 100."
+        },
         "required_checks": {
           "type": "array",
           "items": {"type": "string", "pattern": "^[^;&|`$()<>\\s,\"']+$"},

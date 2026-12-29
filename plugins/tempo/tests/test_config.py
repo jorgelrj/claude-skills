@@ -1268,6 +1268,26 @@ class Config(unittest.TestCase):
         for key in ("state.db.backend", "state.db.location", "state.db.password_env"):
             self.assertEqual(rows.get(key, [None])[0], "machine", key)
 
+    def test_pr_size_warns_and_leaves_out_lockfiles_and_generated_files(self):
+        def git(*args):
+            return subprocess.run(["git", "-C", str(self.repo), "-c", "user.email=t@example.test", "-c", "user.name=t", *args],
+                                  capture_output=True, text=True, check=True).stdout.strip()
+
+        def commit(**files):
+            for name, lines in files.items():
+                p = self.repo / name.replace("__", ".")
+                p.write_text("x\n" * lines)
+                git("add", str(p))
+            git("commit", "-q", "-m", "x")
+            return git("rev-parse", "HEAD")
+        base = commit(a__py=1)
+        head = commit(b__py=30, test_b__py=20, yarn__lock=5000, model__g__dart=5000)
+        size = ("pr-size", "--base", base, "--head", head)
+        self.assertEqual(self.cfg(*size).strip(), "PR-SIZE: OK  LINES: 50 of 2000  FILES: 2 of 100")
+        (self.repo / ".tempo" / "config.yaml").write_text("version: 1\npr:\n  review_max_lines: 40\n  review_max_files: 0\n")
+        self.assertEqual(self.cfg(*size).strip(), "PR-SIZE: OVER  LINES: 50 of 40  FILES: 2 of off")
+        self.assertIn("PR-SIZE: UNKNOWN", self.cfg("pr-size", "--base", "nope", "--head", head))
+
     def test_keys_name_the_file_and_record_keeps_a_rerun_unchanged(self):
         local = self.repo / ".tempo" / "config.local.yaml"
         local.write_text("limits:\n  max_parallel_builders: 1\n")
@@ -1278,7 +1298,7 @@ class Config(unittest.TestCase):
         self.assertEqual(rows["docs.rules"]["file"], "default")
         self.assertEqual({r["flag"] for r in rows.values()}, {"UNRECORDED"})
         self.cfg("keys", "limits.qa", code=1)  # a prefix matches whole parts: limits.qa is not limits.qa_rounds
-        self.assertEqual(len(self.cfg("keys", "pr", "distill").splitlines()), 17)
+        self.assertEqual(len(self.cfg("keys", "pr", "distill").splitlines()), 19)
         self.assertEqual(self.cfg("keys", "limits.qa_rounds"), "limits.qa_rounds\t3\tdefault\t-\tUNRECORDED\n")
         self.cfg("keys", "nothing", code=1)
 

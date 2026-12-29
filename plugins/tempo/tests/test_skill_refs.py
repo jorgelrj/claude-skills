@@ -12,7 +12,7 @@ PLUGIN = Path(__file__).resolve().parents[1]
 ORCH = _skill.ORCH
 REFERENCES = ORCH / "references"
 # A number after one of these is another document's: `docs skill §7.8`, `triage-rubric 3.11.6`, `resume step 4.2`, `qa 1.4.1`.
-OTHERS = re.compile(r"(?:rubric|review-rules|document-standard|skill|config|qa|resume|architect|builder|integrator|verifier|reviewer|"
+OTHERS = re.compile(r"(?:rubric|review-rules|document-standard|skill|config|qa|resume|architect|builder|integrator|reviewer|"
                     r"triage|campaign|fleet|HANDOFF|SPEC|AMEND|PLAN|MERGE|before|TEMPO|older than)(?: step)?s?,? *§? *$")
 NUMBER = re.compile(r"(?<![\w.#/-])(\d+(?:\.\d+)+)(?![\w%])")
 LIMIT = 215_000

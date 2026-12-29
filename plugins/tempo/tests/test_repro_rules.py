@@ -5,7 +5,7 @@ from pathlib import Path
 PLUGIN = Path(__file__).resolve().parents[1]
 ORCH = PLUGIN / "skills" / "orchestrator" / "SKILL.md"
 STATE = PLUGIN / "skills" / "orchestrator" / "scripts" / "tempo_state.py"
-VERIFIER = PLUGIN / "agents" / "verifier.md"
+REVIEWER = PLUGIN / "agents" / "reviewer.md"
 REPRODUCER = PLUGIN / "agents" / "reproducer.md"
 INTEGRATOR = PLUGIN / "agents" / "integrator.md"
 TEMPLATE = PLUGIN / "skills" / "artifact-templates" / "templates" / "repro.md"
@@ -56,18 +56,12 @@ class ReproRulesTest(unittest.TestCase):
         self.assertIn("- Test source:", t)
         self.assertIn("recorded in §2 Test source and Test blob", t)
 
-    def test_verifier_repro_change_replies_source_next_to_blob(self):
-        t = text(VERIFIER)
-        step4 = [l for l in t.splitlines() if l.startswith("4. Write nothing.")]
-        self.assertEqual(len(step4), 1)
-        self.assertIn("SOURCE:", step4[0])
-        self.assertIn("BLOB:", step4[0])
-        self.assertIn("only the hunks inside the named test", t)
-
-    def test_verifier_audit_check_4_runs_the_helper(self):
-        c = line(VERIFIER, "4. Repro guard")
-        for w in ("tempo_repro.py", "Test source", "blob"):
-            self.assertIn(w, c)
+    def test_the_repro_change_lens_replies_source_next_to_blob(self):
+        reply = line(REVIEWER, "- REPRO-CHANGE: `REPRO-CHANGE: FOLLOWS-BASE")
+        self.assertIn("SOURCE:", reply)
+        self.assertIn("BLOB:", reply)
+        self.assertIn("6.3 REPRO-CHANGE, instead of steps 2 to 7. Write nothing", text(REVIEWER))
+        self.assertIn("only the hunks inside the named test", text(REVIEWER))
 
     def test_integrator_reports_the_source_hash(self):
         i = line(INTEGRATOR, "5.1 Reproduction test given")

@@ -61,6 +61,8 @@ pr:
   reviewers: []           # whose comment verdict CI-WAIT reads: [{login, blocked: [texts], suggestions: [texts], approved: [texts]}]
   reviewer_wait_minutes: 30  # how long CI-WAIT waits for their answer, from the push or the last check's end
   open_findings: block    # their new comments under a verdict that is not blocked: block (handle each) | list (only report)
+  review_max_lines: 2000  # a PR with more changed lines is named as too large to review well; never stops a run; 0: off
+  review_max_files: 100   # the same for its files. Tests count, lockfiles and generated files do not
   qa_comment: true        # post the QA report the push rests on as a PR comment, screenshots attached (orchestrator 3.12.2)
 worktree:
   copy: []
@@ -82,7 +84,7 @@ limits:
   repro_minutes: 30
   split_orders: 4         # more Work Orders than this: HANDOFF splits the task into stacked slices (0 = off)
   split_criteria: 30      # more criteria than this also splits (0 = off)
-  order_check: true       # quick review of each Work Order's diff before it integrates (M and L lanes)
+  order_check: true       # quick review of a Work Order whose diff is sensitive and that a later order builds on (L lane)
   spec_slice_kb: 30       # Spec larger than this: each order carries the terms and design it needs (0 = off)
   heavy_max_load: 1.5     # a heavy run waits, holding its slot, while the 1-minute load per CPU is above this (0 = off)
   heavy_min_free_mb: 0    # ...or while free memory is under this many MB (0 = off)

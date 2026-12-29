@@ -143,10 +143,12 @@ Usage: tempo_state.py <command> <task-dir> [args]
                                                   limits.order_check says so); refused on a workspace task, parent
                                                   or child. Then writes the D-n and an A-n that names it)
   reviews   <dir> --head H [--repo R] [--order-check] [--record] [--accepts DIR ...]
-                                                 (the review audit, verifier AUDIT check 6: whether every review
+                                                 (the review audit, tempo_audit.py check 6: whether every review
                                                   lens the task owes ran, and whether the newest reviewed head
                                                   covers H. Owed lenses come from the lane, pattern, Critical and
-                                                  slice flags as they are now (review-rules §2, 2.2): only a FULL
+                                                  slice flags as they are now (review-rules §2, 2.2), and security
+                                                  from tempo_sensitive.py on the diff (a task whose state has
+                                                  flow_rules 2): only a FULL
                                                   round with every owed lens clears a debt; NARROW, ci and qa
                                                   rounds owe their own lenses and clear nothing. A lens ran when
                                                   review/<lens>-<round>.md exists and an `agent start` wrote it
@@ -154,8 +156,8 @@ Usage: tempo_state.py <command> <task-dir> [args]
                                                   knew: `agent start|done` and `reviews --record` keep each id the
                                                   metadata names in `agents_seen`, so a review outlives
                                                   Claude Code's cleanup of old sessions.
-                                                  --order-check: M and L tasks that are not pattern tasks also owe
-                                                  review/order-NN.md per order. Prints MISSING: and UNREVIEWED:
+                                                  --order-check: each order marked `wo WO-NN --check owed` also
+                                                  owes review/order-NN.md. Prints MISSING: and UNREVIEWED:
                                                   lines, a `RESOLUTION: BOOKKEEPING|ADDS-ONLY|REWRITES <path> | why`
                                                   line per unreviewed file (its change against the reviewed head:
                                                   ADDS-ONLY keeps every reviewed line, byte for byte and in order,
@@ -209,7 +211,7 @@ Usage: tempo_state.py <command> <task-dir> [args]
                                                   voids what ran on H: the review and QA files written since move to
                                                   void/<H>/ and the review count is given back. Another head voids
                                                   the open one first; the same head again changes nothing)
-  wo        <dir> WO-NN [--worktree P] [--branch B] [--status S]
+  wo        <dir> WO-NN [--worktree P] [--branch B] [--status S] [--check owed|no]
                                                  (an order issued again after DONE starts a new timed run)
   wait      <dir> ESC-FILE | --clear            (a wait stops the task's services: tempo_procs.py teardown --services-only,
                                                  and prints, last, the line the question to Jorge starts with:
@@ -217,6 +219,7 @@ Usage: tempo_state.py <command> <task-dir> [args]
                                                  A new wait sets waiting_since and wait_kind (--kind question|external|pause;
                                                  else external for pr.md at CI-WAIT, else question) and starts tempo_notify.py
                                                  alert, detached; --clear removes them and notified_via, and starts close.
+                                                 --clear is refused while the esc file has an empty §6 Answer.
                                                  --refused WHY: the answer does not count: the same question is asked again
                                                  as a new wait of the same kind, and WHY goes to Jorge with it
   notified  <dir> --seq N --step S --channel C --result R
@@ -284,6 +287,7 @@ from tempo_db import shown  # noqa: E402,F401 - for the scripts that may not imp
 import tempo_os  # noqa: E402
 import tempo_procs  # noqa: E402
 import tempo_python  # noqa: E402
+import tempo_sensitive  # noqa: E402
 import tempo_ticket  # noqa: E402
 from tempo_db import NotImported, StoreError, utc_text  # noqa: E402,F401  (callers get them from here)
 
@@ -959,7 +963,7 @@ def fix_only_note(c):
 
 def failed_on_fixes_only(path):
     """True when every finding a FAIL findings file fails on (a §2 HIGH or MEDIUM not left open in §5) is marked
-    INTRODUCED BY the last round's fix (verifier 6.1): the round failed on the fix, not on the design (#201)."""
+    INTRODUCED BY the last round's fix (review-rules 4.7): the round failed on the fix, not on the design (#201)."""
     try:
         text = path.read_text()
     except OSError:
@@ -1042,6 +1046,9 @@ def void_overlap(d, st):
     return f"VOID: the review and QA of {o['head']} count for nothing ({len(moved)} files moved to void/); run them again on the new head"
 
 
+# The rules a task started with, kept by `init`. 2: sensitive code owes a security review. No key: an older task, which
+# finishes with the checks it started with.
+FLOW_RULES = 2
 GATE_FILES = {"GATE-SPEC": "spec.md", "GATE-PLAN": "plan.md"}
 
 
@@ -1080,20 +1087,19 @@ def costly_source(d, question, source, kind=""):
     return None
 
 
-# The review audit (`reviews`, verifier AUDIT check 6). Lens files are review/<lens>-<round>.md, lowercase.
+# The review audit (`reviews`, tempo_audit.py check 6). Lens files are review/<lens>-<round>.md, lowercase.
 FULL_LENSES = {"QUICK": ["correctness"], "STANDARD": ["correctness", "spec"], "DEEP": ["correctness", "security", "spec"],
                "SLICE": ["correctness"]}
 LANE_DEPTH = {"S": "QUICK", "M": "STANDARD", "L": "DEEP"}
 LENSES = ("correctness", "security", "spec")
 ROUND_FILE = re.compile(r"^findings-(?:r(\d+)|ci-(\d+)-review|qa-(\d+))\.md$")
 DIFF_LINE = re.compile(r"^\s*-\s*Diff:\s*`?([0-9a-fA-F]{4,64})`?\s*\.\.\.?\s*`?([0-9a-fA-F]{4,64})`?", re.M)
+FIX_LINE = re.compile(DIFF_LINE.pattern.replace("Diff:", "Fix diff:"), re.M)
 NO_CODE = re.compile(r"(\.(md|markdown|txt|rst|png|jpe?g|gif|svg|webp)$|(^|/)LICENSE[^/]*$)", re.IGNORECASE)
 # Not production code: test files (tempo_config.py TEST_GLOBS), what a test folder holds (helpers, fixtures,
 # snapshots) and CI configuration. A CI round whose fix diff touches only these runs no review (orchestrator 3.12.1 step 5).
 NOT_PRODUCTION = re.compile(
-    r"((^|/)[^/]*(_test\.[^/]+|\.test\.[^/]+|\.spec\.[^/]+|Test\.(java|kt))$|(^|/)test_[^/]*\.py$"
-    r"|(^|/)(test|tests|__tests__|spec|integration_test|testdata|fixtures|__fixtures__|__snapshots__)/"
-    r"|^\.github/workflows/|^\.circleci/|^\.buildkite/|^\.gitlab-ci\.ya?ml$|^\.travis\.ya?ml$"
+    "(" + tempo_sensitive.TESTS + r"|^\.github/workflows/|^\.circleci/|^\.buildkite/|^\.gitlab-ci\.ya?ml$|^\.travis\.ya?ml$"
     r"|^azure-pipelines\.ya?ml$|^bitbucket-pipelines\.ya?ml$|(^|/)Jenkinsfile$)")
 # Where Claude Code keeps subagent metadata: the session's own config dir, which CLAUDE_CONFIG_DIR may move (#284).
 SUBAGENTS = os.environ.get("TEMPO_SUBAGENTS") or str(
@@ -1178,12 +1184,37 @@ def depth_of(d, st):
     return LANE_DEPTH.get(st.get("lane") or "", "STANDARD")
 
 
-def owed_full(d, st):
+def owed_full(d, st, sensitive=False):
+    """(depth, the lenses a FULL round owes). `sensitive`: the reviewed change holds something tempo_sensitive.py names."""
     depth = depth_of(d, st)
     owed = list(FULL_LENSES[depth])
-    if st.get("critical") and depth != "SLICE" and "security" not in owed:  # review-rules 2.2
+    if (st.get("critical") or sensitive) and depth != "SLICE" and "security" not in owed:  # review-rules 2.2
         owed.insert(1, "security")
     return depth, owed
+
+
+def sensitive_in(repo, base, head):
+    """`<CODE> <first path>` of what makes base..head sensitive (`... and <n> more` codes), or ''. A git error counts."""
+    try:
+        hits = tempo_sensitive.find(repo, base, head)
+    except tempo_sensitive.Fail as e:
+        return f"unknown ({e})"
+    first = {}
+    for code, path, *_ in hits:
+        first.setdefault(code, path)
+    return ", ".join(f"{c} {first[c]}" for c in tempo_sensitive.codes(hits))
+
+
+def answered(path):
+    """Whether an escalation's §6 Answer holds something. A file with no such section (not of the template) counts as one."""
+    try:
+        text = Path(path).read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return True
+    if not re.search(r"^##\s+6\s", text, re.M):
+        return True
+    said = section(text, 6).strip()
+    return bool(said) and not re.fullmatch(r"[-*\s]*(?:NIL\.?|\{\{.*\}\})", said, re.S | re.I)
 
 
 def known_agent(aid, cache={}):
@@ -1333,7 +1364,7 @@ def carried(repo, rbase, rhead, now_base, head, path):
     return r.returncode == 0 and r.stdout == b"".join(cur)
 
 
-# How a file changed since the newest reviewed head (verifier AUDIT check 6, #198). Only the first two let autopilot
+# How a file changed since the newest reviewed head (AUDIT check 6, #198). Only the first two let autopilot
 # accept the head (orchestrator 4.5.2): neither removes, moves or edits a line the review saw.
 RESOLUTION_CLASSES = ("BOOKKEEPING", "ADDS-ONLY", "REWRITES")
 ACCEPTABLE_CLASSES = ("BOOKKEEPING", "ADDS-ONLY")
@@ -1553,8 +1584,26 @@ def review_audit(d, st, head, repo, order_check, accepts_from=()):
     rounds.sort(key=lambda r: (r[0], r[1]))
     depth, owed = owed_full(d, st)
     full = [i for i, r in enumerate(rounds) if r[2] == "FULL"]
+
+    def range_of(text):
+        """What a round reviewed: its fix diff, else its diff."""
+        m = FIX_LINE.search(section(text, 1)) or DIFF_LINE.search(section(text, 1))
+        return m.groups() if m else ("", "")
+
+    # Sensitive code owes the security lens (review-rules 2.2), in a task that started with the rule. One look at the whole
+    # change; only when it holds something is each round's own diff looked at, since a fix may have brought it in.
+    asks = {}  # round index -> what makes its diff sensitive
+    if int(st.get("flow_rules") or 1) >= 2 and depth != "SLICE":
+        base = st.get("base_commit")
+        base = commit_of(repo, base) if base not in (None, "", "NIL") else ""
+        whole = sensitive_in(repo, (git(repo, "merge-base", base, full_head) or "").strip() or base, full_head)
+        if whole:
+            asks = {i: sensitive_in(repo, *range_of(rounds[i][4])) for i in range(full[-1] if full else 0, len(rounds))}
+            if not full or not any(asks.values()):  # no round's diff shows it: the FULL round owes it
+                asks[full[-1] if full else -1] = whole
     if not full:
-        missing.append(f"r1 {' '.join(owed)} (no FULL review round)")
+        owed = owed_full(d, st, bool(asks.get(-1)))[1]
+        missing.append(f"r1 {' '.join(owed)} (no FULL review round{'; sensitive: ' + asks[-1] if asks.get(-1) else ''})")
     start = full[-1] if full else len(rounds)
     since = rounds[start][0] if full else 0
     # A round whose reviewers wrote files after the newest FULL round, with no findings file, is not a finished review.
@@ -1566,13 +1615,12 @@ def review_audit(d, st, head, repo, order_check, accepts_from=()):
             missing.append(f"{m.group(1)} findings (review files but no findings file)")
     for i in range(start, len(rounds)):
         _, tag, kind, f, text = rounds[i]
-        want = list(owed) if kind == "FULL" else ["correctness"]
+        want = owed_full(d, st, bool(asks.get(i)))[1] if kind == "FULL" else ["correctness", *(["security"] if asks.get(i) else [])]
         if kind == "NARROW" and tag.startswith("r"):  # review-rules 2.1.1: plus each lens with a confirmed finding last round
             prev = d / f"findings-r{int(tag[1:]) - 1}.md"
             if prev.is_file():
-                for lens in re.findall(r"^###\s+F-\d+:.*?Lens:\s*([A-Za-z-]+)", section(prev.read_text(encoding="utf-8", errors="replace"), 2), re.M):
-                    if lens.lower() in LENSES and lens.lower() not in want:
-                        want.append(lens.lower())
+                for lens in re.findall(r"^###\s+F-\d+:.*?Lens:\s*([A-Za-z, -]+)", section(prev.read_text(encoding="utf-8", errors="replace"), 2), re.M):
+                    want += [x for x in re.findall(r"[a-z-]+", lens.lower()) if x in LENSES and x not in want]
         listed = re.search(r"^\s*-\s*Lenses:\s*(.*)$", section(text, 1), re.M)
         for lens in re.findall(r"[A-Za-z]+", listed.group(1)) if listed else []:
             if lens.lower() in LENSES and lens.lower() not in want:
@@ -1580,9 +1628,11 @@ def review_audit(d, st, head, repo, order_check, accepts_from=()):
         for lens in want:
             why = ran(f"{lens}-{tag}")
             if why:
-                missing.append(f"{tag} {lens} ({why})")
-    if order_check and depth in ("STANDARD", "DEEP") and not st.get("pattern"):
-        for wo in sorted(st.get("work_orders") or {}):
+                missing.append(f"{tag} {lens} ({why}{'; sensitive: ' + asks[i] if lens == 'security' and asks.get(i) else ''})")
+        if (d / "review" / f"check-{tag}.md").is_file() and (why := ran(f"check-{tag}")):  # it dropped or kept a HIGH
+            missing.append(f"{tag} the check of its HIGH findings ({why})")
+    if order_check:
+        for wo in sorted(k for k, v in (st.get("work_orders") or {}).items() if v.get("check") == "owed"):
             n = re.search(r"(\d+)$", wo)
             why = ran(f"order-{n.group(1)}") if n else "bad order id"
             if why:
@@ -5270,7 +5320,7 @@ def _edit(a, d, st, slow, out):
             st["overlap"] = {"head": head, "files": overlap_files(d), "took": None}
     elif a.cmd == "wo":
         cur = st["work_orders"].setdefault(a.wo, {})
-        for k in ("worktree", "branch", "status"):
+        for k in ("worktree", "branch", "status", "check"):
             if getattr(a, k): cur[k] = getattr(a, k)
         if a.status in ("ISSUED", "BUILDING") and cur.get("finished"):
             cur.setdefault("runs", []).append([cur["started"], cur["finished"]])  # a fix run after DONE
@@ -5289,6 +5339,9 @@ def _edit(a, d, st, slow, out):
             cur.pop("finished", None)
     elif a.cmd == "wait":
         if a.clear:
+            if re.fullmatch(r"esc-\d+\.md", Path(st.get("waiting") or "").name) and not answered(d / st["waiting"]):
+                sys.exit(f"tempo_state: {st['waiting']} has no answer: write it in its §6 Answer first, then clear the wait "
+                         "(orchestrator 4.3)")
             if st.get("waiting") and int(st.get("wait_seq") or 0):
                 out.notify_job = ("close", int(st["wait_seq"]))
             for k in ("waiting_since", "wait_kind", "notified_via", "refused"):
@@ -5410,13 +5463,13 @@ def _edit(a, d, st, slow, out):
             if label.startswith("reviewer-") and not re.search(r"(?:^|/)review/[^/]+\.md$", output):
                 sys.exit(f"tempo_state: agent start: a reviewer's --output is the review file it writes "
                          f"(review/<lens>-r<N>.md, review/order-<NN>.md), not '{output}': the review audit "
-                         "(`reviews`, verifier AUDIT check 6) reads it there. The Agent tool's live output file goes "
+                         "(`reviews`, AUDIT check 6) reads it there. The Agent tool's live output file goes "
                          "to `watch --file` (orchestrator 2.7.0)")
             st["agents"][aid] = {"label": label, "output": output, "prompt": prompt, "started": now()}
             out.agents.append({"id": aid, "label": label, "output": output, **({"prompt": prompt} if prompt else {})})
             n = st["counters"].get("review_open")
             if n and re.search(rf"(^|/)(review/[^/]+-r{n}|findings-r{n})\.md$", output):
-                st["counters"].pop("review_open")  # the round's first reviewer (or its verifier) started
+                st["counters"].pop("review_open")  # the round's first reviewer started
         if a.action == "done":
             for aid in a.id:
                 st["agents"].pop(aid, None)
@@ -5689,6 +5742,7 @@ def _run(argv, importing):
     b.add_argument("--next", help="the next step, in the same write, when the round counts; {n} is the new count")
     w = sp.add_parser("wo"); w.add_argument("dir"); w.add_argument("wo")
     w.add_argument("--worktree"); w.add_argument("--branch"); w.add_argument("--status", choices=WO_STATUSES)
+    w.add_argument("--check", choices=["owed", "no"], help="owed: a sensitive L order that a later order builds on gets review/order-NN.md (orchestrator 3.8)")
     ov = sp.add_parser("overlap"); ov.add_argument("dir"); ov.add_argument("--head", required=True)
     wt = sp.add_parser("wait"); wt.add_argument("dir"); wt.add_argument("file", nargs="?"); wt.add_argument("--clear", action="store_true")
     wt.add_argument("--kind", choices=WAIT_KINDS, help="what the wait is for (default: external at CI-WAIT on pr.md, else question)")
@@ -5718,7 +5772,7 @@ def _run(argv, importing):
     sh = sp.add_parser("show"); sh.add_argument("dir"); sh.add_argument("--json", action="store_true")
     rv = sp.add_parser("reviews"); rv.add_argument("dir"); rv.add_argument("--head", required=True, help="the head the audit checks")
     rv.add_argument("--repo", help="the repo the commits are in (default: the folder that holds .tempo/)")
-    rv.add_argument("--order-check", action="store_true", help="limits.order_check is true: M and L orders owe review/order-NN.md")
+    rv.add_argument("--order-check", action="store_true", help="limits.order_check is true: orders marked `wo --check owed` owe review/order-NN.md")
     rv.add_argument("--record", action="store_true", help="keep the result with the task (review_audit) and as an event")
     rv.add_argument("--accepts", action="append", default=[], metavar="DIR",
                     help="also pass a head this task folder's decisions.md accepts for check 6 (a workspace child: the workspace task folder)")
@@ -5756,7 +5810,7 @@ def _run(argv, importing):
             print(f"LEDGER: {tempo_ticket.path(d, a.key).as_posix()}" if tempo_ticket.link(d, a.key, tid)
                   else f"LEDGER: NIL (no ledger for {a.key} yet: tempo_ticket.py init, unless its parent ticket has one: orchestrator 1.6.4.5)")
         return 0
-    if a.cmd == "reviews" and not a.record:  # the verifier's read-only AUDIT check 6: no event, no write
+    if a.cmd == "reviews" and not a.record:  # read-only: no event, no write
         result, missing, unreviewed, notes, classes = review_audit(d, load(d), a.head, review_repo(d, a.repo), a.order_check, a.accepts)
         print_audit(result, missing, unreviewed, notes, classes)
         return 1 if result == "FAIL" else 0
@@ -5797,6 +5851,7 @@ def _run(argv, importing):
         st = new_state(a.task, a.flow, a.title if a.parent else ticket_title(a.task, a.title), a.base_branch, a.base_commit, a.task_branch, a.mode,
                        a.parent, a.review_limit, a.qa_limit, a.review_extensions, a.autopilot, a.ci_limit)
         st["next"] = f"Run {st['stage']}"
+        st["flow_rules"] = FLOW_RULES
         if a.flow in REPORT_FLOWS and (a.parent or a.mode != "FULL" or a.explain or a.draft or a.pr_base or a.from_task):
             sys.exit(f"tempo_state: flow {a.flow} reports only: no --parent, --mode PLAN-ONLY, --explain, --draft, --pr-base or --from")
         if a.draft and (a.parent or a.flow == "WORKSPACE"):

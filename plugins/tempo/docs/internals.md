@@ -9,20 +9,20 @@ Read this when you change TEMPO itself, or need to know which file does what. Ar
 - The main session is the orchestrator. Subagents cannot start other subagents, so the orchestrator starts every agent, including the parallel scouts, builders and reviewers. Its rules are `skills/orchestrator/SKILL.md`.
 - Agents hand work to each other only through structured markdown documents in `.tempo/<task-id>/`: fixed numbered sections per document type, tagged criteria and findings (`AC-n`, `F-n`), and exact paths and commands. The templates are in `skills/artifact-templates/templates/`; `check_doc.py` checks their structure.
 - A run that stops for you prints a message whose first line is `TEMPO WAITING: <task-id> <stage> <file>` (the line `tempo_state.py wait` prints), asks with AskUserQuestion when the session has it and is not a fleet worker. The same `wait` sends the alert through the notifier (`tempo_notify.py`) to the channels you configured (Pushover, Slack, the desktop banner; [the README](../README.md#notifications)); a push notification from the model is only a backup, sent when the tool is at hand. A fleet or campaign worker's question is held while a session watches it, and such a worker sends no model push ([the README](../README.md#notifications)). A progress line never holds a question. A watcher can match that line, poll `tempo_dash.py list --json` (`state.status` is `WAITING-ON-JORGE`, `state.waiting` the file), or poll the dashboard's `/api/tasks`.
-- Judges never edit: `guard_write.py` holds the reviewer, verifier, QA and scout to their own documents ([safety.md](safety.md)).
+- Judges never edit: `guard_write.py` holds the reviewer, QA and scout to their own documents ([safety.md](safety.md)).
 - Each builder gets its own git worktree at `.tempo/worktrees/<task-id>-wo-NN` on a local work-order branch (default `tempo/{name}-wo-{nn}`: `tempo/AV-1-wo-01` for `feat/AV-1`), prepared by the config's `worktree:` steps. The integrate script merges them into the task branch (`git.branch`, default `{type}/{ticket}` or the repo's own convention), which becomes the PR branch and is the only branch pushed.
 - After a compaction, `hooks/reorient.py` reminds the session of each open task's stage, the orchestrator sections to re-read and the next action; orchestrator §7.5 says what to do with it.
 - An agent's reply whose file write was refused starts `WRITE-REFUSED: <path>` and carries the whole file; the orchestrator saves it (document-standard §7).
 
 ## Models
 
-Each agent's model is set in its frontmatter: `opus` for the architect, investigator, reproducer, reviewer, verifier and QA; `sonnet` for triage, scout, builder and integrator. The orchestrator passes `sonnet` only where it names an override (orchestrator §5.8): the architect in S and M and on an L amend with only LOW notes, the correctness and spec reviewers in S and M on diffs of 150 lines or fewer, the per-order reviewer, and the verifier on 3 candidates or fewer with none HIGH, on an all-LOW round, and in mode AUDIT. The investigator, reproducer, security reviewer and QA stay on Opus.
+Each agent's model is set in its frontmatter: `opus` for the architect, investigator, reproducer, reviewer and QA; `sonnet` for triage, scout, builder and integrator. The orchestrator passes `sonnet` only where it names an override (orchestrator §5.8): the architect in S and M and on an L amend with only LOW notes, the correctness and spec reviewers in S and M on diffs of 150 lines or fewer, and the per-order reviewer. The investigator, reproducer, security reviewer and QA stay on Opus.
 
 ### Agent effort
 
 Plugin agents honour `effort:` in their frontmatter. This was measured on Claude Code 2.1.351 with a throwaway probe plugin: two plugin agents with `effort: low` and `effort: max`, run headless with `claude -p --plugin-dir`. Each subagent transcript recorded its frontmatter effort, and the debug log showed no "ignored for plugin agents" warning. The Agent tool also takes a per-call `effort`.
 
-No agent has an `effort:` line yet, so they all run at the session's effort. Lowering one needs proof that outcomes hold: replay 3 to 5 past S and M tasks with the reviewer, verifier and architect at `effort: medium`, compare their findings and QA results, and change the frontmatter only if they match. `test_agents.py` fails on a frontmatter key Claude Code does not apply to plugin agents.
+No agent has an `effort:` line yet, so they all run at the session's effort. Lowering one needs proof that outcomes hold: replay 3 to 5 past S and M tasks with the reviewer and architect at `effort: medium`, compare their findings and QA results, and change the frontmatter only if they match. `test_agents.py` fails on a frontmatter key Claude Code does not apply to plugin agents.
 
 ## Task state
 
@@ -71,7 +71,8 @@ Keys added in 0.44.0: `pr_base` and `draft` (`--base`, `--draft`), `from` (`--fr
 | `wo-NN.md`, `report-NN.md` | architect, builders | Work Orders and their reports |
 | `integration.md` | `tempo_integrate.py` | merge result, the runs, and what did not run |
 | `base-moves.jsonl`, `stamp-moves.txt` | `tempo_integrate.py`, `tempo_base.py` | each move onto a newer base with the files both sides changed; the moves over which the last QA pass still holds |
-| `review/<lens>-rN.md`, `findings-rN.md` | reviewers, verifier | raw and verified findings per round |
+| `review/<lens>-rN.md`, `findings-rN.md` | reviewers, `tempo_findings.py` | raw and merged findings per round |
+| `review/check-rN.md` | reviewer (lens HIGH-CHECK) | the second look at each HIGH candidate of a round |
 | `qa-rN.md`, `qa/` | QA | the QA report per round, evidence |
 | `esc-N.md`, `decisions.md` | orchestrator, `tempo_state.py decide` | each stop and its answer; what autopilot accepted |
 | `pr.md` | orchestrator | the PR body |
@@ -92,7 +93,6 @@ Keys added in 0.44.0: `pr_base` and `draft` (`--base`, `--draft`), `from` (`--fr
 | `agents/builder.md` | Builds one Work Order in its own worktree: preflight, stop on anything unclear, test-first build, report; fixes findings. |
 | `agents/integrator.md` | Resolves a merge conflict or places a failure when `tempo_integrate.py` hands one over, then runs the script again; does a rebase the script gave up on. |
 | `agents/reviewer.md` | Reviews the diff through one lens, or pre-checks a Spec; writes candidate findings only. |
-| `agents/verifier.md` | Checks, dedupes, ranks and assigns findings; judges a changed repro test; audits the run before the PR opens. |
 | `agents/qa.md` | Runs the product and checks each criterion at its depth, with evidence; in JOINT mode checks a workspace task's branches together; in STANDALONE mode runs `/tempo:qa` on any PR and sends failures to its author. |
 
 ## Skills
@@ -126,7 +126,9 @@ All are Python, standard library only, except `tempo_config.py` (PyYAML, jsonsch
 | `orchestrator/scripts/tempo_spec_slice.py` | copies the Spec's criteria into the Work Orders word for word; each in exactly one order |
 | `orchestrator/scripts/tempo_integrate.py` | the integrate: merges the orders, runs the affected tests, typecheck and lint, compares a failure with the base, writes the report; hands over a conflict or a failure it cannot place; `--kind REBASE` moves the task onto a newer base |
 | `orchestrator/scripts/tempo_affected.py` | the one lookup of the tests a change affects, and which command is a whole folder or suite |
-| `orchestrator/scripts/tempo_audit.py` | the audit checks before the PR that a script can decide; passes or hands over to the verifier |
+| `orchestrator/scripts/tempo_audit.py` | the whole audit after QA, before the PR and before a push: decisions, escalations, QA, repro test, docs, reviews |
+| `orchestrator/scripts/tempo_sensitive.py` | which changed lines delete, open access, hold secrets, touch money, migrate, run commands or kill processes: they owe a security review |
+| `orchestrator/scripts/tempo_findings.py` | `merge`: one findings file from the reviewers' candidates, with owners, and what comes next (PASS, FIX or PLAN) |
 | `orchestrator/scripts/tempo_base.py` | fetches the base and fast-forwards the local branch, or stops; `moved` lists the files a task and its new base both changed; `carry` keeps a QA pass over a base update; `pick` finds the base of a task that needs unmerged work, `below` says whether that work moved, `link` puts the PRs into one GitHub stack; its `out_of_line` finds the ended tasks whose PR lacks the last push of the PR below it, for the waiting list |
 | `orchestrator/scripts/tempo_baseline.py` | which tests and checks already fail on the base commit; reads the failing names from a log |
 | `orchestrator/scripts/tempo_ci.py` | CI-WAIT: watches a PR until it is green and quiet, keeps which checks are red on the base (`.tempo/baselines/base-red.json`, shared by the repo's tasks), collects what a red check says, reads approvals, settles several PRs; `snapshot` takes one read-only look at each PR |
@@ -178,6 +180,6 @@ Up to 0.5.0 every handoff followed an aviation-style standard (numbered paragrap
 - Whether MISSING-SOURCE stops for things you would rather TEMPO stand in for, and whether the `decide` text check refuses real decisions; both show in a run's `esc-*.md` files and stderr.
 - Whether slugs read well as branch names, and whether outward text still names a local id: `git log --all | grep -E 'T-[0-9]+'` finds leftovers.
 - How often a fixup cannot be folded because a later commit touches the same lines.
-- How often verifiers tag a finding STATE, and whether the fix-of-fix threshold (2 introduced findings in one round) is right.
+- How often reviewers tag a finding STATE, and whether one introduced blocking finding is the right point to go back to the plan.
 - Stage log minutes for parallel builders: each log starts the next stage clock, so read per-order minutes in `<state> show <dir>` §5 for build time.
 - A plan-only run of a task that splits into slices has not run yet.

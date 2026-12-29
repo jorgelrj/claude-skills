@@ -120,6 +120,8 @@ How: `infer` comes from §5 alone; `ask` is inferred first and asked in §6 when
 | `pr.title` | pr | ask | 5.5, 5.12, 6.3 |
 | `pr.language` | pr | infer | 5.5.1, 5.12; unset follows `language`; asked when it differs (6.3) |
 | `pr.body_template` | pr | ask | 5.12, 6.3 |
+| `pr.review_max_lines` | pr | default | 2000 changed lines; 0 turns the size warning off |
+| `pr.review_max_files` | pr | default | 100 changed files; 0 turns it off |
 | `pr.required_checks` | ci | infer | 5.10 |
 | `pr.ignored_checks` | ci | infer | 5.10 |
 | `pr.reviewers` | ci | infer | 5.10 |

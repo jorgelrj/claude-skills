@@ -19,7 +19,7 @@ Task Execution & Multi-agent Pipeline Orchestrator. A Claude Code plugin that ta
 
 Four ideas hold it together:
 
-1. **One agent per stage, fresh context each time.** Triage, scouts, architect, builders, integrator, reviewers, verifier and QA are separate agents ([internals](docs/internals.md#agents)). The main session only orchestrates.
+1. **One agent per stage, fresh context each time.** Triage, scouts, architect, builders, integrator, reviewers and QA are separate agents ([internals](docs/internals.md#agents)). The main session only orchestrates.
 2. **Documents, not chat, between agents.** Each handoff has fixed numbered sections, tagged criteria (`AC-n`) and findings (`F-n`), and exact paths and commands. A checker refuses a document that is missing a section.
 3. **Work Orders with their own files.** The Spec is cut into Work Orders whose file scopes do not overlap. Builders run in parallel, each in its own git worktree, and a script merges them into one task branch.
 4. **Loops with limits.** Review findings and QA failures go back to the builders, round by round, up to the limits in your config. Past a limit, you decide.
@@ -172,7 +172,7 @@ When tasks pile up, `/tempo:cleanup` finishes merged tasks (ticket, local docs, 
 
 ## Review and QA are different checks
 
-Review reads the diff: one reviewer per lens (correctness, security, spec and conventions), then a verifier that drops false positives and ranks the rest. QA uses the product: it starts the app and checks each acceptance criterion as a user would, with a screenshot or a saved response as proof. A change can pass review and fail QA. A review lens that did not run blocks the PR until a full review round runs it, and a live QA failure is run twice from fresh state before it counts. The QA report goes on the PR as a comment, with the screenshots attached. TEMPO then watches the PR's checks and review comments, fixes what they report, and ends the task when the PR is green and quiet. See [review-and-qa.md](docs/review-and-qa.md).
+Review reads the diff: one reviewer per lens (correctness, security, spec and conventions), each walking its own finding in the code before it raises it; a script merges and ranks them, and a second reviewer checks every HIGH one. A change that deletes, migrates, opens access, holds secrets, touches money or runs commands always gets the security lens. QA uses the product: it starts the app and checks each acceptance criterion as a user would, with a screenshot or a saved response as proof. A change can pass review and fail QA. A review lens that did not run blocks the PR until a full review round runs it, and a live QA failure is run twice from fresh state before it counts. The QA report goes on the PR as a comment, with the screenshots attached. TEMPO then watches the PR's checks and review comments, fixes what they report, and ends the task when the PR is green and quiet. See [review-and-qa.md](docs/review-and-qa.md).
 
 ## Several repos
 
