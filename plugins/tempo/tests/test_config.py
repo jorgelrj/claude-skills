@@ -555,6 +555,29 @@ class Config(unittest.TestCase):
         self.assertEqual(out.splitlines()[0][:40], "WARN: open PRs not checked: gh did not a")
         self.assertNotIn("DUPE", out)
 
+    @unittest.skipIf(os.name == "nt", "the gh stub is a shell script")
+    def test_landed_names_a_merged_ticket_that_is_closed(self):
+        self.write("version: 1\ntask: {tracker: github, ticket_pattern: '#\\d+'}\n")
+        git = ["git", "-C", str(self.repo)]
+        self.assertEqual(self.cfg("landed", "--item", "A=#12 x"), "")  # no remote: nothing merged there
+        subprocess.run(git + ["remote", "add", "origin", "x"], check=True)
+        bin_ = self.tmp / "bin"
+        bin_.mkdir()
+
+        def gh(state, title="Fix the export (#12)"):
+            (bin_ / "gh").write_text('#!/bin/sh\nif [ "$1" = issue ]; then echo \'{"state":"%s"}\'; else echo \'[{"headRefName":"f/x",'
+                                     '"url":"u1","title":"%s","mergedAt":"2026-01-01"}]\'; fi\n' % (state, title))
+            (bin_ / "gh").chmod(0o755)
+        self.env["PATH"] = f"{bin_}{os.pathsep}{self.env['PATH']}"
+        gh("CLOSED")
+        self.assertEqual(self.cfg("landed", "--item", "A=#12 x", "--item", "B=#123 y", "--item", "C=no ticket", code=3),
+                         "LANDED: A #12 is merged already (PR u1); ticket: CLOSED CLOSED\n")
+        self.assertEqual(self.cfg("landed", "--item", "A=#12 x", "--skip", "f/x"), "")
+        gh("OPEN")
+        self.assertIn("NOTE: A #12 has merged work (PR u1) and is still open", self.cfg("landed", "--item", "A=#12 x"))
+        gh("CLOSED", "Revert the export fix (#12)")
+        self.assertEqual(self.cfg("landed", "--item", "A=#12 x"), "")
+
     def test_a_run_ci_target_never_prints_without_verify(self):
         self.write(OLD.replace("    run: critical\n", "    run: ci\n"))
         for flags in ((), ("--critical",), ("--full",), ("--critical", "--full", "--final")):

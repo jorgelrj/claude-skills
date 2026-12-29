@@ -57,7 +57,7 @@ Reviewers write candidate findings only. The verifier checks each against the co
 - The verifier tags findings introduced by the last fix. Two such rounds in a row in one area, or 2 or more in one round, raise FIX-CHAIN, which recommends re-specifying that area rather than another patch.
 - A small fix (`limits.narrow_fix_lines`) gets a NARROW round: correctness plus the lenses that raised findings, on the fix diff only.
 - Before the PR, fixes are `fixup!` commits squashed into the commit they correct (`git.fold_fixes`). After the PR is open, fixes are plain commits.
-- Past `limits.review_rounds` you may grant `limits.review_extensions` more rounds. After that, open findings ship as known risks, listed at every gate. Only `/tempo:resume <task-id> review-limit <N>` reopens review. A HIGH known risk needs your yes before the PR opens, on autopilot too, and the PR names it. Only a passing integration reaches QA and the PR.
+- Past `limits.review_rounds` you may grant `limits.review_extensions` more rounds. After that, open findings ship as known risks, listed at every gate. Only `/tempo:resume <task-id> review-limit <N>`, or the accepted option of a loop-limit stop that asks for one more round, reopens review. A HIGH known risk needs your yes before the PR opens, on autopilot too, and the PR names it. Only a passing integration reaches QA and the PR.
 
 ### No QA without a review
 
@@ -65,7 +65,7 @@ Reviewers write candidate findings only. The verifier checks each against the co
 
 ### The audit before the PR
 
-Before the PR opens, and before each later push, the run is audited read-only. `tempo_audit.py` checks what a script can decide; a task with a decision, an escalation, slices or a parent, or a check that does not clearly pass, goes to the verifier (mode AUDIT): decisions autopilot took that should have stopped (COSTLY ones included), QA on the pushed head (a doc-only move keeps the pass, and so does an update onto the base whose only conflict was the docs home's `.acks.json`, which is not retested; a QA comment rendered for that head says so), the reproduction test, docs, and the review audit. A mismatch is the AUDIT escalation, on autopilot too.
+Before the PR opens, and before each later push, the run is audited read-only. `tempo_audit.py` checks what a script can decide; a task with a decision, an escalation, slices or a parent, or a check that does not clearly pass, goes to the verifier (mode AUDIT): decisions autopilot took that should have stopped (the [critical list](flows.md#autopilot)), QA on the pushed head (a doc-only move keeps the pass, and so does an update onto the base whose only conflict was the docs home's `.acks.json`, which is not retested; a QA comment rendered for that head says so), the reproduction test, docs, and the review audit. A mismatch is the AUDIT escalation, on autopilot too.
 
 ### The review audit (check 6)
 

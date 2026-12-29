@@ -335,6 +335,7 @@ test('a campaign reads as one bar line, a note when it holds, and a tab label', 
   const [c] = toCampaigns(campaignBody())
   if (!c) throw new Error('no campaign')
   expect(barText(c)).toBe(`[####------] 5/12  ETA ${clockAt(1765020000)}  w4/6`)
+  expect(barText({ ...c, etaLow: 1765020000, etaHigh: 1765023600 })).toBe(`[####------] 5/12  ETA ${clockAt(1765020000)}-${clockAt(1765023600)}  w4/6`)
   expect(barText({ done: 0, total: 0, eta: null, weightUsed: 0, weightMax: 6 })).toBe('[----------] 0/0  ETA -  w0/6')
   expect(barText({ done: 3, total: 3, eta: null, weightUsed: 0, weightMax: 6 }, 4)).toBe('[####] 3/3  ETA -  w0/6')
   expect(barText(c, 10, 1765020000 - 3600)).toBe(`[####------] 5/12  ETA ${clockAt(1765020000)}  w4/6`) // within 20 h: HH:MM

@@ -684,6 +684,11 @@ function whenAt(sec, now) {
   const d = new Date(sec * 1000);
   return DAYS[d.getDay()] + ' ' + String(d.getDate()).padStart(2, '0') + ' ' + MONTHS[d.getMonth()] + ' ' + hhmm(sec);
 }
+function etaText(c, now) {  // a range; one time when both ends are under 10 minutes apart, or from an older engine
+  const low = c.eta_low, high = c.eta_high;
+  if (typeof low !== 'number' || typeof high !== 'number' || high - low < 600) return whenAt(typeof low === 'number' ? low : c.eta, now);
+  return whenAt(low, now) + '-' + whenAt(high, now);
+}
 function untilText(sec, now) {
   const m = Math.ceil((sec - now) / 60);
   if (!(m > 0)) return 'now';
@@ -742,7 +747,7 @@ function renderCampaign(c, tasks, now) {
   return `<div class="camp"><h2><span class="id">${esc(c.title || c.id)}</span><span class="dim mono">${esc(c.id)}</span>` +
     chip(pick(CAMP, c.state, 'plain'), String(c.state || '?').toLowerCase(), c.reason) +
     `<span class="bar" role="img" aria-label="${pct}% done"><i style="width:${pct}%"></i></span><span class="mono">${done}/${total}</span>` +
-    `<span class="meta">ETA ${esc(whenAt(c.eta, now))} · w${esc(w.used == null ? '–' : w.used)}/${esc(w.max == null ? '–' : w.max)}` +
+    `<span class="meta">ETA ${esc(etaText(c, now))} · w${esc(w.used == null ? '–' : w.used)}/${esc(w.max == null ? '–' : w.max)}` +
     `${typeof c.usd === 'number' ? ' · $' + esc(c.usd.toFixed(2)) : ''}</span>` +
     (c.hold ? chip('warn', 'held: ' + c.hold) : '') + (c.reason && c.state !== 'RUNNING' ? `<span class="warn">${esc(c.reason)}</span>` : '') + '</h2>' + limitLine(c, now) +
     (needs.length ? `<div class="needs"><h3>Needs you · ${needs.length}${away}</h3>${needs.map((x, i) => needRow(c, x, i, nodes, byDir)).join('')}</div>` : '') +

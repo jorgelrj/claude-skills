@@ -107,16 +107,21 @@ Usage: tempo_state.py <command> <task-dir> [args]
                                                   its exit. It exits without a word once the task has ended or the Claude
                                                   process that started it is gone. Never stops anything)
   decide    <dir> KIND --question Q --choice C --why W [--from FILE] [--not-a-source WHY]
-            [--instead-of OTHER --if-wrong COST]
+            [--instead-of OTHER --if-wrong COST] [--session-pick]
                                                  (record a decision autopilot accepted; writes decisions.md.
-                                                  Refuses the stop kinds of orchestrator 4.5.1, LOOP-LIMIT when
-                                                  the last log is a QA FAIL at the limit, a second FIX-CHAIN,
-                                                  a NEEDS-JORGE question, a blank --choice or --why, a COSTLY
+                                                  With --from an esc-N.md, spec.md or plan.md, tempo_asks.py
+                                                  critical judges that file, and only the critical list is
+                                                  refused, and a --choice that is not the recommended
+                                                  option. Without one it refuses the kinds that need an esc file,
+                                                  LOOP-LIMIT when the last log is a QA FAIL at the limit, a second
+                                                  FIX-CHAIN and a COSTLY
                                                   decision (kind COSTLY, the word in the question or choice, or
                                                   a D-n the --from file marks COSTLY, for a GATE-SPEC or
                                                   GATE-PLAN any COSTLY D-n in spec.md or plan.md, an esc file of kind
-                                                  COSTLY), and a question that reads like a missing source unless
-                                                  --not-a-source. --instead-of and --if-wrong come together: the
+                                                  COSTLY). Always refused: a NEEDS-JORGE question, a blank --choice
+                                                  or --why, and a question that reads like a missing source unless
+                                                  --not-a-source. --session-pick: the answer came from the session
+                                                  that runs the campaign or batch, not from Jorge. --instead-of and --if-wrong come together: the
                                                   reading not taken and what changes if the choice is wrong)
   decide    <dir> --supersede D-n --gate ANSWER  (an AUDIT found D-n should have stopped, and Jorge answered that
                                                   stop, or accepted the decision as it is (AUDIT (b)): mark D-n
@@ -312,8 +317,8 @@ WO_STATUSES = ["ISSUED", "BUILDING", "DONE", "BLOCKED"]
 WAIT_KINDS = ["question", "external", "pause"]  # what a wait is for: the notifier words and paces each one
 # A label or output left with a template hole: "scout-", "explore/.md", "<LENS>".
 UNFILLED = re.compile(r"<[A-Za-z_-]+>|\{[A-Za-z_]+\}|[-_/]$|(^|/)\.md$|[-_]\.md$")
-# Stops autopilot never accepts (orchestrator 4.5.1). decide refuses them, a LOOP-LIMIT while the last log is a QA
-# FAIL at the limit, a second FIX-CHAIN, a NEEDS-JORGE question, a blank choice or reason, and a question
+# Stops that need an esc file, which tempo_asks.critical judges (orchestrator 4.5.1). Without one, decide refuses them, a
+# LOOP-LIMIT while the last log is a QA FAIL at the limit and a second FIX-CHAIN. It always refuses a NEEDS-JORGE question, a blank choice or reason, and a question
 # that reads like a source the ticket names could not be opened: a stand-in for it is not a decision.
 # The small asks autopilot answers without an esc file (orchestrator 4.5.2): kind SMALL-ASK, --from the section.
 SMALL_ASKS = ("1.2.1", "1.2.2", "1.4", "3.8 step 2")
@@ -322,7 +327,7 @@ SMALL_ASKS = ("1.2.1", "1.2.2", "1.4", "3.8 step 2")
 AUTO_ACCEPT_FROM = "3.12 check 6"
 STOP_KINDS = {"GATE-EXPLAIN", "NO-REPRO", "BEHAVIOUR-CHANGE", "OUT-OF-ORDER-DECISION", "HARD-TO-UNDO", "MISSING-SOURCE", "GATE-PR", "CI-STUCK", "CHILD-STOPPED", "REPRO-TEST", "AUDIT", "ASK", "COSTLY"}
 # A decision marked COSTLY (orchestrator 4.5.1, architect SPEC 3.3): a D-n line of the --from file that carries the marker,
-# or an esc file whose §2 Kind is COSTLY. Autopilot never takes it: the wrong reading costs data, access or a contract.
+# or an esc file whose §2 Kind is COSTLY. Autopilot takes it only from a file that tempo_asks.critical let pass.
 COSTLY_LINE = re.compile(r"^\s*[-*]\s*((?:D|Q)-\d+)\b.*\bCOSTLY:", re.M)
 COSTLY_WORD = re.compile(r"\bCOSTLY\b")
 MISSING_SOURCE = re.compile(
@@ -765,6 +770,7 @@ def render_decisions(s):
              + (f" | Instead of: {e['instead_of']} | If wrong: {e['if_wrong']}" if e.get("instead_of") else "")
              + f" | Why: {e['why']}"
              + (f" | From: {e['from']}" if e.get("from") else "")
+             + (" | Picked by: the session that runs the campaign or batch, not Jorge" if e.get("by") == "session" else "")
              + (f" | SUPERSEDED {e['superseded']['at']}: Jorge answered: {e['superseded']['gate']}" if e.get("superseded") else "")
              for n, e in enumerate(s.get("decisions", []), 1))
     if not s.get("decisions"):
@@ -5295,13 +5301,28 @@ def _edit(a, d, st, slow, out):
         if not (a.kind and a.question is not None and a.choice is not None and a.why is not None):
             sys.exit("tempo_state: decide needs KIND, --question, --choice and --why (or --supersede D-n --gate ANSWER)")
         kind = a.kind.upper()
-        if kind in STOP_KINDS:
-            sys.exit(f"tempo_state: autopilot does not accept {kind} (orchestrator 4.5.1). Write the esc file, "
-                     f"run `wait`, and ask Jorge.")
+        asked = re.match(r"(?:esc-\d+|spec|plan)\.md\b", (a.source or "").strip())
+        judged = bool(asked) and (d / asked.group(0)).is_file() and (
+            asked.group(0).startswith("esc-") or GATE_FILES.get(kind) == asked.group(0))  # another kind may only quote them
+        if judged:
+            import tempo_asks
+            found = tempo_asks.critical(d / asked.group(0))
+            if found:
+                sys.exit(f"tempo_state: only Jorge answers {asked.group(0)}: {tempo_asks.CRITICAL[found[0]]} ({found[1]}) "
+                         f"(orchestrator 4.5.1). Run `wait`, and ask him.")
+            other = tempo_asks.not_recommended(d / asked.group(0), a.choice, a.question)
+            if other:
+                sys.exit(f"tempo_state: only the recommended option is taken without Jorge ({other}) (orchestrator 4.5.1). Name "
+                         f"the D-n in --question when the file has more than one, or run `wait` and ask him.")
+        elif a.session_pick:
+            sys.exit("tempo_state: --session-pick needs --from the esc-N.md, spec.md or plan.md that was answered")
+        elif kind in STOP_KINDS:
+            sys.exit(f"tempo_state: autopilot does not accept {kind} without its esc file (orchestrator 4.5.1). Write it, name "
+                     f"it with --from, and `tempo_asks.py critical` judges whether Jorge must answer.")
         last, c = (st["log"] or [[None] * 3])[-1], st["counters"]
         qa_limit = last[-3] in ("QA", "JOINT-QA") and last[-1] == "FAIL" and c.get("qa_limit") and c["qa"] >= c["qa_limit"]
-        refuse = ("a LOOP-LIMIT from QA" if kind == "LOOP-LIMIT" and qa_limit else
-                  "the second FIX-CHAIN" if kind == "FIX-CHAIN" and any(
+        refuse = ("a LOOP-LIMIT from QA without its esc file" if not judged and kind == "LOOP-LIMIT" and qa_limit else
+                  "the second FIX-CHAIN without its esc file" if not judged and kind == "FIX-CHAIN" and any(
                       x["kind"].upper() == "FIX-CHAIN" for x in st.get("decisions", [])) else
                   "a NEEDS-JORGE question" if "NEEDS-JORGE" in f"{a.question} {a.choice}".upper() else
                   "an option without a recommendation" if not (a.choice.strip() and a.why.strip()) else None)
@@ -5312,15 +5333,17 @@ def _edit(a, d, st, slow, out):
         if refuse:
             sys.exit(f"tempo_state: autopilot does not accept {refuse} (orchestrator 4.5.1). Write the esc file, "
                      f"run `wait`, and ask Jorge.")
-        costly = ("a COSTLY decision" if COSTLY_WORD.search(f"{a.question} {a.choice}") else None) or costly_source(d, a.question, a.source, kind)
+        costly = None if judged else ("a COSTLY decision" if COSTLY_WORD.search(f"{a.question} {a.choice}") else None) or costly_source(d, a.question, a.source, kind)
         if costly:
-            sys.exit(f"tempo_state: autopilot does not accept {costly} (orchestrator 4.5.1 COSTLY): the wrong reading costs "
-                     "data, access or a contract. Write the esc file of kind COSTLY, run `wait`, and ask Jorge.")
+            sys.exit(f"tempo_state: autopilot does not accept {costly} (orchestrator 4.5.1): the wrong reading costs "
+                     "data, access or a contract. Write the esc file of kind COSTLY and name it with --from: `tempo_asks.py critical` judges it.")
         if not a.not_a_source and MISSING_SOURCE.search(f"{a.question} {a.choice}"):
             sys.exit("tempo_state: this reads like a missing source (orchestrator 4.5.1.1). A stand-in for something "
                      "the ticket names is not a decision: raise MISSING-SOURCE and ask Jorge. If the missing thing is "
                      "not a source of truth (a git-ignored local file, a tool), pass --not-a-source \"<why>\".")
         e = {"at": now(), "kind": a.kind, "question": a.question, "choice": a.choice, "why": a.why, "from": a.source}
+        if a.session_pick:
+            e["by"] = "session"
         if a.instead_of or a.if_wrong:
             if not ((a.instead_of or "").strip() and (a.if_wrong or "").strip()):
                 sys.exit("tempo_state: --instead-of and --if-wrong come together: the reading not taken, and what changes if wrong")
@@ -5621,6 +5644,7 @@ def _run(argv, importing):
     dc.add_argument("--from", dest="source")
     dc.add_argument("--not-a-source", help="why a question that mentions something missing is not a source of truth")
     dc.add_argument("--instead-of", help="the reading not taken (assumption form: chosen, instead of, if wrong)")
+    dc.add_argument("--session-pick", action="store_true", help="the session that runs the campaign or batch answered, not Jorge")
     dc.add_argument("--if-wrong", help="what changes if the choice turns out wrong")
     l = sp.add_parser("log"); l.add_argument("dir"); l.add_argument("stage", choices=STAGES); l.add_argument("artifact"); l.add_argument("result", choices=RESULTS)
     l.add_argument("--to", choices=[x for x in STAGES if x != "DONE"], help="the next stage, in the same write")

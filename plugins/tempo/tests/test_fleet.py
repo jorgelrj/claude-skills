@@ -883,6 +883,12 @@ class Start(Base):
         self.assertIn("resume it with /tempo:resume K-1", self.fleet("start", "K-1", "--repo", self.repo, "--", "x", code=1))
         self.assertEqual(tempo_fleet.records(), [])
 
+    def test_a_merged_ticket_stops_a_build_and_not_a_plan(self):
+        with mock.patch.object(tempo_procs, "landed", lambda repo, *items: ({items[0].split("=")[0]: "merged (PR u1)"}, [])):
+            self.assertIn("ticket already merged:", self.fleet("start", "K-1", "--repo", self.repo, "--", "x", code=1))
+            self.fleet("start", "K-1", "--repo", self.repo, "--flow", "plan", "--", "x")
+            self.fleet("start", "K-2", "--repo", self.repo, "--plan-only", "--", "x")
+
     def test_hc_worker_is_labelled_and_gets_the_tempo_command_as_its_first_message(self):
         out = self.fleet("start", "PD-1", "--repo", self.repo, "--lane", "S", "--", "--auto", "add a button")
         self.assertIn("PD-1  RUNNING", out)
@@ -3868,7 +3874,7 @@ class Watch(Base):
 
     def test_a_watcher_started_again_shows_the_worker_that_still_waits(self):
         d = self.worker("A-1", "T-001")
-        (d / "esc-1.md").write_text("## 1 Question\nWhich?\n\n## 2 Kind\nBEHAVIOUR-CHANGE\n\n## 5 Recommendation\n(a)\n")
+        (d / "esc-1.md").write_text("## 1 Question\nWhich?\n\n## 2 Kind\nBEHAVIOUR-CHANGE\nCritical: NO\n\n## 4 Options\n- (a) x\n\n## 5 Recommendation\n(a)\n")
         self.state("wait", d, "esc-1.md")
         self.set("A-1", status="WAITING")
         first = self.run_watch([], once=True)
@@ -5183,6 +5189,29 @@ class StateMachine(Base):
                                                after=["GONE"], pending="/tempo:resume T-001 ci-verdict: RED"))
             self.assertEqual(launched.call_args[0][1], "/tempo:resume T-001 ci-verdict: RED")
 
+    def test_the_answer_of_a_question_over_ten_minutes_old_waits_for_a_slot(self):
+        d = self.task("K-1")
+        (d / "esc-1.md").write_text("# x\n")
+        self.state("wait", d, "esc-1.md")
+        self.busy(3)
+        launched = mock.patch.object(tempo_fleet, "launch")
+        with mock.patch.object(tempo_fleet, "sup_alive", lambda r: True), launched as launch:
+            rec = self.record(backend="headless", status="WAITING", task="T-001", task_dir=str(d), runs=[{"start": 1, "end": 2}])
+            self.assertFalse(tempo_fleet.hold_answer(rec, "take b"))  # it just asked: its place is still its own
+            state_seed.seed_task(d.parent, d.name, {**tempo_state.read(d), "waiting_since": "2026-01-01 10:00"})
+            with mock.patch.dict(os.environ, {"TEMPO_FLEET_ADMITTED": "1"}):
+                self.assertFalse(tempo_fleet.hold_answer(rec, "take b"))  # a campaign has its own queue
+            self.assertTrue(tempo_fleet.hold_answer(rec, "take b"))
+            tempo_fleet.tick(tempo_fleet.load("K-1"))
+            rec = tempo_fleet.load("K-1")
+            self.assertEqual((rec["status"], rec["held_answer"]["words"]), ("WAITING", "take b"))
+            self.assertIn("waits for a place: slot: 3 of 3", rec["reason"])
+            launch.assert_not_called()
+            tempo_fleet.update("B-0", status="DONE")
+            tempo_fleet.tick(rec)
+            rec = tempo_fleet.load("K-1")
+            self.assertEqual((rec["status"], rec["pending"], rec.get("held_answer")), ("RELAUNCH", "/tempo:resume T-001 take b", None))
+
     def waits_at_ci(self, file, next_="CI-WAIT: watch PR 7", **fields):
         """A worker whose task waits at CI-WAIT: `esc-1.md` for a stuck PR, `pr.md` for the merge wait of TEMPO 0.54.0."""
         d = self.task("K-1")
@@ -5606,6 +5635,16 @@ class MachineCap(Base):
         self.hand("T-X", fleet="B-1", args=worker_args("B-1"))
         with no_environment():
             self.assertIsNone(tempo_fleet.slot_wait(self.theirs(status="LIMIT")))
+
+    def test_a_hand_session_over_ten_minutes_at_a_question_holds_no_place(self):
+        for since, held in ((time.time() - 60, ["T-X"]), (time.time() - 700, [])):
+            with self.subTest(held):
+                p = self.hand("T-X")
+                state_seed.seed_task(p.folder.parent, p.folder.name, {
+                    "task": "T-X", "status": "WAITING-ON-JORGE", "stage": "SPEC", "waiting": "esc-1.md",
+                    "waiting_since": time.strftime("%Y-%m-%d %H:%M", time.localtime(since))})
+                self.assertEqual(tempo_procs.hand_sessions(), held)
+                p.end()
 
     def test_a_prompt_that_quotes_the_workers_name_is_a_hand_session(self):
         self.theirs(status="WAITING")

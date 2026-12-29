@@ -111,7 +111,7 @@ campaign:                 # tempo_campaign.py and /tempo:campaign: a planned bat
   max_weight: 6           # sum of the weights of the campaign's nodes that may hold a start at once
   lane_weight: {S: 1, M: 2, L: 3}  # a node's weight by lane, when the plan gives none
   heavy_weight: 1         # added for a node that needs an emulator, simulator or live QA
-  lane_hours: {S: 0.75, M: 2, L: 4}  # estimate per node while the fleet ledger has under 3 DONE rows for the lane
+  lane_hours: {S: 0.75, M: 2, L: 4}  # middle of the estimated range per node while the fleet ledger has under 3 DONE rows for the lane
   retries: 1              # automatic retries of a FAILED node (none for "run ended with no task folder")
   max_usd: null           # campaign cap in USD; headless runs report it, hc and tmux workers' status lines keep it
   max_hours: null         # campaign cap in wall-clock hours since start
