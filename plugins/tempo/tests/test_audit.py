@@ -252,11 +252,16 @@ class Audit(unittest.TestCase):
         self.assertIn("ASK | a HIGH finding is open", out["AUTOPILOT"])
         self.esc("b, 2026-12-01", kind="GATE-PR", mark="HIGH")
         self.assertIn("FAIL", self.audit()["6"])  # he asked for another round
+        for words in ("No, fix it first", "Answer: (b)", "stop here", "a fix first"):
+            self.esc(f"{words}, 2026-12-01", kind="GATE-PR", mark="HIGH")
+            self.assertIn("FAIL", self.audit()["6"], words)
         self.esc("a, open it, 2026-12-01", kind="GATE-PR", mark="HIGH")
         self.assertEqual(self.audit()["AUDIT"], "AUDIT: PASS")
         (self.d / "esc-1.md").unlink()
         (self.d / "pr.md").write_text("# PR Summary: T-001\n\n## 5 Findings left open\n- F-1, HIGH, a follow-up (Jorge's answer, 2026-12-01)\n")
         self.assertIn("CHECK 6: PASS", self.audit()["6"])
+        (self.d / "pr.md").write_text("# PR Summary: T-001\n\n## 5 Findings left open\n- F-1 of findings-qa-1.md, HIGH (Jorge's answer, 2026-12-01)\n")
+        self.assertIn("FAIL", self.audit()["6"])  # another round's F-1
         (self.d / "pr.md").unlink()
         self.state("decide", "--accept-audit", "6", "--hash", self.head, "--gate", "ship it")
         self.assertIn("CHECK 6: PASS", self.audit()["6"])
@@ -264,10 +269,10 @@ class Audit(unittest.TestCase):
         s.pop("audit_accepts")
         state_seed.seed_task(self.d.parent, self.d.name, s)
         self.assertIn("FAIL", self.audit()["6"])
-        for name in ("findings-ci-1-review.md", "findings-qa-1.md"):  # a CI or QA round that fixed it
+        for name in ("findings-ci-1-review.md", "findings-qa-1.md", "findings-r2.md"):  # only a main round shows that it is gone
             (self.d / name).write_text(f.read_text().replace("### F-1: HIGH \u00b7 `app.py:1`\n- Problem: x", "- NIL").replace("- FAIL", "- PASS"))
             with self.subTest(name):
-                self.assertNotIn("is HIGH and open", self.audit()["6"])
+                (self.assertNotIn if name == "findings-r2.md" else self.assertIn)("F-1 of findings-r1.md is HIGH and open", self.audit()["6"])
             (self.d / name).unlink()
         self.older()
         self.assertIn("CHECK 6: PASS", self.audit()["6"])

@@ -225,11 +225,11 @@ http.server.HTTPServer(("127.0.0.1", int(sys.argv[1])), H).serve_forever()
 class Criteria(Task):
     order = ORDER
 
-    def run_it(self, *criteria, **files):
+    def run_it(self, *criteria, card="", **files):
         """The script on one Work Order: (exit code, what it printed, the report)."""
         py = Path(sys.executable).as_posix()
         self.head = self.commit(**{"check.py": CHECK, **files})
-        (self.d / "task.md").write_text("# Task Card: T-001\n\n## 4 Clarity\n- DW-1: it works\n- DW-2: the PR says so\n")
+        (self.d / "task.md").write_text("# Task Card: T-001\n\n## 4 Clarity\n- DW-1: it works\n- DW-2: the PR says so" + card + "\n")
         (self.d / "wo-01.md").write_text(self.order.format(py=py, criteria="\n".join(f"- [AC-{n}] WHEN a, the system shall b. {c.replace('PY', py)}" for n, c in enumerate(criteria, 1))))
         (self.d / "integration.md").write_text(f"# Integration Report: T-001\n\n## 4 Verification\n- `t`: exit 0, run r1, TREE {self.head} clean AT /x\n\n## 5 Result\nPASS\n")
         code, out = self.call(tempo_criteria.main, self.d, "--repo", self.repo, "--worktree", self.repo, "--head", self.head, "--out", "qa-r1.md")
@@ -349,6 +349,11 @@ class Criteria(Task):
         code, out, _ = self.run_it("Test: `PY check.py ok`. Live: NONE (bar: x).", "Test: `PY check.py no`. Live: NONE (guard: x).")
         self.assertEqual(code, 0, out)
         self.assertNotIn("AC-2", out)
+        # Its Done-when step, when it had no other criterion, is set aside by the same answer.
+        self.order = ORDER.replace("DW-2 → Ship: the PR body", "DW-2 → AC-2")
+        code, out, report = self.run_it("Test: `PY check.py ok`. Live: NONE (bar: x).", again="1", card=" NOT BUILT: its criterion was dropped (Jorge, esc-1.md)")
+        self.assertEqual(code, 0, out)
+        self.assertIn("- DW-2: NOT BUILT.", report)
 
     def test_the_documented_command_runs_from_the_main_checkout(self):
         self.start("--fast")

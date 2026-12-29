@@ -17,9 +17,9 @@ A QA Report also gets rule DONEWHEN: every Done-when step `DW-n` of the Task Car
 `- DW-n:` line in Criteria results, a PASS step names the criteria that prove it (`By: AC-n`) and
 each of them is PASS, no PASS or STAGE step hands the step to Jorge or the owner, and a PASS Result
 has no FAIL or BLOCKED step. A `NOT BUILT` step (one Jorge chose not to build) needs its Task Card line marked
-`NOT BUILT: <why> (Jorge, Q-n or D-n)`, and such a line is walked NOT BUILT, nothing else.
+`NOT BUILT: <why> (Jorge, Q-n, D-n or esc-N.md)`, and such a line is walked NOT BUILT, nothing else.
 Task Cards, Specs and PR Summaries get rule NOTBUILT (#199): a Task Card `DW-n` line set aside in words or per an
-assumption, or `NOT BUILT` without `(Jorge, Q-n or D-n)`, fails; a Spec's Done-when map gives `NOT BUILT` to exactly the
+assumption, or `NOT BUILT` without `(Jorge, Q-n, D-n or esc-N.md)`, fails; a Spec's Done-when map gives `NOT BUILT` to exactly the
 steps the Task Card marks so, and meets no step with criteria held per an assumption (`held ... per A-1`); a PR
 Summary next to a Task Card names every NOT BUILT step in a `- Not built:` line of §1.
 A Work Report, Integration Report or QA Report MAY end with an unnumbered `## Learned` section (before
@@ -80,9 +80,9 @@ QA_LINE_RE = re.compile(r"^\s*-\s+(AC-\d+):\s+(PASS|FAIL|BLOCKED)\.\s+Method:\s+
 QA_DW_RE = re.compile(r"^\s*(?:[-*]|\d+\.)\s+[*\[]*DW-\d+")
 QA_DW_LINE_RE = re.compile(r"^\s*-\s+(DW-\d+):\s+(PASS|FAIL|BLOCKED|STAGE|NOT BUILT)\b(.*)$")
 TASK_DW_RE = re.compile(r"^\s*-\s+(DW-\d+):")
-# A Done-when step Jorge chose not to build (rubric 2.10.3): its Task Card line ends `NOT BUILT: <why> (Jorge, Q-n or D-n)`.
+# A Done-when step Jorge chose not to build (rubric 2.10.3): its Task Card line ends `NOT BUILT: <why> (Jorge, Q-n, D-n or esc-N.md)`.
 NOT_BUILT_RE = re.compile(r"\bNOT BUILT\b")
-NOT_BUILT_OK_RE = re.compile(r"\bNOT BUILT:\s*\S.*\(Jorge,\s*(?:Q|D)-\d+\)")
+NOT_BUILT_OK_RE = re.compile(r"\bNOT BUILT:\s*\S.*\(Jorge,\s*(?:(?:Q|D)-\d+|esc-\d+\.md)\)")
 # A step set aside some other way (#199), in the two forms triage writes when it does: "is not built as written" and a
 # trailing "; see assumption A-1 (...)." marker that gives an assumption as the reason. Narrow on purpose: a ticket's
 # own words ("Index not built yet", "the delimiter (per A-1).", "skipped per A-2's calendar") are not set-asides, and a
@@ -261,7 +261,7 @@ def task_steps(folder):
 
 def check_not_built(kind, lines, found, folder, add):
     """Rule NOTBUILT (#199): only Jorge sets aside a Done-when step the ticket states (rubric 2.10.3). The Task Card marks
-    it `NOT BUILT: <why> (Jorge, Q-n or D-n)`, never by an assumption; the Spec maps it `DW-n -> NOT BUILT` and no other step so,
+    it `NOT BUILT: <why> (Jorge, Q-n, D-n or esc-N.md)`, never by an assumption; the Spec maps it `DW-n -> NOT BUILT` and no other step so,
     and never meets a step with criteria held per an assumption; the PR Summary names each one in a `- Not built:` line."""
     if kind == "task card":
         for i, line in enumerate(lines, start=1):
@@ -271,7 +271,7 @@ def check_not_built(kind, lines, found, folder, add):
             if NOT_BUILT_RE.search(line):
                 if not NOT_BUILT_OK_RE.search(line):
                     add(i, "NOTBUILT", f"{d.group(1)} is NOT BUILT only on Jorge's answer: end the line "
-                        "'NOT BUILT: <why> (Jorge, Q-n or D-n)' (rubric 2.10.3)")
+                        "'NOT BUILT: <why> (Jorge, Q-n, D-n or esc-N.md)' (rubric 2.10.3)")
             elif SET_ASIDE_DW_RE.search(line):
                 add(i, "NOTBUILT", f"{d.group(1)} is set aside without Jorge: an assumption or a rule never drops a "
                     "Done-when step. Ask the rubric 2.10.3 question, ending 'NEEDS-JORGE DONE-WHEN DW-n'")
@@ -288,9 +288,9 @@ def check_not_built(kind, lines, found, folder, add):
                 if entry.startswith("NOT BUILT"):
                     if steps is not None and tag not in marked:
                         add(i, "NOTBUILT", f"{tag} maps to NOT BUILT but its Task Card line is not marked "
-                            "'NOT BUILT: <why> (Jorge, Q-n or D-n)': only Jorge's answer sets a step aside (architect SPEC 5.4)")
+                            "'NOT BUILT: <why> (Jorge, Q-n, D-n or esc-N.md)': only Jorge's answer sets a step aside (architect SPEC 5.4)")
                 elif tag in marked:
-                    add(i, "NOTBUILT", f"{tag} is NOT BUILT in the Task Card: map it 'DW-n \u2192 NOT BUILT: <why> (Jorge, Q-n or D-n)'")
+                    add(i, "NOTBUILT", f"{tag} is NOT BUILT in the Task Card: map it 'DW-n \u2192 NOT BUILT: <why> (Jorge, Q-n, D-n or esc-N.md)'")
                 elif HELD_BY_ASSUMPTION_RE.search(entry):
                     add(i, "NOTBUILT", f"{tag} is met 'per' an assumption: an assumption never meets a Done-when step. "
                         "Map criteria that do it, or a D-n DONE-WHEN for Jorge (architect SPEC 5.4)")
@@ -712,7 +712,7 @@ def check_done_when(lines, folder, crit_line, add):
     for tag, (i, result, rest) in steps.items():
         if result == "NOT BUILT":
             if task is not None and tag not in marked:
-                add(i, "DONEWHEN", f"{tag} is NOT BUILT but its Task Card line is not marked 'NOT BUILT: <why> (Jorge, Q-n or D-n)': "
+                add(i, "DONEWHEN", f"{tag} is NOT BUILT but its Task Card line is not marked 'NOT BUILT: <why> (Jorge, Q-n, D-n or esc-N.md)': "
                     "a step set aside without Jorge is walked like any other, FAIL when not done (qa 4.2)")
                 not_pass.append(tag)
             continue

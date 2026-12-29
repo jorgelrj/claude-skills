@@ -412,33 +412,40 @@ def check_docs(t):
     return f"{len(items)} planned doc changes are in"
 
 
+YES = re.compile(r"\W*(?:answer:?\W*)?(?:\(?a\)?(?=\s*(?:$|[,.:;)]))|yes\b)", re.I)  # option (a) of 3.10.6.1.1: open the PR with the risk named
+
+
 def high_open(t):
-    """[(F-n, its findings file)] of the HIGH findings the newest review round left that no answer of Jorge's covers
-    (orchestrator 3.10.6.1.1)."""
+    """[(F-n, its findings file)] of the HIGH findings that no answer of Jorge's covers (orchestrator 3.10.6.1.1): those of
+    the newest review round, and of the newest findings-r<N>.md too, since a later QA or CI round reads only its own fix."""
     st = state(t.d)
-    rounds = [(p.stat().st_mtime, p.name, p) for p in t.d.glob("findings-*.md") if tempo_state.ROUND_FILE.match(p.name)]
+    rounds = [p for p in t.d.glob("findings-*.md") if tempo_state.ROUND_FILE.match(p.name)]
     if older(st) or not rounds:
         return []
-    at, _, file = max(rounds)
-    left = re.findall(r"^###\s+(F-\d+):\s*HIGH\b", section(read(file), 2), re.M)
-    for d in folders(t.d) if left else []:
-        for esc in d.glob("esc-*.md"):  # answered after the round, and not with another round or a stop
-            if tempo_asks._kind_in(read(esc)) == "GATE-PR" and tempo_state.answered(esc) and esc.stat().st_mtime >= at \
-                    and not re.match(r"\W*[bc]\b|.*(?:Autopilot: accepted|\bsession pick\b)", section(read(esc), 6), re.I):
-                return []
-    if left and any(e.get("check") == "6" and e.get("by") != "autopilot" and tempo_state.same_code(t.repo, str(e.get("hash")).lower(), t.head)
-                    for _, src in tempo_state.accept_sources(t.d, st, t.accepts) for e in src.get("audit_accepts") or []):
+    main = [p for p in rounds if re.fullmatch(r"findings-r\d+\.md", p.name)]
+    newest = {max(rounds, key=lambda p: (p.stat().st_mtime, p.name)), *([max(main, key=lambda p: int(p.stem.split("-r")[1]))] if main else [])}
+    left = [(f, p) for p in sorted(newest) for f in re.findall(r"^###\s+(F-\d+):\s*HIGH\b", section(read(p), 2), re.M)]
+    if not left:
+        return []
+    said = [esc.stat().st_mtime for d in folders(t.d) for esc in d.glob("esc-*.md") if tempo_asks._kind_in(read(esc)) == "GATE-PR"
+            and tempo_state.answered(esc) and YES.match(section(read(esc), 6).strip()) and not re.search(r"Autopilot: accepted|\bsession pick\b", section(read(esc), 6), re.I)]
+    if any(e.get("check") == "6" and e.get("by") != "autopilot" and tempo_state.same_code(t.repo, str(e.get("hash")).lower(), t.head)
+           for _, src in tempo_state.accept_sources(t.d, st, t.accepts) for e in src.get("audit_accepts") or []):
         return []
     risks = [x for name, n in (("pr.md", 5), ("spec.md", 1)) if (t.d / name).is_file() for x in section(read(t.d / name), n).splitlines()
              if re.search(r"\bJorge['\u2019]s answer\b", x)]
-    return [(f, file) for f in left if not any(re.search(rf"\b{f}\b", x) for x in risks)]
+
+    def covered(f, p):  # an answer after its round, or a known-risk line that names it; F numbers start again in every file
+        return any(at >= p.stat().st_mtime for at in said) or any(
+            re.search(rf"\b{f}\b", x) and p.name in (re.findall(r"findings-[\w-]+\.md", x) or [p.name]) for x in risks)
+    return [(f, p) for f, p in left if not covered(f, p)]
 
 
 def check_reviews(t):
     result, missing, unreviewed, notes, classes = tempo_state.review_audit(t.d, state(t.d), t.head, t.repo, t.order_check, t.accepts)
     t.notes += notes
     t.reviews = result, missing, unreviewed, classes
-    t.high = [Wrong(f"{f} of {p.name} is HIGH and open, and no answer of Jorge's covers it: raise GATE-PR (orchestrator 3.10.6.1.1)", p) for f, p in high_open(t)]
+    t.high = [Wrong(f"{f} of {p.name} is HIGH and open, and no answer of Jorge's covers it (a GATE-PR answered `a` or `yes`, or its line in pr.md §5): raise GATE-PR (orchestrator 3.10.6.1.1)", p) for f, p in high_open(t)]
     if result != "FAIL" and not t.high:
         return "every owed lens ran" if result == "OK" else "accepted at this head"
     if result != "FAIL":

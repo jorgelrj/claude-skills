@@ -461,7 +461,7 @@ def done_when(d, results):
     out, gone = [], tempo_state.dropped(d)
     for dw, line in steps.items():
         by = [t for t in re.findall(r"AC-\d+", entries.get(dw, "")) if t not in gone]
-        answer = re.search(r"NOT BUILT:.*\(Jorge,\s*([QD]-\d+)\)", line)
+        answer = re.search(r"NOT BUILT:.*\(Jorge,\s*([QD]-\d+|esc-\d+\.md)\)", line)
         if answer:
             out.append((dw, "NOT BUILT", f"Jorge's answer {answer[1]}", "the step is set aside, nothing was built for it"))
         elif by:
