@@ -3945,7 +3945,7 @@ def _put_ask(db, key, source, kind, item, task_uid=None, seq=None, asked=None, a
         after = {**value, "item": {**(value.get("item") or {}), **item}}
         if row["state"] != "OPEN":
             if again or not row["closed_at"] or time.time() - tempo_db.epoch_seconds(row["closed_at"]) > ASK_FLAP_S:
-                after = {"item": after["item"]}
+                after, asked = {"item": after["item"]}, None  # it waits from now on, however old its task is
             _update(db, "asks", {"uid": row["uid"]}, {"kind": kind, "state": "OPEN", "closed_at": None,
                                                      "asked_at": asked or _stamp(), "value": _json(after)})
         elif row["kind"] != kind or not _same(value, after):

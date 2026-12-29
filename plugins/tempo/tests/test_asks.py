@@ -240,6 +240,26 @@ class Asks(unittest.TestCase):
             self.assertEqual(len(self.sent), alerts, back)
             tempo_state.change_ask(row["key"], lambda value, state: "CLOSED")
 
+    def test_a_pr_that_can_merge_again_is_alerted_however_old_its_task_is(self):
+        row = {"key": "pr|" + URL.format(1), "source": "pr", "kind": "merge", "item": {"where": "root/T-1", "what": "x"},
+               "asked": time.time() - 5 * 86400}
+        tempo_state.put_asks([row])
+        tempo_state.change_ask(row["key"], lambda value, state: "CLOSED")
+        with mock.patch.object(tempo_state, "ASK_FLAP_S", -1):
+            tempo_state.put_asks([row])
+        tempo_notify.asks_due(lambda line: None)
+        self.assertEqual(len(self.sent), 1)
+
+    def test_a_child_whose_parent_was_stopped_alerts_nobody(self):
+        root, state = self.root / ".tempo", {"stage": "BUILD", "mode": "FULL", "waiting": None, "prs": []}
+        kid = state_seed.seed_task(root, "T-9", {**state, "task": "T-9", "status": "RUNNING", "flow": "FEATURE", "parent": str(root / "T-8")})
+        for status, waits in (("ABORTED", 0), ("RUNNING", 1)):
+            top = state_seed.seed_task(root, "T-8", {**state, "task": "T-8", "status": status, "flow": "WORKSPACE",
+                                                     "children": {"web": {"folder": str(kid)}}})
+            with mock.patch.object(tempo_dash, "owned", lambda: ({}, {str(kid), str(top)})):
+                self.due()
+            self.assertEqual((len(tempo_state.asks()), len(self.sent)), (waits, waits), status)
+
     def test_a_failed_alert_is_tried_again_at_the_next_reminder(self):
         self.done("T-1", 1)
         self.looks = {URL.format(1): GREEN}

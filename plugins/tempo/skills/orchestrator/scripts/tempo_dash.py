@@ -728,6 +728,8 @@ def waiting_body(found, unread=(), check=False):
                 above.add(top)
             if d in done or above & done or d not in gone | waits or above & (waits if d in waits else waits | gone):
                 continue
+            if d in gone and any(by_dir[p]["state"].get("status") in tempo_state.ENDED for p in above):
+                continue  # its parent was stopped or is done: nobody waits for the child
             where, folder = f"{t['checkout']}/{t['task']}", str(Path(top).parent.parent)
             resume = f"/tempo:resume {Path(top).name}"
             if d in gone:
