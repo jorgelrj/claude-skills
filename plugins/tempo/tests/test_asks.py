@@ -139,6 +139,68 @@ class Asks(unittest.TestCase):
         self.due(300 * 60)
         self.assertEqual((tempo_state.asks(), self.sent), ([], []))
 
+    def ended(self, low, top, **top_state):
+        """A campaign that ended with B (PR 2) stacked on A (PR 1); low and top: what it last read of each PR."""
+        a = self.done("T-1", 1, task_branch="b1")
+        b = self.done("T-2", 2, task_branch="b2", linked=True, below=[{"branch": "b1", "head": "x", "url": URL.format(1)}], **top_state)
+        rec = self.campaign(a)
+        node = {"key": "T-2", "ticket": None, "title": "x", "flow": "feature", "lane": "S", "heavy": False, "request": "x",
+                "decided": [], "questions": []}
+
+        def change(r):
+            r.update(state="DONE", ended=time.time())
+            r["settings"]["delivery"] = "stack"
+            r["plan"]["nodes"].append({"id": "B", **node})
+            r["plan"]["edges"].append({"from": "A", "to": "B", "kind": "code", "on": "green", "reason": "x"})
+            r["nodes"]["B"] = {**tempo_campaign.new_node(), "status": "DONE", "task": "T-2", "task_dir": str(b), "linked": True, "branch": "b2"}
+            for i, n, read in (("A", 1, low), ("B", 2, top)):
+                r["nodes"][i].update(prs=[{"url": URL.format(n), "state": "OPEN", "ci": "green", **read}], prs_at=1)
+        tempo_state.change_record("campaign", rec["id"], change)
+
+    def listed(self):
+        with mock.patch("tempo_base.holds", return_value=True), \
+                mock.patch.object(tempo_dash, "live", lambda targets, ttl=0: self.live(targets)):
+            return [(i["kind"], i["pr"][-1]) for i in tempo_dash.waiting()["items"]]
+
+    def test_an_ended_campaign_hides_no_open_pr_and_keeps_no_old_verdict(self):
+        clash = {**GREEN, "mergeable": "CONFLICTING"}
+        for low, top, looks, want in (
+                ({}, {}, (GREEN, GREEN), [("merge", "2")]),
+                ({}, {}, (GREEN, clash), [("merge", "1"), ("blocked-pr", "2")]),
+                ({}, {}, (clash, GREEN), [("blocked-pr", "1")]),  # a merge of the upper one would be refused
+                ({}, {}, (GREEN, {**GREEN, "state": "CLOSED"}), [("merge", "1")]),
+                ({}, {"merge": "conflicts"}, (GREEN, GREEN), [("merge", "2")]),  # rebased since the end
+                ({"ci": "?"}, {"ci": "?"}, (GREEN, GREEN), [("merge", "2")])):  # its last look failed
+            with self.subTest(top=top, looks=looks):
+                self.ended(low, top)
+                self.looks = {URL.format(1): looks[0], URL.format(2): looks[1]}
+                self.assertEqual(sorted(self.listed(), key=lambda x: x[1]), want)
+
+    def test_an_ended_campaigns_new_conflict_has_an_answer_that_is_taken(self):
+        self.ended({}, {})
+        self.looks = {URL.format(1): GREEN, URL.format(2): {**GREEN, "mergeable": "CONFLICTING"}}
+        with mock.patch("tempo_base.holds", return_value=True):
+            text = "\n".join(self.lines())
+        self.assertIn("/tempo:feature --onto T-2 <what to do>", text)  # retry --rebuild goes by the campaign's own look
+
+    def test_a_stack_out_of_line_offers_no_merge_from_a_pr_above_it(self):
+        self.done("T-1", 1, pr=URL.format(1), task_branch="b1")
+        for n in (2, 3):
+            self.done(f"T-{n}", n, pr=URL.format(n), task_branch=f"b{n}", linked=True,
+                      below=[{"branch": f"b{n - 1}", "head": "x", "url": URL.format(n - 1)}])
+        self.looks = {URL.format(n): GREEN for n in (1, 2, 3)}
+        with mock.patch("tempo_base.holds", side_effect=lambda repo, st, branch: branch != "b1"):
+            [line] = self.lines()
+        self.assertIn("b2 (PR " + URL.format(2) + ") lacks the last change", line)
+
+    def test_a_pr_left_on_the_branch_of_a_merged_one_is_not_offered(self):
+        self.done("T-2", 2, below=[{"branch": "b1", "head": "x", "url": URL.format(1)}])
+        self.looks = {URL.format(1): {**GREEN, "state": "MERGED"}, URL.format(2): {**GREEN, "baseRefName": "b1"}}
+        self.assertIn("its base is still b1", self.lines()[0])
+        self.assertIn("/tempo:feature --onto T-2 move the PR onto its new base", self.lines()[0])
+        self.looks[URL.format(2)]["baseRefName"] = "main"
+        self.assertIn("waits on your merge", self.lines()[0])
+
     def test_a_second_cap_is_alerted_again(self):
         d = self.done("T-1", 1)
         self.looks = {URL.format(1): {**GREEN, "state": "MERGED"}}

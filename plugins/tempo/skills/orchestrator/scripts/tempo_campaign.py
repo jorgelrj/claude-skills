@@ -3693,7 +3693,8 @@ def status_body(cid=None, hours=24, unreadable=None):
 def person_waits(hours=24, unreadable=None):
     """(needs, taken) for the waiting list (tempo_dash.py waiting). needs: each needs_you entry of status_body's
     campaigns with its "campaign", "repo", "task_dir", "not_taken" and "run" (which cap, or which dead supervisor, it is
-    about: a later one is another need); one you stopped waits on nobody. taken: the task
+    about: a later one is another need), and of an ended one "last", its last look at the PR the need names, which nothing
+    refreshes; one you stopped waits on nobody. taken: the task
     folders of the nodes that move without you: your answer or resume waits for admission (queued_resume), or the
     campaign resumes or retries them itself. Reads only the registry."""
     t = now()
@@ -3705,6 +3706,8 @@ def person_waits(hours=24, unreadable=None):
             n = rec["nodes"].get(nd["node"]) or {}
             out.append({**nd, "campaign": rec["id"], "repo": rec["repo"], "task_dir": n.get("task_dir"),
                         "not_taken": n.get("not_taken"), "ended": n.get("ended_at"),
+                        "last": {**next((p for p in n.get("prs") or [] if p.get("url") == nd["pr"]), {}), "at": n.get("prs_at")}
+                        if rec["state"] in FINAL_STATES else None,
                         "run": f"{rec['settings'].get('max_usd')}/{rec['settings'].get('max_hours')}" if nd["kind"] == "cap" else
                         str(rec.get("supervisor_pid")) if nd["kind"] == "campaign-orphaned" else None})
         own = rec["state"] not in FINAL_STATES
