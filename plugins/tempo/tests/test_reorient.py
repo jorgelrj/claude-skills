@@ -112,6 +112,12 @@ class Reorient(unittest.TestCase):
         self.assertIn("waits on Jorge", text)
         self.assertIn("esc-1.md", text)
 
+    def test_a_fast_task_is_sent_to_the_fast_lane_file(self):
+        self.task("T-001", "BUILD", fast=True)
+        self.task("T-002", "BUILD")
+        lines = [x for x in self.context(self.run_hook()).splitlines() if x.startswith("- ")]
+        self.assertEqual(["fast-lane.md" in x for x in lines], ["T-001" in x for x in lines])
+
     def test_found_from_a_subfolder_and_a_workspace_above(self):
         self.task("T-001", "CI-WAIT")
         self.task("W-1", "JOINT-QA", root=self.tmp)

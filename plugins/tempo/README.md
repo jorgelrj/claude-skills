@@ -43,7 +43,7 @@ TEMPO's agents read the project's own docs before they read the code: the archit
 | A bug with an error, stack trace, steps or a file | `/tempo:bug <report>` |
 | Only a user's complaint | `/tempo:bug <their words>`: TEMPO investigates first |
 | Something to think through before building | `/tempo:plan <request>`, then `/tempo:resume <task-id> build` |
-| A small, clear change | `/tempo:feature --quick <request>` |
+| A small, clear change | `/tempo:feature --quick <request>`, or `--fast` for the shorter [fast lane](docs/flows.md#the-fast-lane) |
 | A change across several repos | any of the above, from a [workspace](docs/workspaces.md) folder |
 | Questions to answer before planning | `/tempo:investigate <questions>`, then `/tempo:feature --from <inv-id> <request>` |
 | Someone's PR to check against its criteria | `/tempo:qa <PR>`: report only; `--post` puts the report on the PR |

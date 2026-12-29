@@ -298,7 +298,7 @@ class Config(unittest.TestCase):
             self.assertEqual((self.cfg("bars", *paths), self.cfg("targets", "--critical", *paths), self.cfg("cmd", "test_one")), before)
         self.assertNotIn("full_bars", self.cfg("keys", "gates"))
 
-    def test_the_settings_of_the_next_version_pass_and_are_noted(self):
+    def test_the_fast_lane_and_the_test_settings_pass_and_are_checked(self):
         new = OLD.replace("  build: cd", "  test_related: run related {files}\n  build: cd", 1) + (
             "tests:\n  when:\n    - {paths: ['app/lib/**'], run: [app/test/a_test.dart]}\n"
             "    - {paths: [app/web/**], run: app/test/b_test.dart}\n"
@@ -306,8 +306,8 @@ class Config(unittest.TestCase):
             "campaign:\n  delivery: %s\n")
         for delivery in ("stack", "per-node"):
             self.write(new % delivery)
-            out = self.cfg("check")
-            self.assertTrue(out.startswith("NOTE: gates.fast_lane: for the next version of TEMPO; this one does not use it\nPASS: "), out)
+            self.assertTrue(self.cfg("check").startswith("PASS: "))
+            self.assertIs(json.loads(self.cfg("resolve"))["config"]["gates"]["fast_lane"], True)
         self.assertEqual(self.cfg("bars", "--paths", "app/lib/foo.dart"),
                          "BARS: AFFECTED  WHY: code changed\nBUILD: no commands.typecheck\nWHEN: app/test/a_test.dart\n")
         for bad, said in ((new.replace("{files}", "all"), "commands.test_related"),
@@ -317,6 +317,7 @@ class Config(unittest.TestCase):
             self.assertIn(said, self.cfg("check", code=1))
         self.write(OLD)
         self.assertNotIn("NOTE: ", self.cfg("check"))
+        self.assertIs(json.loads(self.cfg("resolve"))["config"]["gates"]["fast_lane"], False)
 
     def test_a_task_watches_its_pr_by_default_and_an_old_merge_wait_is_only_noted(self):
         limits = json.loads(self.cfg("resolve"))["config"]["limits"]

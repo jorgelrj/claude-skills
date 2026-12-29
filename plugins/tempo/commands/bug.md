@@ -1,6 +1,6 @@
 ---
 description: Run the TEMPO bug-fix flow. Works from a known issue (error, stack trace, steps, file) or from user feedback only. Reproduces with a failing test before any fix.
-argument-hint: [--auto] [--explain | --no-explain] [--offline] [--quick | --lane S|M|L] [--plan-only] [--base <branch>] [--needs <branch>[,<branch>]] [--draft] [--onto <task-id>] [--from <inv-id>] <error, steps, or what the user reported>
+argument-hint: [--auto] [--explain | --no-explain] [--offline] [--quick | --lane S|M|L] [--fast | --no-fast] [--plan-only] [--base <branch>] [--needs <branch>[,<branch>]] [--draft] [--onto <task-id>] [--from <inv-id>] <error, steps, or what the user reported>
 ---
 
 Run the TEMPO bug-fix flow for this report:
@@ -13,6 +13,7 @@ $ARGUMENTS
 2. Flow hint: `bug`. Triage decides between BUG-KNOWN and BUG-FEEDBACK using the triage rubric.
 3. IF the request starts with `--plan-only`, THEN run in PLAN-ONLY mode (orchestrator 1.0): stop after the plan, build nothing.
 3.0 IF the report carries `--quick` or `--lane S|M|L`, THEN that lane wins over triage's sizing (orchestrator 1.0.1). Reproduce still runs in every lane.
+3.0.0 IF the report carries `--fast`, or `gates.fast_lane` is true and it does not carry `--no-fast`, THEN a small, clear report takes the fast lane (orchestrator 1.0.10 and 3.1.1): you write the Task Card and the Work Order yourself, the reproducer, one builder and one reviewer do the rest, and a script checks the criteria. IF it does not fit, or grows past the limits, THEN it runs as any other task and keeps its work.
 3.0.1 IF the report carries `--auto` (or `--autopilot`), THEN run on autopilot (orchestrator 1.0.2 and 4.5): take your own recommendation at every gate and escalation, log each one in `decisions.md`, and stop only for the critical list (orchestrator 4.5.1). `--no-auto` turns off `task.autopilot` from config for this task. NO-REPRO always stops.
 3.0.1.1 IF the report carries `--explain`, THEN after the root cause and before anything is built, stop and tell me in plain words what the fix changes, how, and why this way (orchestrator 1.0.4 and 3.6.1). It stops on autopilot too. `task.explain: true` in config turns it on for every task; `--no-explain` turns it off for this one.
 3.0.2 Before anything reads code, the orchestrator fetches the base branch and fast-forwards it (orchestrator 1.3.0). IF it cannot, THEN it stops and tells me why. `--offline` uses the local base as it is.

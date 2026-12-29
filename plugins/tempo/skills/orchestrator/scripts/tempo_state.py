@@ -20,7 +20,7 @@ Usage: tempo_state.py <command> <task-dir> [args]
   init      <dir> --task ID --flow FEATURE|BUG|WORKSPACE|QA|INV --title T --base-branch B --base-commit H
             [--task-branch NAME] [--mode FULL|PLAN-ONLY] [--parent DIR] [--review-limit N] [--qa-limit N]
             [--review-extensions N] [--autopilot] [--ci-limit N] [--explain]
-            [--pr-base B] [--below COMMIT:BRANCH:URL]... [--draft] [--from ID]
+            [--pr-base B] [--below COMMIT:BRANCH:URL]... [--draft] [--from ID] [--fast [--keep-lane]]
                                                  (--pr-base: this run's PR base (`--base`, orchestrator 1.0.5), shown
                                                   by `show` in §1; unset, SHIP uses the config's pr.base. --draft: the
                                                   PR opens as a draft and the task never enters CI-WAIT (1.0.6); refused on
@@ -28,6 +28,8 @@ Usage: tempo_state.py <command> <task-dir> [args]
                                                   --below: unmerged work the task builds on, shown in §1 as
                                                   `Builds on:`; the options tempo_base.py pick prints (1.0.9).
                                                   --from: the investigation task this one builds on (1.0.8).
+                                                  --fast: the task runs the fast lane (1.0.10), one repo, never a
+                                                  child task or plan-only; --keep-lane: Jorge set lane S himself.
                                                   Flow QA (/tempo:qa) starts at stage QA and flow INV
                                                   (/tempo:investigate) at INVESTIGATE; each moves only to DONE:
                                                   they report and never build, orchestrator 12 and 13.
@@ -36,7 +38,7 @@ Usage: tempo_state.py <command> <task-dir> [args]
   set       <dir> [--lane L] [--stage S] [--status S] [--next TEXT] [--mode M] [--title T]
             [--task-branch B] [--base-commit H] [--pr URL] [--review-limit N] [--review-extensions N] [--ci-limit N]
             [--autopilot on|off] [--critical on|off [--gate ANSWER]] [--pattern on|off] [--review-hold off]
-            [--draft on|off] [--from ID]
+            [--draft on|off] [--from ID] [--fast on|off]
             [--linked on|off]                    (tempo_base.py link sets it: the PR is in one GitHub stack with those below)
             [--base-branch B] [--pr-base B] [--below COMMIT:BRANCH:URL]...
                                                  (the options tempo_base.py below prints once the work under the task
@@ -58,6 +60,9 @@ Usage: tempo_state.py <command> <task-dir> [args]
             (--stage QA, and `log --to QA`, are refused while a review lens the task owes never ran in a FULL round, or
              code of the task branch changed after the newest reviewed head: `reviews` without the order checks. An
              accept of that head (`decide --accept-audit 6`) lets it through. Not on flow QA or a workspace parent)
+            (--fast off after TRIAGE needs lane M or L, in the same command or before. --stage QA and SHIP, and `log --to`
+             them, are refused while a task of the fast lane breaks one of its limits, see tempo_lane.py, unless
+             --keep-lane was given. Orchestrator 3.1.1)
             (--base-commit is refused on flow INV, whose answers hold at the commit it was read at, orchestrator
              13.3; --draft on is refused on a WORKSPACE flow or a task with a parent, orchestrator 1.0.6)
             (DONE with a PR still OPEN prints `ONTO: /tempo:feature --onto <task> <change>`, the line the final message
@@ -687,7 +692,7 @@ def render(s):
     L = [f"# Task State: {s['task']}",
          f"Flow: {s['flow']} · Lane: {s.get('lane') or 'TBD'} · Mode: {s.get('mode', 'FULL')}"
          f"{' · Autopilot: ON' if s.get('autopilot') else ''}{' · Critical' if s.get('critical') else ''}"
-         f"{' · Pattern' if s.get('pattern') else ''}{' · Explain: PENDING' if s.get('explain') else ''} · Owner: orchestrator",
+         f"{' · Pattern' if s.get('pattern') else ''}{' · Fast' if s.get('fast') else ''}{' · Lane kept (set by Jorge)' if s.get('keep_lane') else ''}{' · Explain: PENDING' if s.get('explain') else ''} · Owner: orchestrator",
          "Rendered by tempo_state.py. Do not edit.", ""]
 
     def section(n, title, items):
@@ -1098,9 +1103,9 @@ FIX_LINE = re.compile(DIFF_LINE.pattern.replace("Diff:", "Fix diff:"), re.M)
 NO_CODE = re.compile(r"(\.(md|markdown|txt|rst|png|jpe?g|gif|svg|webp)$|(^|/)LICENSE[^/]*$)", re.IGNORECASE)
 # Not production code: test files (tempo_config.py TEST_GLOBS), what a test folder holds (helpers, fixtures,
 # snapshots) and CI configuration. A CI round whose fix diff touches only these runs no review (orchestrator 3.12.1 step 5).
-NOT_PRODUCTION = re.compile(
-    "(" + tempo_sensitive.TESTS + r"|^\.github/workflows/|^\.circleci/|^\.buildkite/|^\.gitlab-ci\.ya?ml$|^\.travis\.ya?ml$"
-    r"|^azure-pipelines\.ya?ml$|^bitbucket-pipelines\.ya?ml$|(^|/)Jenkinsfile$)")
+CI_FILE = re.compile(r"^\.github/workflows/|^\.circleci/|^\.buildkite/|^\.gitlab-ci\.ya?ml$|^\.travis\.ya?ml$"
+                     r"|^azure-pipelines\.ya?ml$|^bitbucket-pipelines\.ya?ml$|(^|/)Jenkinsfile$")
+NOT_PRODUCTION = re.compile("(" + tempo_sensitive.TESTS + "|" + CI_FILE.pattern + ")")
 # Where Claude Code keeps subagent metadata: the session's own config dir, which CLAUDE_CONFIG_DIR may move (#284).
 SUBAGENTS = os.environ.get("TEMPO_SUBAGENTS") or str(
     Path(os.environ.get("CLAUDE_CONFIG_DIR") or Path.home() / ".claude") / "projects")
@@ -1740,6 +1745,26 @@ def review_repo(d, repo):
     return d.parent.parent if d.parent.name == ".tempo" else Path.cwd()
 
 
+def task_head(d, branch):
+    """(repo, head) of the task branch; (the first repo tried, "") when none has it."""
+    # The checkout as the path spells it, then where the command runs: a `.tempo` that is a link belongs to the
+    # checkout that has it, and `review_repo` gives the one it leads to.
+    spelt = Path(os.path.abspath(d)).parent
+    repos = [*([spelt.parent] if spelt.name == ".tempo" else []), Path.cwd(), review_repo(d, None)]
+    return next(((r, h) for r in repos if (h := commit_of(r, f"refs/heads/{branch}"))), (repos[0], ""))
+
+
+def lane_miss(d, st, target):
+    """The refusal when a task of the fast lane would enter QA or SHIP with a change too large or too risky for it."""
+    if not st.get("fast") or target not in ("QA", "SHIP"):
+        return None
+    import tempo_lane  # only here: it imports this module
+    repo, head = task_head(d, st.get("task_branch"))
+    why = tempo_lane.broken(d, st, repo, head) if head else []
+    return why and (f"tempo_state: the fast lane does not fit this change any more: {'; '.join(why)}\nMove the task with its work kept: "
+                    f"`set {Path(d).as_posix()} --lane M --fast off`, then run what lane M owes (orchestrator 3.1.1 step 7).")
+
+
 def qa_review_miss(d, st):
     """The refusal when a task would enter QA while a review lens it owes never ran in a full round, or code changed
     after the newest reviewed head (#342); else None. It is the review audit SHIP runs, on the task branch, without the
@@ -1750,13 +1775,9 @@ def qa_review_miss(d, st):
     if branch in (None, "", "NIL"):
         return ("tempo_state: QA needs a reviewed head, and the state names no task branch: record it with "
                 f"`set {Path(d).as_posix()} --task-branch <branch>` first")
-    # The checkout as the path spells it, then where the command runs: a `.tempo` that is a link belongs to the
-    # checkout that has it, and `review_repo` gives the one it leads to.
-    spelt = Path(os.path.abspath(d)).parent
-    repos = [*([spelt.parent] if spelt.name == ".tempo" else []), Path.cwd(), review_repo(d, None)]
-    repo, head = next(((r, h) for r in repos if (h := commit_of(r, f"refs/heads/{branch}"))), (None, ""))
+    repo, head = task_head(d, branch)
     if not head:
-        return (f"tempo_state: QA needs a reviewed head, and {repos[0].as_posix()} has no branch {branch}: run this in "
+        return (f"tempo_state: QA needs a reviewed head, and {repo.as_posix()} has no branch {branch}: run this in "
                 "the task's repo, or correct the branch with `set --task-branch`")
     result, missing, unreviewed, notes, _ = review_audit(d, st, head, repo, False)
     if result != "FAIL":
@@ -4973,10 +4994,10 @@ def _prepare(a, d, st):
     target = a.stage if a.cmd == "set" else a.to if a.cmd == "log" else None
     if target and sync_due(d, st, target, (a.cmd == "set" and a.mode) or st.get("mode", "FULL")):
         slow["sync"] = start_sync_missing(d, st, target, (a.cmd == "set" and a.mode) or st.get("mode", "FULL"))
-    if target == "QA":  # as the state will be: a `set` can change what is owed in the same write
+    if target in ("QA", "SHIP"):  # as the state will be: a `set` can change what is owed in the same write
         new = {k: v for k in ("lane", "mode", "task_branch", "base_commit") if (v := getattr(a, k, None)) is not None}
-        new.update({k: getattr(a, k) == "on" for k in ("critical", "pattern") if getattr(a, k, None)})
-        slow["review"] = qa_review_miss(d, {**st, **new})
+        new.update({k: getattr(a, k) == "on" for k in ("critical", "pattern", "fast") if getattr(a, k, None)})
+        slow["review"] = lane_miss(d, {**st, **new}, target) or (qa_review_miss(d, {**st, **new}) if target == "QA" else None)
     if a.cmd == "set" and a.critical:
         slow["left_triage"] = any(not str(x.get("state", "TRIAGE/")).startswith("TRIAGE/") for x in events(d))
     if a.cmd == "pr" and a.action == "refresh":
@@ -5177,6 +5198,9 @@ def _edit(a, d, st, slow, out):
         if a.autopilot: st["autopilot"] = a.autopilot == "on"
         if a.critical: st["critical"] = a.critical == "on"
         if a.pattern: st["pattern"] = a.pattern == "on"
+        if a.fast == "off" and st.get("fast") and past and st.get("lane") not in ("M", "L"):
+            sys.exit("tempo_state: a task leaves the fast lane for lane M or L: pass --lane M with --fast off (orchestrator 3.1.1 step 7)")
+        if a.fast: st["fast"] = a.fast == "on"
         if a.explain: st["explain"] = a.explain == "on"
         if a.draft: st["draft"] = a.draft == "on"
         if a.linked: st["linked"] = a.linked == "on"
@@ -5705,6 +5729,8 @@ def _run(argv, importing):
     i.add_argument("--pr-base", help="this run's PR base, from --base (orchestrator 1.0.5)")
     i.add_argument("--below", action="append", help="<commit>:<branch>:<PR url> of unmerged work the task builds on, from tempo_base.py pick (orchestrator 1.0.9)")
     i.add_argument("--draft", action="store_true", help="open the PR as a draft; it is watched as a draft (orchestrator 1.0.6)")
+    i.add_argument("--fast", action="store_true", help="the fast lane (orchestrator 1.0.10)")
+    i.add_argument("--keep-lane", action="store_true", help="with --fast: Jorge set lane S himself, so no limit raises it")
     i.add_argument("--from", dest="from_task", help="the investigation task this one builds on (orchestrator 1.0.8)")
     i.add_argument("--mode", default="FULL", choices=["FULL", "PLAN-ONLY"])
     i.add_argument("--task-branch"); i.add_argument("--parent")
@@ -5721,6 +5747,7 @@ def _run(argv, importing):
     s_.add_argument("--ci-limit", type=int, help="limits.ci_rounds, for a task started before CI-WAIT existed")
     s_.add_argument("--autopilot", choices=["on", "off"])
     s_.add_argument("--critical", choices=["on", "off"]); s_.add_argument("--pattern", choices=["on", "off"])
+    s_.add_argument("--fast", choices=["on", "off"], help="off when the task moves to lane M or L (orchestrator 3.1.1)")
     s_.add_argument("--leave-open", action="store_true", help="with DONE: end the task although a follow-up is still OPEN")
     s_.add_argument("--explain", choices=["on", "off"], help="off once Jorge answered the explanation (orchestrator 3.6.1)")
     s_.add_argument("--review-hold", choices=["off"], help="drop a held review count (Jorge chose to ship at LOOP-LIMIT)")
@@ -5869,6 +5896,12 @@ def _run(argv, importing):
             sys.exit(f"tempo_state: flow {a.flow} reports only: no --parent, --mode PLAN-ONLY, --explain, --draft, --pr-base or --from")
         if a.draft and (a.parent or a.flow == "WORKSPACE"):
             sys.exit(WORKSPACE_DRAFT)
+        if a.keep_lane and not a.fast:
+            sys.exit("tempo_state: --keep-lane goes with --fast")
+        if a.fast and (a.parent or a.flow not in ("FEATURE", "BUG") or a.mode != "FULL"):
+            sys.exit("tempo_state: the fast lane is for one feature or bug in one repo: no --parent, --mode PLAN-ONLY or other flow")
+        if a.fast: st["fast"] = True
+        if a.keep_lane: st["keep_lane"] = True
         if a.explain: st["explain"] = True
         if a.pr_base: st["pr_base"] = a.pr_base
         if below_entries(a.below or ()): st["below"] = below_entries(a.below)

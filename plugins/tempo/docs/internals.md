@@ -76,7 +76,7 @@ Keys added in 0.44.0: `pr_base` and `draft` (`--base`, `--draft`), `from` (`--fr
 | `qa-rN.md`, `qa/` | QA | the QA report per round, evidence |
 | `esc-N.md`, `decisions.md` | orchestrator, `tempo_state.py decide` | each stop and its answer; what autopilot accepted |
 | `pr.md` | orchestrator | the PR body |
-| `lane.md` | orchestrator | the `Lane S → M` line, until Ship copies it into the PR summary |
+| `lane.md` | orchestrator | the `Lane S → M` or `Lane S kept` line, until Ship copies it into the PR summary |
 | `criteria.md` | orchestrator | a `/tempo:qa` task's criteria list (template `qa-criteria.md`) |
 | `investigation.md` | investigator | a `/tempo:investigate` task's questions and answers (template `investigation.md`) |
 | `procs/` | `tempo_procs.py` | the logs of long-lived processes |
@@ -128,8 +128,10 @@ All are Python, standard library only, except `tempo_config.py` (PyYAML, jsonsch
 | `orchestrator/scripts/tempo_cost.py` | what a plan's expensive criteria cost QA, from this machine's past QA runs or a marked default |
 | `orchestrator/scripts/tempo_integrate.py` | the integrate: merges the orders, runs the affected tests, typecheck and lint, compares a failure with the base, writes the report; hands over a conflict or a failure it cannot place; `--kind REBASE` moves the task onto a newer base |
 | `orchestrator/scripts/tempo_affected.py` | the one lookup of the tests a change affects, and which command is a whole folder or suite |
-| `orchestrator/scripts/tempo_audit.py` | the whole audit after QA, before the PR and before a push: decisions, escalations, QA, repro test, docs, reviews |
+| `orchestrator/scripts/tempo_audit.py` | the whole audit after QA, before the PR and before a push: decisions, escalations, QA, repro test, docs, reviews, and the fast lane's limits |
 | `orchestrator/scripts/tempo_sensitive.py` | which changed lines delete, open access, hold secrets, touch money, migrate, run commands or kill processes: they owe a security review |
+| `orchestrator/scripts/tempo_lane.py` | whether a change still fits the fast lane, read from the diff: size, sensitive code, dependencies, CI, screens, concurrency |
+| `orchestrator/scripts/tempo_criteria.py` | checks the criteria a test or one command proves, and writes the QA report; names those left for the QA agent |
 | `orchestrator/scripts/tempo_findings.py` | `merge`: one findings file from the reviewers' candidates, with owners, and what comes next (PASS, FIX or PLAN) |
 | `orchestrator/scripts/tempo_base.py` | fetches the base and fast-forwards the local branch, or stops; `moved` lists the files a task and its new base both changed; `carry` keeps a QA pass over a base update; `pick` finds the base of a task that needs unmerged work, `below` says whether that work moved, `link` puts the PRs into one GitHub stack; its `out_of_line` finds the ended tasks whose PR lacks the last push of the PR below it, for the waiting list |
 | `orchestrator/scripts/tempo_baseline.py` | which tests and checks already fail on the base commit; reads the failing names from a log |

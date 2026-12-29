@@ -96,6 +96,7 @@ An input, a failure or a branch that none of these covers gets no test now. It g
 
 | Type | Route |
 |---|---|
+| FEATURE or BUG-KNOWN, S, fast lane | the orchestrator writes the Task Card and the Work Order; [Reproduce, a bug], Build, Integrate, Review (QUICK), criteria by script, Ship (orchestrator 3.1.1) |
 | FEATURE, S | Handoff (one Work Order from the Task Card), Build, Integrate, Review (QUICK), QA, Ship |
 | FEATURE, M | Search (a script), Spec with its Work Orders, [Spec gate], Build, Integrate, Review, QA, Ship |
 | FEATURE, L | Search and Explore, Spec with its Work Orders, plan pre-check, Spec gate, Build, Integrate, Review, QA, Ship |

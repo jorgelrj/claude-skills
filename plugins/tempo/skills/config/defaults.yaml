@@ -38,7 +38,7 @@ gates:
     - "**/go.sum"
     - "**/.fvmrc"
   no_code_paths: []      # globs added to the built-in no-code set (*.md, .rst, .txt and .adoc under docs/, images, LICENSE); a diff of only these runs BARS: NONE
-  fast_lane: false       # for the next version, not used yet
+  fast_lane: false       # true: small, clear requests take the fast lane; --fast and --no-fast win over it
 git:
   base_branch: main
   branch: "{type}/{ticket}"    # pushed, opens the PR: feat/AV-1, fix/fix-safari-export. {ticket} is the key, else a slug
