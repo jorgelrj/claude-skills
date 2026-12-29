@@ -8,6 +8,8 @@ It reads `review/<lens>-<round>.md` of the lenses correctness, security and spec
 from the orders' §3 IN (the slices' orders too), and writes the findings file of the round: findings-rN.md,
 findings-ci-N-review.md or findings-qa-M.md. A round with no candidate gets its file too.
   --kind       default: what the raw files say. ci and qa rounds are NARROW.
+  --fixes      the findings-r<N>.md whose fix this round reviewed (orchestrator 3.10.6.2): its HIGH findings then count as
+               fixed in the audit, unless this round has them again
   --prev-head  the head the fix started from; default for r<N>: the head of the newest earlier findings-r file
   --base       default: the base commit of the task state; --limit: its review limit
 A finding blocks when it is HIGH, or MEDIUM with `Blocking: yes`. Everything else goes to §5 Left open and starts no round.
@@ -72,7 +74,7 @@ def candidates(path, lens):
     some of its text would be lost."""
     text, quoted = path.read_text(encoding="utf-8", errors="replace"), False
     for line in text.splitlines():
-        if line.lstrip().startswith("```"):
+        if check_doc.FENCE_RE.match(line.lstrip()):
             quoted = not quoted
         elif not quoted and re.match(r"##\s+(?!\s|\d+\s|Changes\b)", line):
             raise Fail(f"`{line.strip()[:80]}` is no section of the template: quote text that holds a heading in a ``` fence")
@@ -85,7 +87,7 @@ def candidates(path, lens):
         raise Fail(f"`{lost[0][1][:80]}` does not stand under a `### C-n: HIGH|MEDIUM|LOW · `path:line`` heading")
     out, field, fence = [], None, False
     for line in body.splitlines():
-        if line.lstrip().startswith("```"):
+        if check_doc.FENCE_RE.match(line.lstrip()):
             fence = not fence
         head, m = (None, None) if fence else (HEAD.match(line), FIELD.match(line))
         if head:
@@ -245,6 +247,8 @@ def merge(d, a):
     if not prev and earlier:
         line = tempo_state.DIFF_LINE.search(tempo_state.section(max(earlier)[1].read_text(encoding="utf-8", errors="replace"), 1))
         prev = line[2] if line else None
+    if a.fixes and not (re.fullmatch(r"findings-r\d+\.md", a.fixes) and (d / a.fixes).is_file()):
+        raise Fail(f"--fixes {a.fixes}: no findings-r<N>.md of this task")
     if kind == "NARROW" and not prev:
         raise Fail("a NARROW round needs --prev-head: the head its fix started from")
     base = a.base or st.get("base_commit")
@@ -316,7 +320,7 @@ def merge(d, a):
         f"# Findings: {d.name} / R{m[2]}" if m[1] == "r" else f"# Findings: {d.name} / {a.round.upper()}",
         f"Inputs: {', '.join('review/' + p.name for p in raw.values())} · Issued by: tempo_findings.py", "",
         "## 1 Scope", f"- Round: {m[2]} of {a.limit or st['counters'].get('review_limit')}. Kind: {kind}", f"- Lenses: {', '.join(raw)}",
-        f"- Diff: {base}..{head}", f"- Fix diff: {f'{prev}..{head}' if prev else 'NIL'}", "",
+        f"- Diff: {base}..{head}", f"- Fix diff: {f'{prev}..{head}' if prev else 'NIL'}", *([f"- Fixes: {a.fixes}"] if a.fixes else []), "",
         "## 2 Confirmed findings", *(L2 or ["- NIL"]), "", "## 3 Dropped findings", *(dropped or ["- NIL"]), "",
         "## 4 Sibling sweep", *(sweep or ["- NIL"]), "", "## 5 Left open", *([*left, *aside] or ["- NIL"]), "",
         "## 6 Result", f"- {'FAIL' if blocks else 'PASS'}", f"- Introduced findings: {sum(f['introduced'].lstrip(' *`').startswith('INTRODUCED BY') for f in findings)}. Areas: {areas or 'NIL'}",
@@ -350,6 +354,7 @@ def _main(argv):
     m.add_argument("--head", required=True)
     m.add_argument("--kind", choices=["FULL", "NARROW"])
     m.add_argument("--prev-head")
+    m.add_argument("--fixes")
     m.add_argument("--base")
     m.add_argument("--limit", type=int)
     a = p.parse_args(argv)

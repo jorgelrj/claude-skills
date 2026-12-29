@@ -412,32 +412,59 @@ def check_docs(t):
     return f"{len(items)} planned doc changes are in"
 
 
-YES = re.compile(r"\W*(?:answer:?\W*)?(?:\(?a\)?(?=\s*(?:$|[,.:;)]))|yes\b)", re.I)  # option (a) of 3.10.6.1.1: open the PR with the risk named
+def pick(text):
+    """The letter of the option that Jorge's own answer in an escalation takes, or None when it is not plain: a letter, or a
+    yes to the one that §5 recommends. An answer that names another option or asks for something more is not plain."""
+    said = section(text, 6)
+    if re.search(r"Autopilot: accepted|\bsession pick\b", said, re.I):
+        return None
+    said = " ".join(re.sub(r"\b\d{4}-\d\d-\d\d\b", " ", re.sub(r"[*_\"'`\u201c\u201d\u2019]", "", said)).split())
+    m = re.match(r"[-\s]*(?:answer:?\s*)?(?:(?:option\s*)?(?:\(([a-d])\)|([a-d])(?=\s*(?:$|[,.:;()\u2013\u2014-])))|(yes|ok)\b)", said, re.I)
+    if not m or re.search(r"\b[b-d]\b|\b(?:fix|first|but|not?|don.?t|wait|stop|round|unless|until|if)\b", said[m.end():], re.I):
+        return None
+    if not m[3]:
+        return (m[1] or m[2]).lower()
+    best = tempo_asks._recommended(text)
+    return next(iter(best[0])) if best and len(best[0]) == 1 else None
 
 
 def high_open(t):
     """[(F-n, its findings file)] of the HIGH findings that no answer of Jorge's covers (orchestrator 3.10.6.1.1): those of
-    the newest review round, and of the newest findings-r<N>.md too, since a later QA or CI round reads only its own fix."""
+    the newest review round, and of the newest findings-r<N>.md of the task and of each slice, which stay open until a round
+    that reviewed their fix (`Fixes:`) is without them: another QA or CI round reads only its own fix."""
     st = state(t.d)
-    rounds = [p for p in t.d.glob("findings-*.md") if tempo_state.ROUND_FILE.match(p.name)]
-    if older(st) or not rounds:
+    if older(st):
         return []
-    main = [p for p in rounds if re.fullmatch(r"findings-r\d+\.md", p.name)]
-    newest = {max(rounds, key=lambda p: (p.stat().st_mtime, p.name)), *([max(main, key=lambda p: int(p.stem.split("-r")[1]))] if main else [])}
-    left = [(f, p) for p in sorted(newest) for f in re.findall(r"^###\s+(F-\d+):\s*HIGH\b", section(read(p), 2), re.M)]
+    places, look = folders(t.d), []
+    for d in [x for x in places if x == t.d or re.fullmatch(re.escape(t.d.name) + r"-s\d+", x.name)]:
+        rounds = [p for p in d.glob("findings-*.md") if tempo_state.ROUND_FILE.match(p.name)]
+        main = [p for p in rounds if re.fullmatch(r"findings-r\d+\.md", p.name)]
+        if main:
+            last = max(main, key=lambda p: int(p.stem.split("-r")[1]))
+            if not any(re.search(rf"^- Fixes: {re.escape(last.name)}\s*$", section(read(p), 1), re.M) and p.stat().st_mtime >= last.stat().st_mtime for p in rounds):
+                look.append(last)
+        if rounds:
+            look.append(max(rounds, key=lambda p: (p.stat().st_mtime, p.name)))
+    left = [(f, p) for p in dict.fromkeys(look) for f in re.findall(r"^###\s+(F-\d+):\s*HIGH\b", section(read(p), 2), re.M)]
     if not left:
         return []
-    said = [esc.stat().st_mtime for d in folders(t.d) for esc in d.glob("esc-*.md") if tempo_asks._kind_in(read(esc)) == "GATE-PR"
-            and tempo_state.answered(esc) and YES.match(section(read(esc), 6).strip()) and not re.search(r"Autopilot: accepted|\bsession pick\b", section(read(esc), 6), re.I)]
+    gates = {esc.name: (pick(read(esc)), esc.stat().st_mtime) for d in reversed(places) for esc in d.glob("esc-*.md")
+             if tempo_asks._kind_in(read(esc)) == "GATE-PR"}
     if any(e.get("check") == "6" and e.get("by") != "autopilot" and tempo_state.same_code(t.repo, str(e.get("hash")).lower(), t.head)
            for _, src in tempo_state.accept_sources(t.d, st, t.accepts) for e in src.get("audit_accepts") or []):
         return []
-    risks = [x for name, n in (("pr.md", 5), ("spec.md", 1)) if (t.d / name).is_file() for x in section(read(t.d / name), n).splitlines()
+    risks = [x for d in places for name, n in (("pr.md", 5), ("spec.md", 1)) if (d / name).is_file() for x in section(read(d / name), n).splitlines()
              if re.search(r"\bJorge['\u2019]s answer\b", x)]
 
-    def covered(f, p):  # an answer after its round, or a known-risk line that names it; F numbers start again in every file
-        return any(at >= p.stat().st_mtime for at in said) or any(
-            re.search(rf"\b{f}\b", x) and p.name in (re.findall(r"findings-[\w-]+\.md", x) or [p.name]) for x in risks)
+    def his(line):  # the escalation a known-risk line cites is there, and he answered it, a GATE-PR with (a)
+        return all(any(check_doc.answered_by_jorge(d / esc) and (tempo_asks._kind_in(read(d / esc)) != "GATE-PR" or pick(read(d / esc)) == "a") for d in places)
+                   for esc in re.findall(r"\besc-\d+\.md", line))
+
+    def covered(f, p):  # an answer after its round, or a line that names it; F numbers start again in every file and slice
+        where = p.name if p.parent == t.d else f"{p.parent.name}/{p.name}"
+        names = lambda x: re.findall(r"(?:[\w.-]+/)?findings-[\w-]+\.md", x) or [p.name]  # noqa: E731
+        return any(letter == "a" and at >= p.stat().st_mtime for letter, at in gates.values()) or any(
+            re.search(rf"\b{f}\b", x) and where in names(x) and his(x) for x in risks)
     return [(f, p) for f, p in left if not covered(f, p)]
 
 
@@ -445,7 +472,7 @@ def check_reviews(t):
     result, missing, unreviewed, notes, classes = tempo_state.review_audit(t.d, state(t.d), t.head, t.repo, t.order_check, t.accepts)
     t.notes += notes
     t.reviews = result, missing, unreviewed, classes
-    t.high = [Wrong(f"{f} of {p.name} is HIGH and open, and no answer of Jorge's covers it (a GATE-PR answered `a` or `yes`, or its line in pr.md §5): raise GATE-PR (orchestrator 3.10.6.1.1)", p) for f, p in high_open(t)]
+    t.high = [Wrong(f"{f} of {p.name if p.parent == t.d else p.parent.name + '/' + p.name} is HIGH and open, and no plain yes of Jorge's to option (a) of a GATE-PR covers it: raise GATE-PR (orchestrator 3.10.6.1.1)", p) for f, p in high_open(t)]
     if result != "FAIL" and not t.high:
         return "every owed lens ran" if result == "OK" else "accepted at this head"
     if result != "FAIL":

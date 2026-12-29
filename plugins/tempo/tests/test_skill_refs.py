@@ -91,6 +91,9 @@ class Sections(unittest.TestCase):
         for body in ("\n".join(lines[first:end]), tempo_asks._section(text, 3), tempo_notify.section(text, 3), tempo_search.section(text, 3)):
             self.assertIn("- two", body)
             self.assertNotIn("- four", body)
+        inline = "# Doc\n\n## 1. Question\n  ```cmd```\n- one\n\n## 3 Scope\n  ```cmd```\n- two\n"  # a fence on one line hides nothing
+        self.assertIn("- one", tempo_asks._section(inline, 1))
+        self.assertIn("- two", tempo_notify.section(inline, 3))
         found = tempo_evidence.sections(text)
         self.assertEqual((found[3][-1], found[4]), ("two", ["four"]))
         self.assertEqual(tempo_asks._section(text.replace("```\n- two", "- two"), 4), "- no\n- two")  # a fence left open quotes nothing

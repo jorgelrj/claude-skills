@@ -81,8 +81,9 @@ QA_DW_RE = re.compile(r"^\s*(?:[-*]|\d+\.)\s+[*\[]*DW-\d+")
 QA_DW_LINE_RE = re.compile(r"^\s*-\s+(DW-\d+):\s+(PASS|FAIL|BLOCKED|STAGE|NOT BUILT)\b(.*)$")
 TASK_DW_RE = re.compile(r"^\s*-\s+(DW-\d+):")
 # A Done-when step Jorge chose not to build (rubric 2.10.3): its Task Card line ends `NOT BUILT: <why> (Jorge, Q-n, D-n or esc-N.md)`.
+FENCE_RE = re.compile(r"```[^`]*$")  # opens or closes a fence; ```cmd``` on one line does neither
 NOT_BUILT_RE = re.compile(r"\bNOT BUILT\b")
-NOT_BUILT_OK_RE = re.compile(r"\bNOT BUILT:\s*\S.*\(Jorge,\s*(?:(?:Q|D)-\d+|esc-\d+\.md)\)")
+NOT_BUILT_OK_RE = re.compile(r"\bNOT BUILT:\s*\S.*\(Jorge,\s*((?:Q|D)-\d+|esc-\d+\.md)\)")
 # A step set aside some other way (#199), in the two forms triage writes when it does: "is not built as written" and a
 # trailing "; see assumption A-1 (...)." marker that gives an assumption as the reason. Narrow on purpose: a ticket's
 # own words ("Index not built yet", "the delimiter (per A-1).", "skipped per A-2's calendar") are not set-asides, and a
@@ -166,7 +167,7 @@ def check_file(path, templates):
     # Collect ## sections, skipping fenced code.
     found, in_fence, current = [], False, None
     for i, line in enumerate(lines, start=1):
-        if line.startswith("```"):
+        if FENCE_RE.match(line):
             in_fence = not in_fence
         if in_fence:
             if current:
@@ -259,6 +260,27 @@ def task_steps(folder):
         return {m.group(1): x for x, m in ((x, TASK_DW_RE.match(x)) for x in fh.read().splitlines()) if m}
 
 
+def _text(path):
+    with open(path, encoding="utf-8", errors="replace") as f:
+        return f.read()
+
+
+def answered_by_jorge(path):
+    """Whether an escalation file is there and its §6 holds an answer of Jorge's own, not TEMPO's or a session's."""
+    try:
+        said = re.search(r"^##\s+6\b[^\n]*\n(.*?)(?=^##\s|\Z)", _text(path), re.M | re.S)
+    except OSError:
+        return False
+    said = said[1].strip() if said else ""
+    return bool(said) and not re.fullmatch(r"[-*\s]*(?:NIL\.?|\{\{.*\}\})", said, re.S | re.I) and not re.search(r"Autopilot: accepted|\bsession pick\b", said, re.I)
+
+
+def set_aside(line, folder):
+    """Jorge's answer that sets a Done-when step aside (Q-n, D-n, or an esc-N.md he answered), or None."""
+    m = NOT_BUILT_OK_RE.search(line)
+    return m[1] if m and (not m[1].startswith("esc-") or answered_by_jorge(os.path.join(str(folder or ""), m[1]))) else None
+
+
 def check_not_built(kind, lines, found, folder, add):
     """Rule NOTBUILT (#199): only Jorge sets aside a Done-when step the ticket states (rubric 2.10.3). The Task Card marks
     it `NOT BUILT: <why> (Jorge, Q-n, D-n or esc-N.md)`, never by an assumption; the Spec maps it `DW-n -> NOT BUILT` and no other step so,
@@ -269,7 +291,7 @@ def check_not_built(kind, lines, found, folder, add):
             if not d:
                 continue
             if NOT_BUILT_RE.search(line):
-                if not NOT_BUILT_OK_RE.search(line):
+                if not set_aside(line, folder):
                     add(i, "NOTBUILT", f"{d.group(1)} is NOT BUILT only on Jorge's answer: end the line "
                         "'NOT BUILT: <why> (Jorge, Q-n, D-n or esc-N.md)' (rubric 2.10.3)")
             elif SET_ASIDE_DW_RE.search(line):
@@ -277,7 +299,7 @@ def check_not_built(kind, lines, found, folder, add):
                     "Done-when step. Ask the rubric 2.10.3 question, ending 'NEEDS-JORGE DONE-WHEN DW-n'")
         return
     steps = task_steps(folder)
-    marked = {t for t, x in (steps or {}).items() if NOT_BUILT_OK_RE.search(x)}
+    marked = {t for t, x in (steps or {}).items() if set_aside(x, folder)}
     if kind == "spec":
         for i, line in enumerate(lines, start=1):
             mp = re.match(r"^\s*-\s+Done-when map:\s*(.*)$", line)
@@ -316,7 +338,7 @@ def loose(body):
     NIL, and a candidate written as a bullet or another heading. Fenced quotes after a heading are left out."""
     out, fence, started = [], False, False
     for i, line in enumerate(body):
-        if line.lstrip().startswith("```"):
+        if FENCE_RE.match(line.lstrip()):
             fence = not fence
         elif fence and started or not line.strip():
             continue
@@ -325,7 +347,7 @@ def loose(body):
             continue
         elif not re.match(r"\s*(?:[-*+]|\d+\.|#+)?\s*[*`\[]*C-\d+\b[*`\]]*\s*[:\u00b7(]", line) and (started or NIL_RE.match(re.sub(r"^\s*[-*]\s+", "", line).strip())):
             continue
-        if not started or not line.lstrip().startswith("```"):
+        if not started or not FENCE_RE.match(line.lstrip()):
             out.append((i, line.strip()))
     return out
 
@@ -378,7 +400,7 @@ def check_costly(lines, add):
     """COSTLY marks a question that is costly to reverse (orchestrator 4.5.1): kept rare and well formed."""
     hits, in_fence = [], False
     for i, line in enumerate(lines, start=1):
-        if line.startswith("```"):
+        if FENCE_RE.match(line):
             in_fence = not in_fence
         if in_fence or not COSTLY_RE.search(line):
             continue
@@ -442,7 +464,7 @@ def check_findings(lines, add, raw=False):
     section, in_fence, blocks = None, False, []
     wanted = "candidate findings" if raw else "confirmed findings"
     for i, line in enumerate(lines, start=1):
-        if line.lstrip().startswith("```"):
+        if FENCE_RE.match(line.lstrip()):
             in_fence = not in_fence
             continue
         if in_fence:  # an Evidence line may be empty when its quote stands in a fence right under it (review-rules 4.7.7)
@@ -497,7 +519,7 @@ def sections(lines):
     """[(lineno, section title in lower case or None, line)] outside fenced code, for the lines under a ## heading."""
     out, section, in_fence = [], None, False
     for i, line in enumerate(lines, start=1):
-        if line.startswith("```"):
+        if FENCE_RE.match(line):
             in_fence = not in_fence
         if in_fence:
             continue
@@ -614,7 +636,7 @@ def check_qa(lines, folder, add):
     """QA Report: each criterion line names a result and a Method, and a PASS cites its own saved qa/ file."""
     section, in_fence, crit_line, results, not_pass, result_pass = None, False, None, 0, [], None
     for i, line in enumerate(lines, start=1):
-        if line.startswith("```"):
+        if FENCE_RE.match(line):
             in_fence = not in_fence
         if in_fence:
             continue
@@ -686,7 +708,7 @@ def check_done_when(lines, folder, crit_line, add):
     """QA Report: each Done-when step of the Task Card is walked, and only criteria or a later stage do it."""
     section, in_fence, steps, ac_result = None, False, {}, {}
     for i, line in enumerate(lines, start=1):
-        if line.startswith("```"):
+        if FENCE_RE.match(line):
             in_fence = not in_fence
         if in_fence:
             continue
@@ -708,7 +730,7 @@ def check_done_when(lines, folder, crit_line, add):
         steps[d.group(1)] = (i, d.group(2), d.group(3))
     not_pass = []
     task = task_steps(folder)
-    marked = {t for t, x in (task or {}).items() if NOT_BUILT_OK_RE.search(x)}
+    marked = {t for t, x in (task or {}).items() if set_aside(x, folder)}
     for tag, (i, result, rest) in steps.items():
         if result == "NOT BUILT":
             if task is not None and tag not in marked:

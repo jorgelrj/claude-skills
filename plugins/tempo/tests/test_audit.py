@@ -11,6 +11,7 @@ import unittest
 from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import state_seed  # noqa: E402
+import tempo_audit  # noqa: E402
 import tempo_state  # noqa: E402
 
 SCRIPTS = Path(__file__).resolve().parents[1] / "skills" / "orchestrator" / "scripts"
@@ -243,39 +244,63 @@ class Audit(unittest.TestCase):
         self.esc("c, 2026-12-01", kind="LOOP-LIMIT")
         self.assertIn("CHECK 3: PASS", self.audit()["3"])
 
+    def high(self, name="findings-r1.md", folder=None):
+        """A findings file with one open HIGH, from the clean one of round 1."""
+        text = (self.d / "findings-r1.md").read_text()
+        f = (folder or self.d) / name
+        f.write_text(text.replace("## 2 Confirmed findings\n- NIL", "## 2 Confirmed findings\n### F-1: HIGH \u00b7 `app.py:1`\n- Problem: x").replace("- PASS", "- FAIL"))
+        return f
+
     def test_an_open_high_finding_needs_jorges_answer(self):
         self.reviewed()
-        f = self.d / "findings-r1.md"
-        f.write_text(f.read_text().replace("## 2 Confirmed findings\n- NIL", "## 2 Confirmed findings\n### F-1: HIGH \u00b7 `app.py:1`\n- Problem: x").replace("- PASS", "- FAIL"))
+        clean = (self.d / "findings-r1.md").read_text()
+        self.high()
         out = self.audit()
         self.assertIn("MISMATCH: 6 | F-1 of findings-r1.md is HIGH and open", out["MISMATCH"])
         self.assertIn("ASK | a HIGH finding is open", out["AUTOPILOT"])
-        self.esc("b, 2026-12-01", kind="GATE-PR", mark="HIGH")
-        self.assertIn("FAIL", self.audit()["6"])  # he asked for another round
-        for words in ("No, fix it first", "Answer: (b)", "stop here", "a fix first"):
-            self.esc(f"{words}, 2026-12-01", kind="GATE-PR", mark="HIGH")
-            self.assertIn("FAIL", self.audit()["6"], words)
         self.esc("a, open it, 2026-12-01", kind="GATE-PR", mark="HIGH")
         self.assertEqual(self.audit()["AUDIT"], "AUDIT: PASS")
-        (self.d / "esc-1.md").unlink()
-        (self.d / "pr.md").write_text("# PR Summary: T-001\n\n## 5 Findings left open\n- F-1, HIGH, a follow-up (Jorge's answer, 2026-12-01)\n")
-        self.assertIn("CHECK 6: PASS", self.audit()["6"])
-        (self.d / "pr.md").write_text("# PR Summary: T-001\n\n## 5 Findings left open\n- F-1 of findings-qa-1.md, HIGH (Jorge's answer, 2026-12-01)\n")
-        self.assertIn("FAIL", self.audit()["6"])  # another round's F-1
+        self.esc("b, 2026-12-01", kind="GATE-PR", mark="HIGH")
+        self.assertIn("FAIL", self.audit()["6"])  # he asked for another round
+        for line, want in (("F-1 of findings-r1.md, HIGH (Jorge's answer, 2026-12-01)", "PASS"), ("F-1 of findings-qa-1.md, HIGH (Jorge's answer, 2026-12-01)", "FAIL"),
+                           ("F-1 of findings-r1.md (Jorge's answer, esc-1.md)", "FAIL"), ("F-1 of findings-r1.md (Jorge's answer, esc-9.md)", "FAIL")):
+            (self.d / "pr.md").write_text(f"# PR Summary: T-001\n\n## 5 Findings left open\n- {line}\n")
+            with self.subTest(line):
+                self.assertIn(f"CHECK 6: {want}", self.audit()["6"])
         (self.d / "pr.md").unlink()
         self.state("decide", "--accept-audit", "6", "--hash", self.head, "--gate", "ship it")
         self.assertIn("CHECK 6: PASS", self.audit()["6"])
         s = tempo_state.read(self.d)
         s.pop("audit_accepts")
         state_seed.seed_task(self.d.parent, self.d.name, s)
-        self.assertIn("FAIL", self.audit()["6"])
-        for name in ("findings-ci-1-review.md", "findings-qa-1.md", "findings-r2.md"):  # only a main round shows that it is gone
-            (self.d / name).write_text(f.read_text().replace("### F-1: HIGH \u00b7 `app.py:1`\n- Problem: x", "- NIL").replace("- FAIL", "- PASS"))
+        for name, fixes, want in (("findings-qa-1.md", "", 1), ("findings-ci-1-review.md", "", 1), ("findings-qa-0.md", "- Fixes: findings-r1.md\n", 0), ("findings-r2.md", "", 0)):
+            (self.d / name).write_text(clean.replace("\n## 2 ", f"{fixes}\n## 2 ", 1))  # only a round that read the fix shows that it is gone
             with self.subTest(name):
-                (self.assertNotIn if name == "findings-r2.md" else self.assertIn)("F-1 of findings-r1.md is HIGH and open", self.audit()["6"])
+                self.assertEqual("F-1 of findings-r1.md is HIGH and open" in self.audit()["6"], bool(want))
             (self.d / name).unlink()
         self.older()
         self.assertIn("CHECK 6: PASS", self.audit()["6"])
+
+    def test_only_a_plain_yes_to_option_a_ships_a_high_finding(self):
+        def picked(answer, best="a, because it is small"):
+            return tempo_audit.pick(self.ESC.format(answer=answer, kind="GATE-PR", mark="HIGH").replace(self.ESC.split("## 5 Recommendation\n")[1].split("\n")[0], best + '. Reply "yes" to accept.'))
+        for answer in ("a 2026-12-29", "a\n2026-12-29", "a - open it", "a (open the PR), 2026-12-29", "**a**, 2026-12-29", '"a", 2026-12-29', "Option a", "option (a)", "Answer: (a)", "yes, 2026-12-29", "Yes"):
+            self.assertEqual(picked(answer), "a", answer)
+        for answer in ("yes, b", "yes, but fix it first", "a, b", "a fix first", "No, fix it first", "stop here", "Autopilot: accepted (a), 2026-12-29", "a, session pick, 2026-12-29", "(b)"):
+            self.assertNotEqual(picked(answer), "a", answer)
+        self.assertEqual(picked("yes, 2026-12-29", best="b, because one round can fix it"), "b")
+
+    def test_a_slices_open_high_finding_stops_the_parents_pr(self):
+        self.reviewed()
+        s = tempo_state.read(self.d)
+        state_seed.seed_task(self.d.parent, self.d.name + "-s1", {**s, "task": self.d.name + "-s1", "parent": self.d.name})
+        part = self.d.parent / (self.d.name + "-s1")
+        part.mkdir(exist_ok=True)
+        self.high(folder=part)
+        self.assertIn(f"F-1 of {part.name}/findings-r1.md is HIGH and open", self.audit()["6"])
+        for where, want in (("findings-r1.md", "FAIL"), (f"{part.name}/findings-r1.md", "PASS")):
+            (self.d / "spec.md").write_text(f"# Spec\n\n## 1 Goal\n- F-1 of {where}, HIGH (Jorge's answer, 2026-12-01)\n")
+            self.assertEqual("is HIGH and open" in self.audit()["6"], want == "FAIL", where)
 
     def test_autopilot_accepts_a_base_line_beside_the_tasks_only_with_a_green_integrate_on_that_head(self):
         self.base = self.commit("base", **{"app.py": "one = 1\n"})

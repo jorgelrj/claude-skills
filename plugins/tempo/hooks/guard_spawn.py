@@ -111,19 +111,23 @@ def quoted_parens_hidden(command):
     return QUOTED.sub(lambda m: m[0].replace("(", "_").replace(")", "_"), command)
 
 
+NOTE_FILE = r"([\w./~+@%-]*\w\.(?:md|markdown|txt|rst|log))"
+NOTE = re.compile(rf"""(?:^|.*[;&]\s*)(?:cat\s*>>?\s*{NOTE_FILE}\s*<<-?\s*(['"])(\w+)\2|cat\s*<<-?\s*(['"])(\w+)\4\s*>>?\s*{NOTE_FILE}|tee\s+(?:-a\s+)?{NOTE_FILE}\s*<<-?\s*(['"])(\w+)\8(?:\s*>\s*/dev/null)?)\s*""")
+
+
 def _blank_notes(command):
-    """The command without the text a `cat` or `tee` writes to a file from a heredoc with a quoted delimiter: a note is no
-    command. A body piped on, or written to a file the same command names again, may be run, so it stays."""
+    """The command without the text that a line ending in one `cat` or `tee` writes to a note (.md, .txt, .rst, .log) from
+    a heredoc with a quoted delimiter: that text is no command. Any other body may be run and stays, and so does that of a
+    note which the same command names again."""
     lines, k = command.split("\n"), 0
     while k < len(lines):
-        m, line = HEREDOC.search(lines[k]), lines[k]
+        m = NOTE.fullmatch(lines[k]) if lines[k].count("<<") == 1 else None
         k += 1
-        to = m and m[1] and "|" not in line and re.search(r"(?:^|[;&]\s*)cat\s*>>?\s*(\S+)\s*<<|(?:^|[;&]\s*)cat\s*<<\S+\s*>>?\s*(\S+)|(?:^|[;&]\s*)tee\s+(?:-a\s+)?(\S+)\s*<<", line)
-        end = next((i for i in range(k, len(lines)) if lines[i].strip() == m[2]), None) if to else None
+        end = next((i for i in range(k, len(lines)) if lines[i].strip() == (m[3] or m[5] or m[9])), None) if m else None
         if end is None:
             continue
-        name = os.path.basename((to[1] or to[2] or to[3]).strip("'\""))
-        if name and name not in "\n".join(lines[:k - 1] + lines[end + 1:]) and line.count(name) == 1:
+        name = os.path.basename(m[1] or m[6] or m[7])
+        if name not in "\n".join(lines[:k - 1] + lines[end + 1:]) and lines[k - 1].count(name) == 1:
             lines[k:end] = [""] * (end - k)
             k = end + 1
     return "\n".join(lines)

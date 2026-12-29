@@ -195,10 +195,8 @@ class Fail(Exception):
 
 def sections(text):
     """{number: [bullet, ...]} with continuation lines joined to their bullet."""
-    out, cur, quoted = {}, None, False
-    closed = len(re.findall(r"^[ \t]*```", text, re.M)) % 2 == 0
-    for line in text.splitlines():
-        quoted ^= closed and line.lstrip().startswith("```")
+    out, cur, lines = {}, None, text.splitlines()
+    for line, quoted in zip(lines, tempo_state.quoted(lines)):
         if quoted:  # a heading or a list inside a ``` fence is quoted text
             if cur:
                 cur[-1] += " " + line.strip()

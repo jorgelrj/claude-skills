@@ -45,12 +45,9 @@ HOLE = re.compile(r"^\s*(?:[-*]\s+)?\{\{\s*(AC-\d+)\s*\}\}\s*$")
 
 def section(lines, number):
     """(first, end) line indexes of the body of `## <number> ...`, or None."""
-    marks = [x.lstrip().startswith("```") for x in lines]
-    closed, quoted, heads = sum(marks) % 2 == 0, False, []  # a heading inside a closed ``` fence is quoted text
-    for i, x in enumerate(lines):
-        quoted ^= closed and marks[i]
-        if not quoted and x.startswith("## "):
-            heads.append(i)
+    import tempo_state  # its reader of fences; no store is opened
+
+    heads = [i for i, (x, hidden) in enumerate(zip(lines, tempo_state.quoted(lines))) if not hidden and x.startswith("## ")]
     start = next((i for i in heads if re.match(rf"##\s+{number}\s", lines[i])), None)
     if start is None:
         return None

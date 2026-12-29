@@ -1175,18 +1175,25 @@ def note_runs(d):
         print(f"RUNS: not recorded, the next look does it: {tempo_db.shown(str(e))}", file=sys.stderr)
 
 
+def quoted(lines):
+    """For each line, whether it stands in a ``` fence (its marks too). A fence that a document leaves open quotes nothing;
+    ```cmd``` on one line opens none."""
+    marks = [re.match(r"\s*```[^`]*$", x) is not None for x in lines]
+    out, inside, closed = [], False, sum(marks) % 2 == 0
+    for mark in marks:
+        out.append(closed and (inside or mark))
+        inside ^= mark
+    return out
+
+
 def section(text, n):
-    """The body of the `## <n> ...` section of a document, or ''. A heading inside a ``` fence is quoted text, unless a
-    fence of the document is left open."""
-    fences = len(re.findall(r"^[ \t]*```", text, re.M)) % 2 == 0
-    out, quoted = None, False
-    for line in text.split("\n"):
-        if fences and line.lstrip().startswith("```"):
-            quoted = not quoted
-        elif not quoted and re.match(r"##\s", line):
+    """The body of the `## <n> ...` section of a document, or ''. A heading inside a fence is quoted text."""
+    out, lines = None, text.split("\n")
+    for line, hidden in zip(lines, quoted(lines)):
+        if not hidden and re.match(r"##\s", line):
             if out is not None:
                 break
-            if re.match(rf"##\s+{n}(?:\s|$)", line):
+            if re.match(rf"##\s+{n}(?:[.):]|\s|$)", line):
                 out = [""]
                 continue
         if out is not None:
@@ -1241,7 +1248,7 @@ def dropped(d):
     out, d = set(), Path(d)
     for p in (d / "spec.md", d / "repro.md", d / "plan.md", *sorted(d.glob("wo-*.md"))):
         for tag, esc in re.findall(r"^\s*(?:[-*]|\d+\.)\s+\[(AC-\d+)\]\W*DROPPED\b[^\n]*?\b(esc-\d+\.md)", p.read_text(encoding="utf-8", errors="replace"), re.M) if p.is_file() else ():
-            if (d / esc).is_file() and answered(d / esc):
+            if (d / esc).is_file() and answered(d / esc) and not re.search(r"Autopilot: accepted|\bsession pick\b", section((d / esc).read_text(encoding="utf-8", errors="replace"), 6), re.I):
                 out.add(tag)
     return out
 

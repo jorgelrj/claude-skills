@@ -461,9 +461,9 @@ def done_when(d, results):
     out, gone = [], tempo_state.dropped(d)
     for dw, line in steps.items():
         by = [t for t in re.findall(r"AC-\d+", entries.get(dw, "")) if t not in gone]
-        answer = re.search(r"NOT BUILT:.*\(Jorge,\s*([QD]-\d+|esc-\d+\.md)\)", line)
+        answer = check_doc.set_aside(line, d)
         if answer:
-            out.append((dw, "NOT BUILT", f"Jorge's answer {answer[1]}", "the step is set aside, nothing was built for it"))
+            out.append((dw, "NOT BUILT", f"Jorge's answer {answer}", "the step is set aside, nothing was built for it"))
         elif by:
             left = [t for t in by if results.get(t) != "PASS"]
             state = "PASS" if not left else "FAIL" if any(results.get(t) == "FAIL" or t not in results for t in left) else "BLOCKED"

@@ -354,6 +354,9 @@ class Criteria(Task):
         code, out, report = self.run_it("Test: `PY check.py ok`. Live: NONE (bar: x).", again="1", card=" NOT BUILT: its criterion was dropped (Jorge, esc-1.md)")
         self.assertEqual(code, 0, out)
         self.assertIn("- DW-2: NOT BUILT.", report)
+        for n, answer in enumerate(("NIL", "Autopilot: accepted (c), 2026-12-01"), 2):
+            (self.d / "esc-1.md").write_text(f"# Escalation\n\n## 2 Kind\nLOOP-LIMIT\n\n## 6 Answer\n{answer}\n")
+            self.assertNotIn("- DW-2: NOT BUILT.", self.run_it("Test: `PY check.py ok`. Live: NONE (bar: x).", again=str(n), card=" NOT BUILT: dropped (Jorge, esc-1.md)")[2], answer)
 
     def test_the_documented_command_runs_from_the_main_checkout(self):
         self.start("--fast")
