@@ -87,7 +87,10 @@ def expand(path):
 
 def listed(line, start, end):
     """Whether what stands at start..end of an IN line is an item of its list: only items stand before it, and no word
-    after it says what it is. Behind a `:` or a verb a bare word names a symbol."""
+    after it says what it is. Behind a `:` or a verb, or before an `in <file>`, a bare word names a symbol."""
+    after = re.split(r":|\u2014| - ", re.sub(r"`[^`]*`|\([^()]*\)", " ", line[end:]))[0]
+    if re.search(r"\b(?:in|of|from)\b", after):
+        return False
     before = re.sub(r"`[^`]*`|\([^()]*\)", " ", re.sub(r"^\s*[-*]\s+", "", line[:start]))
     return (all(w in ("and", "new") or "/" in w or FILE.search(w) for w in re.split(r"[\s,;]+", before) if w)
             and re.match(r"\s*(?:$|[,;.:(\u2014]|- |and\b)", line[end:]) is not None)

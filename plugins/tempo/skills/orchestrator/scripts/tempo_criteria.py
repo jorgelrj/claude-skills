@@ -67,8 +67,9 @@ PASSED = re.compile(r"\b(\d+) (?:tests? )?pass(?:ed|ing)?\b|\bPassed: +(\d+)|[#\
 SKIPPED = re.compile(r"\b(\d+) (?:tests? )?(?:skip(?:ped|s)?|pending|ignored|todo|xfailed|xpassed)\b|\b(?:skipped|expected failures)=(\d+)|\bSkipped: +(\d+)"
                      r"|[#\u2139] (?:skipped|todo) (\d+)|\+\d+ ~(\d+)")
 GROUPS = re.compile(r"\s*(?:Test Suites|Test Files|Snapshots)\b")  # jest and vitest count files here, not tests
-LATER = re.compile(r"(?:the )?(?:ship|PR|pull request|CI|docs)\b", re.I)  # the stages after QA that do a Done-when step
+LATER = re.compile(r"(?:ship|PR|pull request|CI|docs)\s*(?:$|[:(,])", re.I)  # the stages after QA that do a Done-when step
 CONNECTIVE = re.compile(r"(?i)\b(?:and|with|the|a|output|body|response|holds?|contains?|prints?|shows?|HTTP|status)\b|[\s,.;:]")
+CARGO_VALUE = re.compile(r"(?:-p|-j|-F|--(?:package|exclude|jobs|features|target|target-dir|manifest-path|profile|test|bin|bench|test-threads|color|format|message-format))$")
 KEPT = 200_000  # characters of an output an evidence file keeps
 SHARED = re.compile(r"\bdocker\b|\bpodman\b|\bemulator\b|\bsimctl\b|\badb\b")
 
@@ -186,6 +187,10 @@ def filters(cmd):
             flag, eq, given = w.partition("=")
             if ta.FILTER.match(w) and flag != "-m" and "Path" not in flag:
                 out.append((given if eq else value).strip("^$"))
+            elif re.search(r"\brspec\b", line) and re.match(r"-e.", w + " "):  # `-e name` or `-ename`
+                out.append(w[2:] or value)
+        if re.search(r"\bcargo\b.*\btest\b", line):  # cargo takes a part of a name as a plain word, before or after `--`
+            out += [w for before, w in zip(["", *rest], rest) if not w.startswith("-") and not CARGO_VALUE.match(before)]
     return out
 
 
@@ -263,7 +268,7 @@ class Checks:
         """Raise Blocked when a test command cannot run, or a pass of it would not show that the test passed."""
         if why := ta.not_runnable(cmd, None, self.files):
             raise Blocked(f"its test command cannot run: {why}")
-        lexer = shlex.shlex(ta.bare(cmd), posix=True, punctuation_chars="&;|")
+        lexer = shlex.shlex(re.sub(r"\d*>&\d+|&>>?", " ", ta.bare(cmd)), posix=True, punctuation_chars="&;|")
         lexer.whitespace_split, lexer.commenters = True, ""
         if any(set(w) <= set("&;|") and w != "&&" for w in lexer if w):
             raise Blocked("its test command joins commands with something other than &&, which can hide a failed test")

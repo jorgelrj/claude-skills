@@ -305,6 +305,19 @@ class Criteria(Task):
         code, out, report = self.run_it("Test: `PY check.py ok`. Live: NONE (guard: x).")
         self.assertEqual(code, 1, out)
         self.assertIn("- DW-1: FAIL.", report)
+        self.order = self.order.replace("the whole change", "the docs page shows it")
+        self.assertIn("- DW-1: FAIL.", self.run_it("Test: `PY check.py ok`. Live: NONE (guard: x).", again="1")[2])
+        self.order = self.order.replace("the docs page shows it", "Docs (the page)")
+        self.assertIn("- DW-1: STAGE.", self.run_it("Test: `PY check.py ok`. Live: NONE (guard: x).", again="2")[2])
+
+    def test_the_name_filters_of_each_runner_and_a_redirection(self):
+        for cmd, names in {"cargo test test_add": ["test_add"], "cargo test -p cart --test api -- --test-threads 1 adds": ["adds"], "cargo test --test api": [],
+                           "bundle exec rspec spec/a_spec.rb -e 'adds two'": ["adds two"], "go test -v ./cart -run '^TestAdd$'": ["TestAdd"]}.items():
+            self.assertEqual(tempo_criteria.filters(cmd), names, cmd)
+        self.start("--fast")
+        code, out, _ = self.run_it("Test: `PY -m unittest tests/test_a.py 2>&1`. Live: NONE (guard: x).", "Test: `PY -m unittest tests/test_a.py | cat`. Live: NONE (guard: x).",
+                                   **{"tests/test_a.py": TESTS.split("class Skipped")[0], "tests/__init__.py": ""})
+        self.assertRegex(out, r"AC-1: PASS(.|\n)*AC-2: BLOCKED")
 
     def test_the_documented_command_runs_from_the_main_checkout(self):
         self.start("--fast")

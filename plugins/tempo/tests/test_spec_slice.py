@@ -158,6 +158,9 @@ class Slice(unittest.TestCase):
             for n in (1, 2):
                 self.scoped(n, f"`src/{n}.py`{note}")
             self.assertEqual(self.run_it()[0], 0, note)
+        for n in (1, 2):
+            self.scoped(n, f"`load`, `save` in `src/{n}.ts`")
+        self.assertEqual(self.run_it()[0], 0)
 
     def test_no_spec_is_nil(self):
         (self.d / "spec.md").unlink()
