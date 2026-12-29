@@ -393,7 +393,9 @@ def add_prompt(item):
     for a in tempo_state.asks():
         if a["source"] == "prompt" and a["item"].get("session") == item["session"]:
             old = a["item"]
-            same = old.get("calls") and not ended_calls(old) or old["since"] >= item["since"]
+            # by the calls that still wait, since a result may be too far back in the transcript to be found
+            wait = {c for path in (old.get("transcript"), *old.get("logs", ())) for c in tool_calls(path)[0]}
+            same = old.get("calls") and set(old["calls"]) <= wait or old["since"] >= item["since"]
             if same and prompt_open(old) is not False:
                 return False
             tempo_state.change_ask(a["key"], lambda value, state: value.update(why="answered") or "CLOSED")

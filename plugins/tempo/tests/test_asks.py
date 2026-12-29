@@ -453,6 +453,20 @@ class Asks(unittest.TestCase):
         self.transcript("s-1", calls=[("s-1", "Bash", {"command": "one"}), ("s-2", "Bash", {"command": "two"})], file=log)
         self.assertEqual(add(now - 120), (True, "Bash: two", now - 120))
 
+    def test_a_prompt_is_listed_when_the_result_of_the_listed_one_is_far_back_in_the_transcript(self):
+        (self.root / ".tempo").mkdir()
+        tempo_state.person_here()
+        shown = self.session("permission prompt")
+        self.transcript()
+        self.notified(shown)
+        first = self.transcript("c-1").read_text(encoding="utf-8")  # answered, and nobody looked at the list since
+        path = self.transcript(calls=[("c-2", "Bash", {"command": "two"})])
+        path.write_text(first + " " * tempo_asks.TAIL + "\n" + path.read_text(encoding="utf-8").replace("m-1", "m-2"), encoding="utf-8")
+        with mock.patch.object(tempo_asks, "claude_sessions", lambda *a: shown):
+            self.assertTrue(tempo_asks.add_prompt(tempo_asks.prompt_item("p-1", str(path), str(self.root), time.time() + 60)))
+        [a] = tempo_state.asks()
+        self.assertEqual(a["item"]["what"], "a permission prompt is open: Bash: two")
+
     def test_a_prompt_that_is_answered_or_not_tempos_is_never_written(self):
         shown = self.session("permission prompt")
         self.transcript()
