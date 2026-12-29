@@ -57,11 +57,26 @@ The page asks `/api/campaigns` with every `/api/tasks` poll. It reads only the c
 
 ## What waits on you
 
-`/tempo:waiting` (or `python3 skills/orchestrator/scripts/tempo_dash.py waiting [--json]`) prints one `WAITS:` line per thing that waits on a person now, over every session, fleet and campaign on this machine: where, for how long, from whom, what, and the command that answers it. Questions and gates come first, then the longest wait. Listed are open questions (a campaign node's included), gates, PRs that are stuck (checks that do not move, or no fix round left) and a campaign's PRs you have to merge, workers that are blocked, stalled or lost their supervisor, failed campaign nodes, sessions that ended in the middle of a task, and answers a worker did not take. Each wait is listed once: by its campaign, else its fleet worker, else its task. A task that ended with something left is under NEEDS YOU in `list`, not here.
+`/tempo:waiting` (or `python3 skills/orchestrator/scripts/tempo_dash.py waiting [--json]`) prints one `WAITS: A-7 ...` line per thing that waits on a person now, over every session, fleet and campaign on this machine: its name, where, for how long, from whom, what, and the command that answers it. Questions and gates come first, PRs to merge last, else the longest wait first. Listed are:
+
+- open questions and gates, a campaign node's included, and a question that a campaign or fleet session asked by itself (the start of a campaign, a skip, a change of scope);
+- PRs you have to merge: a campaign's, and those of every other finished task. For a stack that GitHub linked it names only the top one, whose merge takes those below it too. A chained PR that could not be linked appears once the one below has merged;
+- PRs that cannot merge (a conflict, a base that moved on, a red check, a changes request), and PRs that are stuck in CI;
+- workers that are blocked, stalled or lost their supervisor, failed campaign nodes, sessions that ended in the middle of a task, and answers a worker did not take.
+
+Each wait is listed once: by its campaign, else its fleet worker, else its task. A task that ended with something else left (an unmet criterion, say) is under NEEDS YOU in `list`, not here.
+
+- **PRs are checked first.** The command asks GitHub about each PR on the list, at most once every 120 s. A merged or closed one is gone. When GitHub does not answer, the line stays and says so.
+- **What a session does by itself is a `SESSION:` line, at the end.** That is a conflict in a running campaign (it rebuilds the node), a stalled worker, and a question the session may answer for you with the recommendation, for as long as it watches its workers. After 10 minutes such a question is yours.
+- **Every item is a record in the store.** It is written when the wait starts and closed when the wait is settled, so it survives a compaction and a restart of the watcher.
+- **One alert per item.** It goes to the channels of [Notifications](../README.md#notifications), and its reminders stop when the item is settled. Questions remind after 15, 60 and 240 minutes, PRs to merge after 240. When every try of the alert failed, the next reminder tries again. A need that was settled and comes back more than 30 minutes later is alerted anew.
+- **The full list comes to you** when you write in any session after 30 minutes away from all of them, and after a compaction (the first five, and how many more).
+- **"All merged" is checked.** When you say so and TEMPO knows of an open PR in that repo, the session checks GitHub and tells you which one is still open before it goes on.
+- **Take something off the list** with `tempo_asks.py close A-7 --why "..."`: a PR you leave open, an ended session, or a question a session asked. A task's own question ends with its answer.
 
 With nothing waiting it prints `WAITS: nothing waits on you`. A record that cannot be read is an `UNREADABLE:` line and the command never says "nothing" then; a store that cannot be used ends it with exit 5, old files that wait for their import with exit 4.
 
-In an interactive session the panel shows the same under each answer as one line: the first item, and how many more there are. Nothing is shown while nothing waits. The line is only drawn: the transcript and the model do not get it. A read that failed is said once.
+In an interactive session the panel shows the same under each answer as one line: the first item, and how many more there are. While a PR is on the list, the panel has it checked on GitHub every 2 minutes. Nothing is shown while nothing waits. The line is only drawn: the transcript and the model do not get it. A read that failed is said once.
 
 ## Start and stop
 

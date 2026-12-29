@@ -60,14 +60,16 @@ Usage: tempo_campaign.py <command> ...
                        campaign only (the /tempo:campaign session's way: each session watches its own campaign);
                        without, every campaign. A poll prints `NODE: <ID>/<node> <STATUS> <key> <reason>` (and its
                        `  PR:` lines) when a node turns BLOCKED, STALLED, ORPHANED, DONE, FAILED,
-                       ABORTED or BLOCKED-BY; one `NEEDS YOU: <ID> <n> new: <node> <question file>; ...` digest
+                       ABORTED or BLOCKED-BY; one `NEEDS JORGE: <ID> <n> new: <node> <question file>; ...` digest
                        (after the file, in parentheses, why the last answer was not used: `answer not taken: <why>`)
-                       for the questions new in that poll, `NEEDS YOU: <ID> merge: <node> <pr url>` for the green PR (no conflict,
+                       for the questions new in that poll that need a person, and `NEEDS SESSION: ...` for those the
+                       session answers itself (tempo_asks.audience), `NEEDS JORGE: <ID> merge: <node> <pr url>` for the green PR (no conflict,
                        BEHIND base or changes request) of a DONE node, while the campaign runs: the top one of a line of
-                       PRs that can merge now; `NEEDS YOU: <ID> closed-pr: <node> <pr url>` for a
-                       PR closed without a merge (` (its worker still runs)` after it while the node is live); `NEEDS YOU: <ID>
+                       PRs that can merge now; `NEEDS JORGE: <ID> closed-pr: <node> <pr url>` for a
+                       PR closed without a merge (` (its worker still runs)` after it while the node is live); `NEEDS JORGE: <ID>
                        blocked-pr: <node> <pr url> <conflicts|behind|review changes-requested|its base is still <branch>>` for an open PR of a
-                       DONE node that cannot merge: tell you instead of the merge need; and `CAMPAIGN: <ID>
+                       DONE node that cannot merge, instead of the merge need (`NEEDS SESSION:` for conflicts, which the session has
+                       rebuilt, and for a node the campaign no longer resumes, `stalled:`); and `CAMPAIGN: <ID>
                        <STATE> <done>/<total> <reason>` when the campaign's state changes into LIMIT (the
                        reason names the window, its percent and the reset), PAUSED, CAPPED, ORPHANED or its end;
                        `summary: <path>` at the end.
@@ -77,7 +79,9 @@ Usage: tempo_campaign.py <command> ...
                        It exits when no campaign is live (`CAMPAIGN: <ID> is not live; the watcher ends` with ID),
                        after --max S, or when a newer watcher of the same scope took over (do not start it again
                        then: the newer one prints). What it reported is kept in watcher.state (watcher.<ID>.state
-                       with ID): started again, it prints nothing twice.
+                       with ID): started again, it prints no change twice. Its first poll, and each one that prints,
+                       ends with `OPEN: <ID> <n> still open: <node> <kind> <file or url> (Jorge|session); ...`: what was told
+                       before and still waits. That line alone does not end --wait.
                        --watch is the same watcher, but it goes on after a change (for Claude Code's Monitor tool,
                        in a session with no background Bash).
   pause ID             start nothing new (no automatic retry, no resume after a usage limit either); running nodes
@@ -257,6 +261,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 if __name__ == "__main__":  # on a fixed Python, before anything else
     import tempo_python  # noqa: E402
     tempo_python.switch(required=not tempo_python.helps())
+import tempo_asks  # noqa: E402
 import tempo_notify  # noqa: E402
 import tempo_os  # noqa: E402
 import tempo_procs  # noqa: E402
@@ -3088,8 +3093,22 @@ def supervise(cid):
         OWNER = None
 
 
+def tell_needs(cid, last):
+    """Bring the waiting list in line, and send its alerts, when what the campaign waits for differs from `last`; returns
+    what it waits for now."""
+    try:
+        rec = load(cid)
+        needs = sorted(f"{nd['node']}|{nd['kind']}|{nd['pr']}|{nd['question']}" for nd in campaign_body(rec, now())["needs_you"]) if rec else []
+        if needs != last:
+            tempo_asks.spawn_sync()
+        return needs
+    except Exception as e:  # noqa: BLE001 - the scheduled job and the list itself look too
+        log(cid, f"the waiting list was not told: {type(e).__name__}: {e}")
+        return last
+
+
 def _supervise(cid, owner):
-    rec = None
+    rec, needs = None, []
     while True:
         try:
             rec = load(cid)
@@ -3099,6 +3118,7 @@ def _supervise(cid, owner):
                 raise Deposed(cid)
             try:
                 wait = tick(cid)
+                needs = tell_needs(cid, needs)
             except Exception as e:  # a bug must not leave the campaign unwatched without a word
                 log(cid, f"supervisor error: {type(e).__name__}: {e}")
                 wait = poll_seconds(rec)
@@ -3230,14 +3250,23 @@ def node_body(rec, nid, wave, t):
             "on_critical_path": nid in (rec.get("critical_path") or [])}
 
 
+def sessions_own(rec, node, kind, text, question):
+    """Whether the session that runs the campaign acts on this need by itself (commands/campaign.md step 10)."""
+    if kind in ("question", "gate-pr"):
+        refused = (rec["nodes"][node["id"]].get("not_taken") or "").startswith("answer not taken")
+        return kind == "question" and tempo_asks.audience(question, refused) == "session"
+    return kind in ("stalled", "campaign-orphaned", "orphaned") or kind == "blocked-pr" and "conflicts" in text
+
+
 def needs_of(rec, nodes, state):
-    """What waits on Jorge, in the order of section 5."""
+    """What waits on Jorge, in the order of section 5; `session` on those the campaign's session acts on by itself."""
     cid = rec["id"]
     out = []
 
     def need(kind, node, text, question=None, pr=None, actions=()):
         out.append({"node": node["id"] if node else None, "key": node["key"] if node else None, "kind": kind,
-                    "text": text, "question": question, "pr": pr, "actions": [dict(a) for a in actions]})
+                    "text": text, "question": question, "pr": pr, "actions": [dict(a) for a in actions],
+                    "session": sessions_own(rec, node, kind, text, question)})
 
     def act(label, fill):
         return {"label": label, "fill": fill}
@@ -3463,7 +3492,8 @@ def status_body(cid=None, hours=24, unreadable=None):
 
 def person_waits(hours=24, unreadable=None):
     """(needs, taken) for the waiting list (tempo_dash.py waiting). needs: each needs_you entry of status_body's
-    campaigns with its "campaign", "repo", "task_dir" and "not_taken"; one you stopped waits on nobody. taken: the task
+    campaigns with its "campaign", "repo", "task_dir", "not_taken" and "run" (which cap, or which dead supervisor, it is
+    about: a later one is another need); one you stopped waits on nobody. taken: the task
     folders of the nodes that move without you: your answer or resume waits for admission (queued_resume), or the
     campaign resumes or retries them itself. Reads only the registry."""
     t = now()
@@ -3474,7 +3504,9 @@ def person_waits(hours=24, unreadable=None):
         for nd in campaign_body(rec, t)["needs_you"]:
             n = rec["nodes"].get(nd["node"]) or {}
             out.append({**nd, "campaign": rec["id"], "repo": rec["repo"], "task_dir": n.get("task_dir"),
-                        "not_taken": n.get("not_taken"), "ended": n.get("ended_at")})
+                        "not_taken": n.get("not_taken"), "ended": n.get("ended_at"),
+                        "run": f"{rec['settings'].get('max_usd')}/{rec['settings'].get('max_hours')}" if nd["kind"] == "cap" else
+                        str(rec.get("supervisor_pid")) if nd["kind"] == "campaign-orphaned" else None})
         own = rec["state"] not in FINAL_STATES
         taken += [n["task_dir"] for n in rec["nodes"].values() if n.get("task_dir")
                   and (n.get("queued_resume") or own and (campaign_resumes(rec, n) or retry_due(rec, n)))]
@@ -3649,7 +3681,9 @@ def watch_step(mem, since, only=None):
                 lines.append(f"NODE: {cid}/{x['id']} {x['status']} {x['key']} {x['reason']}".rstrip())
                 lines += pr_lines(x)
         qs, merges, closed, stalls, sigs, blocked_prs = [], [], [], [], [], []
+        whose = {}  # the words of a need -> who acts on it
         for nd in c["needs_you"]:
+            before = len(qs) + len(merges) + len(blocked_prs) + len(closed) + len(stalls)
             if nd["kind"] in ("question", "gate-pr"):
                 why = rec["nodes"][nd["node"]].get("not_taken")  # it can change while the node stays WAITING
                 sig = f"q|{nd['node']}|{rec['nodes'][nd['node']].get('fleet_moves')}|{nd['question']}" + \
@@ -3684,17 +3718,15 @@ def watch_step(mem, since, only=None):
             else:
                 continue
             sigs.append(sig)
+            if len(qs) + len(merges) + len(blocked_prs) + len(closed) + len(stalls) > before:
+                last = {"question": qs, "gate-pr": qs, "merge": merges, "blocked-pr": blocked_prs, "closed-pr": closed}.get(nd["kind"], stalls)
+                whose[last[-1]] = "SESSION" if nd["session"] else "JORGE"
         m["needs"] = sigs
-        if qs:
-            lines.append(f"NEEDS YOU: {cid} {len(qs)} new: " + "; ".join(qs))
-        if merges:
-            lines.append(f"NEEDS YOU: {cid} merge: " + "; ".join(merges))
-        if blocked_prs:
-            lines.append(f"NEEDS YOU: {cid} blocked-pr: " + "; ".join(blocked_prs))
-        if closed:
-            lines.append(f"NEEDS YOU: {cid} closed-pr: " + "; ".join(closed))
-        if stalls:
-            lines.append(f"NEEDS YOU: {cid} stalled: " + "; ".join(stalls))
+        for who in ("JORGE", "SESSION"):
+            for word, found in (("", qs), ("merge", merges), ("blocked-pr", blocked_prs), ("closed-pr", closed), ("stalled", stalls)):
+                own = [x for x in found if whose[x] == who]
+                if own:
+                    lines.append(f"NEEDS {who}: {cid} {word or f'{len(own)} new'}: " + "; ".join(own))
         hold_kind = (c["hold"] or "").split(":")[0] or None
         if hold_kind != m.get("hold") and state in ("RUNNING",) + tuple(FINAL_STATES):
             # a hold is told only while RUNNING: LIMIT, PAUSED, CAPPED and ORPHANED have their own line
@@ -3741,6 +3773,23 @@ def waking(lines):
     return out
 
 
+def open_lines(told, only=None):
+    """`OPEN:` per live campaign: the needs that still stand and that the lines `told` do not name, so that a watcher
+    started again, or a session after a compaction, sees them all. They wake nobody by themselves."""
+    out = []
+    for rec in records([]):
+        if (only is not None and rec.get("id") != only) or shown_state(rec) in FINAL_STATES:
+            continue
+        left = [nd for nd in campaign_body(rec, now())["needs_you"]
+                if not any(re.search(rf"(?:[ /]){re.escape(str(nd['node'] or rec['id']))}(?: |$)", x) for x in told
+                           if x.startswith(("NEEDS ", "NODE: ", "CAMPAIGN: ")))]
+        if left:
+            out.append(f"OPEN: {rec['id']} {len(left)} still open: " + "; ".join(
+                f"{nd['node'] or 'campaign'} {nd['kind']} {nd['question'] or nd['pr'] or nd['text']} ({'session' if nd['session'] else 'Jorge'})"
+                for nd in left))
+    return out
+
+
 def watch_poll():
     env = os.environ.get("TEMPO_CAMPAIGN_POLL")
     return min(15.0, float(env) if env else 15.0)
@@ -3760,7 +3809,7 @@ def watch(once=False, max_s=None, cid=None):
         w.setdefault("since", now())
         w.setdefault("seen", {})
 
-    claimed = False
+    claimed, first = False, True
     over = f"CAMPAIGN: the watcher ends after {max_s:g} s; start it again to keep watching" if max_s else None
     while True:
         end = None
@@ -3783,8 +3832,10 @@ def watch(once=False, max_s=None, cid=None):
                     print(f"tempo_campaign: {e}", file=sys.stderr, flush=True)
                     lines, live = [], True
                 lines = waking(lines)
-                if lines:
-                    print("\n".join(lines), flush=True)
+                if lines or first:
+                    said, first = lines + open_lines(lines, cid), False
+                    if said:
+                        print("\n".join(said), flush=True)
                 w.update(seen=seen, beat=now())
                 if not live:
                     end = (f"CAMPAIGN: {cid} is not live; the watcher ends" if cid
@@ -3810,14 +3861,36 @@ def watch(once=False, max_s=None, cid=None):
 
 # ---------------------------------------------------------------- summary
 
+def ticket_lines(rec, order):
+    """One line per ticket of the plan: what its ledger says is finished or left, else what its nodes cover, with no claim
+    on the ticket itself."""
+    import tempo_ticket
+    by = {}
+    for nid in order:
+        by.setdefault(plan_node(rec, nid).get("ticket"), []).append(nid)
+    out = []
+    for key, nids in by.items():
+        try:
+            led = tempo_ticket.load(Path(rec["repo"]) / ".tempo", key) if key else None
+        except (OSError, ValueError, SystemExit):  # the last: a key no ledger can have
+            led = None
+        if led:
+            out.append(f"- {tempo_ticket.closing(key, led)}")
+            continue
+        states = ", ".join(f"{i} {rec['nodes'][i]['status']}" for i in nids)
+        out += [f"- {f'Ticket {key}: ' if key else ''}no ledger; this campaign covered {states}"]
+    return out
+
+
 def write_summary(rec):
-    """summary.md beside the plan: every node with its PRs, then the merge order of the open PRs."""
+    """summary.md beside the plan: whether each ticket is finished, every node with its PRs, then the merge order of the
+    open PRs."""
     plan = rec["plan"]
     order = topo(plan) or node_ids(plan)
     k = {s: sum(1 for n in rec["nodes"].values() if n["status"] == s) for s in ("DONE", "SKIPPED")}
     lines = [f"# Campaign {rec['id']}: {rec.get('title') or ''}".rstrip(), "",
              f"{rec['state']} at {stamp()}: {k['DONE']} of {len(order)} done, {k['SKIPPED']} skipped. "
-             f"Plan: {rec.get('plan_path')}", "", "## Nodes", ""]
+             f"Plan: {rec.get('plan_path')}", "", "## Tickets", "", *ticket_lines(rec, order), "", "## Nodes", ""]
     for nid in order:
         n = rec["nodes"][nid]
         p = plan_node(rec, nid)
@@ -3829,6 +3902,12 @@ def write_summary(rec):
     if picks:
         lines += ["", "## Decisions the campaign session took", ""]
         lines += [f"- {nid}: {d}" for nid, d in picks]
+    try:
+        asked = [f"- {a['id']} {a['item']['what']}" for a in tempo_asks.of_campaign(rec["id"])]
+    except tempo_state.StoreError as e:
+        asked = [f"- not read: {e}"]
+    if asked:
+        lines += ["", "## Questions still open", "", *asked]
     lines += ["", "## Merge order", ""]
     k = 0
     open_prs = {i: [p["url"] for p in rec["nodes"][i].get("prs") or [] if p.get("state") in ("OPEN", "?")] for i in order}

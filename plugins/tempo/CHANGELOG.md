@@ -46,6 +46,16 @@ The entries from 0.6.0 to 0.43.1 were moved here word for word from the README, 
   - In a TEMPO session a detached start is refused: `Start-Process` without `-Wait`, `Start-Job`, a trailing `&`, `cmd /c start` and `run_in_background`. `$env:TEMPO_ALLOW_DETACH=1;` in front lets one through.
   - A guard that cannot start, for example without `python3`, lets the command or edit through on Windows without Git Bash too (`onFailure` in `hooks.json`).
   - [safety.md](docs/safety.md#the-hooks) lists what is not checked in PowerShell, such as kills by name and script files. Not tried on a Windows machine.
+- **The waiting list is complete, and nothing drops off it by accident (#346, #347, #348, #349).** Questions were lost in a long chat, after a compaction or when a watcher restarted, and merged pull requests were still offered for merge. Every open question, pull request to merge, stuck worker and refused answer is now one stored item with a name such as `A-7`, over all sessions, fleets and campaigns.
+  - Each pull request is checked on GitHub before it is listed. A merged one is gone. A conflicting one in a campaign goes to the session, which rebuilds it. Pull requests of finished tasks that no campaign ran are listed too, and of a linked stack only the top one.
+  - Questions that a campaign or fleet session asks you by itself, such as the start, a skip or a change of scope, are stored with the new `tempo_asks.py add` and closed when you answer.
+  - Each item sends one alert, and its reminders stop when it is settled. Items other than a task's question had none before.
+  - The full list is shown when you come back after 30 minutes and after a compaction. This adds a hook that runs on each prompt; it uses no network.
+  - Watcher lines now say whose move it is: `NEEDS JORGE:` or `NEEDS SESSION:` in place of `NEEDS YOU:`. A script decides, by the question's kind, its risk and whether it has a recommendation. A watcher that starts again shows what is still open in an `OPEN:` line.
+  - An answer that a worker did not use comes back within two minutes, once.
+  - When you say that everything is merged and one pull request is still open, the session checks and corrects that first.
+- **The closing message says whether the whole ticket is finished (#365).** Its first line is `Ticket <KEY>: finished` or `Ticket <KEY>: not finished, 2 of 5 left: ...`, from the ticket's ledger (`tempo_ticket.py show --summary`). Without a ledger it says only what the pull request covers. A campaign's `summary.md` says it per ticket.
+- **The database gets one new table, `asks` (#347).** 0.54.0 still opens the store.
 
 ## One database for all task state, a list of what waits on you, fleet workers you can trust, and faster tests (0.54.0)
 

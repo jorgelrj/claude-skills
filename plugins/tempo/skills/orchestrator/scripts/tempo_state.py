@@ -2922,6 +2922,7 @@ def create(dir, state, event=None, owner=0):
         _update(db, "tasks", {"uid": uid}, {**columns, "written_at": written}, step=0 if made else 1)
         _claim_refs(db, uid, checkout, folder)
         _link(db, owner, start, uid)
+        _note_wait(db, uid, old, new)
         if event is not None:
             _add_event(db, uid, event)
     _write_marker(p, uid)
@@ -2958,6 +2959,7 @@ def change(dir, fn, event=None, number=None, written=False):
             _update(db, "tasks", {"uid": row["uid"]}, {**columns, "written_at": stamp})
             new.written = tempo_db.epoch_seconds(stamp)
             new.number = row["revision"] + 1
+            _note_wait(db, row["uid"], old, new)
         for one in [event] if isinstance(event, dict) else event or []:
             _add_event(db, row["uid"], one)
     return new
@@ -3902,6 +3904,135 @@ def forget_record(kind, key):
         return _delete(db, spec.table, {"machine_id": _machine(db), **where}) > 0
 
 
+# ---------- asks: what waits on a person, or on the session that runs the work ----------
+
+def _waits_at(state):
+    """The number of the wait a state is in, None for none."""
+    if state.get("status") != "WAITING-ON-JORGE" or not state.get("waiting"):
+        return None
+    seq = state.get("wait_seq")
+    return seq if isinstance(seq, int) else 0
+
+
+def _note_wait(db, uid, old, new):
+    """Every wait of a task is an ask from the moment it is written, and closed when it ends, in the same transaction."""
+    seq = _waits_at(new)
+    if seq == _waits_at(old):
+        return
+    for row in db.all("SELECT uid FROM asks WHERE task_uid = ? AND source = 'task' AND state = 'OPEN'", (uid,)):
+        _update(db, "asks", {"uid": row["uid"]}, {"state": "CLOSED", "closed_at": _stamp()})
+    if seq is not None:
+        _put_ask(db, f"task|{uid}|{seq}", "task", new.get("wait_kind") or "question",
+                 {"stage": new.get("stage"), "file": str(new["waiting"])}, uid, seq)
+
+
+ASK_FLAP_S = 1800  # an ask that is back so soon after it was closed is the same one: its alert went out already
+
+
+def ask_dismissed(key, why):
+    """Whether a person took this PR or ended session off the list for good (tempo_asks.close)."""
+    return bool(why) and key.startswith(("pr|", "gone|"))
+
+
+def _put_ask(db, key, source, kind, item, task_uid=None, seq=None, asked=None, again=False):
+    """Write the ask `key` as open. One that is there keeps its number and what was sent for it. A closed one that comes
+    back after ASK_FLAP_S, or with `again`, is a new need: it is alerted anew. One that a person dismissed stays closed."""
+    row = db.one("SELECT uid, state, kind, closed_at, value FROM asks WHERE machine_id = ? AND source_key = ?", (_machine(db), key))
+    if row:
+        value = _loads(row["value"])
+        if row["state"] != "OPEN" and ask_dismissed(key, value.get("why")):
+            return
+        after = {**value, "item": {**(value.get("item") or {}), **item}}
+        if row["state"] != "OPEN":
+            if again or not row["closed_at"] or time.time() - tempo_db.epoch_seconds(row["closed_at"]) > ASK_FLAP_S:
+                after, asked = {"item": after["item"]}, None  # it waits from now on, however old its task is
+            _update(db, "asks", {"uid": row["uid"]}, {"kind": kind, "state": "OPEN", "closed_at": None,
+                                                     "asked_at": asked or _stamp(), "value": _json(after)})
+        elif row["kind"] != kind or not _same(value, after):
+            _update(db, "asks", {"uid": row["uid"]}, {"kind": kind, "value": _json(after)})
+        return
+    last = db.one("SELECT MAX(number) AS n FROM asks WHERE machine_id = ?", (_machine(db),))["n"]
+    _insert(db, "asks", {"uid": _uid(), "number": (last or 0) + 1, "source_key": key, "source": source, "kind": kind,
+                         "state": "OPEN", "task_uid": task_uid, "wait_seq": seq, "asked_at": asked or _stamp(),
+                         "value": _json({"item": item})})
+
+
+def asks(closed=False):
+    """This machine's open asks by number, with `closed` the others too, one dict each: id (A-n), key, source, kind,
+    state, asked (epoch seconds), item (what the list shows), sent (what the notifier sent), why (it was closed) and, for
+    a task's wait, dir and seq. A wait that an older plugin ended without closing its ask is left out."""
+    _require_import()
+    out = []
+    with _backend().read() as db:
+        for r in db.all("SELECT a.number, a.source_key, a.source, a.kind, a.state, a.task_uid, a.wait_seq, a.asked_at, "
+                        "a.value, t.status, t.wait_seq AS now_seq, t.replaced_at FROM asks a "
+                        "LEFT JOIN tasks t ON t.uid = a.task_uid WHERE a.machine_id = ? ORDER BY a.number", (_machine(db),)):
+            is_open, folder = r["state"] == "OPEN", None
+            if not (is_open or closed):
+                continue
+            if r["source"] == "task":
+                if is_open and (r["status"] != "WAITING-ON-JORGE" or (r["now_seq"] or 0) != r["wait_seq"] or r["replaced_at"]):
+                    continue
+                row = _row(db, r["task_uid"])
+                folder = str(_folder_of(row).resolve()) if row else None
+                if is_open and not (folder and os.path.isdir(folder)):
+                    continue
+            value = _loads(r["value"])
+            out.append({"id": f"A-{r['number']}", "key": r["source_key"], "source": r["source"], "kind": r["kind"],
+                        "state": r["state"], "asked": tempo_db.epoch_seconds(r["asked_at"]), "dir": folder,
+                        "seq": r["wait_seq"], "item": value.get("item") or {}, "sent": value.get("sent") or {},
+                        "why": value.get("why")})
+    return out
+
+
+def put_asks(found):
+    """Write each of the asks `found` as open: {key, source, kind, item, asked, again}, or for a task's wait {dir, seq,
+    kind, item, asked}, which is dropped when the task moved on. Returns nothing."""
+    _require_import()
+    placed = [(a, _locate(a["dir"])[1] if a.get("dir") else None) for a in found]
+    with _backend().write() as db:
+        for a, task in placed:
+            asked = tempo_db.utc_text(a["asked"]) if a.get("asked") else None
+            if not a.get("dir"):
+                _put_ask(db, a["key"], a["source"], a["kind"], a["item"], asked=asked, again=bool(a.get("again")))
+                continue
+            now = db.one("SELECT status, wait_seq FROM tasks WHERE uid = ?", (task["uid"],)) if task else None
+            if now and now["status"] == "WAITING-ON-JORGE" and (now["wait_seq"] or 0) == a["seq"]:
+                _put_ask(db, f"task|{task['uid']}|{a['seq']}", "task", a["kind"], a["item"], task["uid"], a["seq"], asked)
+
+
+def change_ask(key, fn):
+    """Change the value of the ask `key` ({item, sent, why}) in one transaction: fn(value, state) edits it in place and
+    returns the state it has from now on (OPEN or CLOSED), or None to write nothing. Whether there is such an ask."""
+    _require_import()
+    with _backend().write() as db:
+        row = db.one("SELECT uid, state, value FROM asks WHERE machine_id = ? AND source_key = ?", (_machine(db), key))
+        if not row:
+            return False
+        value = _loads(row["value"])
+        state = fn(value, row["state"])
+        if state:
+            closing = {"closed_at": _stamp()} if state == "CLOSED" != row["state"] else {}
+            _update(db, "asks", {"uid": row["uid"]}, {"state": state, "value": _json(value), **closing})
+    return True
+
+
+HERE_EVERY = 60  # seconds: a person's prompt so soon after the last noted one is not noted
+
+
+def person_here():
+    """Note that a person writes in a session of this machine now. Returns the seconds since the last time one did, None
+    when none is known."""
+    with _backend().read() as db:
+        machine = _machine(db)
+        last = _attrs(db, machine).get("person_at")
+    gone = None if last is None else max(0.0, time.time() - tempo_db.epoch_seconds(last))
+    if gone is None or gone >= HERE_EVERY:
+        with _backend().write() as db:
+            _set_attr(db, machine, "person_at", _stamp())
+    return gone
+
+
 # ---------- the old files: what records and the import share ----------
 #
 # Names and formats are those the scripts have always written. The paths under the cache come from tempo_procs at each
@@ -4438,11 +4569,18 @@ def _merge_places(db, rows):
         if isinstance(row.get("value"), str):
             for old, new in moved:
                 row["value"] = row["value"].replace(old, new)
+    _take_stored(db, rows, "asks", ("machine_id", "source_key"))  # the store's own row says what was asked and sent since
+    used = {(r["machine_id"], r["number"]) for r in db.all("SELECT machine_id, number FROM asks")}
+    last = max([n for _, n in used] + [row["number"] for row in rows["asks"]], default=0)
+    for row in rows["asks"]:  # a name, A-n, is that of one ask
+        if (row["machine_id"], row["number"]) in used:
+            last += 1
+            row["number"] = last
     # an old file's stored row is the newer truth, and so are its attributes
     files = _take_stored(db, rows, "imported_files", ("machine_id", "path"))
     owners = {**repos, **checkouts}
     rows["attrs"] = [{**row, "owner_uid": owners.get(row["owner_uid"], row["owner_uid"])}
-                     for row in rows["attrs"] if row["owner_uid"] not in files]
+                     for row in rows["attrs"] if row["owner_uid"] not in files and row["name"] != "person_at"]
 
 
 _PLACE = re.compile(r'\{"\$place": \["[^"]*", "(?:[^"\\]|\\.)*"\]\}')

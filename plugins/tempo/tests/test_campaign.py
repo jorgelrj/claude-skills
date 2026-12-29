@@ -3728,7 +3728,7 @@ class Body(Base):
         need = c["needs_you"][0]
         self.assertEqual(need, {"node": "A", "key": "A", "kind": "question", "text": "A waits at SPEC",
                                 "question": "/r/.tempo/A/esc-1.md", "pr": None,
-                                "actions": [{"label": "Answer", "fill": "/tempo:campaign answer camp-1 A "}]})
+                                "actions": [{"label": "Answer", "fill": "/tempo:campaign answer camp-1 A "}], "session": False})
         self.assertEqual(tc.status_body("camp-1")["campaigns"][0]["id"], "camp-1")
         self.assertEqual(tc.status_body("nope")["campaigns"], [])
 
@@ -3755,8 +3755,8 @@ class Body(Base):
                                           {"label": "Skip", "fill": "/tempo:campaign skip camp-1 C"}])
         self.assertEqual(acts["merge"], [])
         self.assertEqual(c["needs_you"][-1]["pr"], u)
-        self.assertEqual(tc.watch_step({}, 0)[0][-2:], [f"NEEDS YOU: camp-1 merge: F {u}",
-                                                        f"NEEDS YOU: camp-1 closed-pr: E {closed['url']}"])
+        self.assertEqual(tc.watch_step({}, 0)[0][-2:], [f"NEEDS JORGE: camp-1 merge: F {u}",
+                                                        f"NEEDS JORGE: camp-1 closed-pr: E {closed['url']}"])
 
     def test_a_closed_pr_of_a_live_node_offers_only_a_skip_that_stops_it(self):
         self.campaign(self.plan([node("A"), node("B")], [edge("A", "B")]))
@@ -4015,7 +4015,7 @@ class Docs(unittest.TestCase):
 
     def test_step_10_says_to_read_the_screen_of_a_stalled_node_first(self):
         lines = self.step(10).splitlines()
-        for bullet in ("`NEEDS YOU: <ID> stalled:", "`NODE:` lines"):
+        for bullet in ("`NEEDS SESSION: <ID> stalled:", "`NODE:` lines"):
             with self.subTest(bullet):
                 line = next(x for x in lines if x.strip().startswith(f"- {bullet}"))
                 self.assertIn("read the worker's screen first", line)
@@ -4160,6 +4160,37 @@ class Watcher(Base):
         self.assertEqual(w["session"], "S1")
         self.assertNotIn("handed", w)
 
+    def test_a_restarted_watcher_shows_what_is_still_open_and_that_alone_ends_no_wait(self):
+        self.campaign(self.plan([node("A")]))
+        self.tick()
+        self.wait_as("A", "question")
+        self.tick()
+
+        def look():
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out), mock.patch.object(tc, "sleep", lambda s: self.at(self.clock + 60)):
+                self.assertEqual(tc.watch(once=True, cid="camp-1", max_s=90), 0)
+            return out.getvalue().splitlines()
+
+        first = look()
+        self.assertRegex("\n".join(first), r"(?m)^NEEDS JORGE: camp-1 1 new: A \S+/esc-1\.md$")
+        self.assertNotIn("OPEN:", "\n".join(first))
+        again = look()
+        self.assertRegex(again[0], r"^OPEN: camp-1 1 still open: A question \S+/esc-1\.md \(Jorge\)$")
+        self.assertRegex(again[1], "^CAMPAIGN: the watcher ends after 90 s")
+        self.assertEqual(len(again), 2)
+
+    def test_the_summary_says_per_ticket_whether_it_is_finished(self):
+        import tempo_ticket
+        self.campaign(self.plan([node("A", ticket="AV-1"), node("B", ticket="AV-2")]))
+        root = str(self.repo / ".tempo")
+        with contextlib.redirect_stdout(io.StringIO()):
+            tempo_ticket.main(["init", root, "AV-1", "--title", "T"])
+            tempo_ticket.main(["add", root, "AV-1", "--kind", "STEP", "--text", "write the note"])
+        text = tc.write_summary(tc.load("camp-1")).read_text(encoding="utf-8")
+        self.assertIn("- Ticket AV-1: not finished, 1 of 1 left: L-01 write the note\n", text)
+        self.assertRegex(text, r"- Ticket AV-2: no ledger; this campaign covered B \w+\n")
+
     def test_wait_that_printed_still_covers(self):
         self.campaign(self.plan([node("A")]))
         self.tick()
@@ -4280,9 +4311,9 @@ class Watcher(Base):
         self.fleet_set("A", not_taken="answer not taken: only your own word counts")
         self.at(self.clock + 121)
         self.tick()
-        got = [x for x in self.step(mem) if x.startswith("NEEDS YOU")]
+        got = [x for x in self.step(mem) if x.startswith("NEEDS JORGE")]
         self.assertEqual(len(got), 1)
-        self.assertRegex(got[0], r"^NEEDS YOU: camp-1 1 new: A \S+/esc-1\.md "
+        self.assertRegex(got[0], r"^NEEDS JORGE: camp-1 1 new: A \S+/esc-1\.md "
                                  r"\(answer not taken: only your own word counts\)$")
         self.tick()
         self.assertEqual(self.step(mem), [])
@@ -4326,12 +4357,12 @@ class Watcher(Base):
         self.fleet_set("A", status="DONE", pr_status=[{"url": u, "state": "OPEN", "ci": "green"}])
         self.tick()
         mem = {}
-        self.assertIn(f"NEEDS YOU: camp-1 merge: A {u}", self.step(mem))
+        self.assertIn(f"NEEDS JORGE: camp-1 merge: A {u}", self.step(mem))
         self.fleet_set("A", pr_status=[{"url": u, "state": "CLOSED", "ci": "green"}])  # A stays DONE
         self.at(self.clock + 300)
         self.tick()
         self.assertEqual(self.step(mem), [f"NODE: camp-1/B BLOCKED-BY B A: its PR {u} was closed without a merge",
-                                          f"NEEDS YOU: camp-1 closed-pr: A {u}"])
+                                          f"NEEDS JORGE: camp-1 closed-pr: A {u}"])
         self.assertEqual(self.step(mem), [])
 
     def test_a_campaign_that_ended_before_the_watcher_is_not_reported(self):

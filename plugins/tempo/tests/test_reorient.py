@@ -47,7 +47,7 @@ class Reorient(unittest.TestCase):
 
     def context(self, out):
         data = json.loads(out)
-        self.assertEqual(set(data), {"hookSpecificOutput"})
+        self.assertLessEqual(set(data), {"hookSpecificOutput", "systemMessage"})
         self.assertEqual(data["hookSpecificOutput"]["hookEventName"], "SessionStart")
         return data["hookSpecificOutput"]["additionalContext"]
 
@@ -118,6 +118,12 @@ class Reorient(unittest.TestCase):
         self.assertIn("§3.12.1", text)
         self.assertIn("§6.7", text)
         self.assertLess(text.index("- T-001 ("), text.index("- W-1 ("))  # nearest first
+
+    def test_what_waits_on_the_person_survives_the_compaction(self):
+        self.task("T-001", "SPEC", "WAITING-ON-JORGE", waiting="esc-1.md", wait_seq=1)
+        out = json.loads(self.run_hook(cwd=self.tmp))  # from a folder that holds no task: the list is the machine's
+        self.assertIn("1 thing waits on you\nWAITS: A-1 repo/T-001", out["systemMessage"])
+        self.assertIn("A-1 repo/T-001", out["hookSpecificOutput"]["additionalContext"])
 
     def test_only_on_compact(self):
         self.task("T-001", "BUILD")

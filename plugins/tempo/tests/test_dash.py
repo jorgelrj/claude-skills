@@ -8,6 +8,7 @@ import http.client
 import io
 import json
 import os
+import re
 import shutil
 import signal
 import socket
@@ -1005,7 +1006,7 @@ class Waiting(Base):
         self.assertEqual((code, len(lines)), (0, 4), lines)
         for part, answer in (("campaign camp-1/A", "/tempo:campaign answer camp-1 A <answer>"), ("fleet DEMO-2", "/tempo:fleet answer DEMO-2 <answer>"),
                              ("fleet DEMO-3", "/tempo:fleet resume DEMO-3"), ("root/T-4", "/tempo:resume T-4 <answer>")):
-            [line] = [x for x in lines if x.startswith(f"WAITS: {part}  ")]
+            [line] = [x for x in lines if re.match(rf"WAITS: A-\d+ {part}  ", x)]
             self.assertIn(f"answer: {answer}  (in {self.root})", line)
         self.assertIn("Which export format?", "\n".join(lines))
         self.assertIn("(answer not taken: it names no colour)", "\n".join(lines))

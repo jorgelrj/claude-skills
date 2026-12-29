@@ -174,15 +174,17 @@ export function statusText(tasks: PanelTask[]): string | undefined {
 
 // What waits on a person, as `tempo_dash.py list --json` gives it under `waiting`: every session, fleet and campaign, the
 // first one to act on first. `unread`: how many records could not be read. null when the body carries none.
-export type Waits = { items: { where: string; what: string; since: number | null; answer: string }[]; unread: number }
+export type Waits = { items: { where: string; what: string; since: number | null; answer: string }[]; unread: number; hasPr: boolean }
 
 export function toWaits(body: unknown): Waits | null {
   const w = obj(body).waiting
   if (!w) return null
-  const items = list(obj(w).items).map(obj).map(i => ({
-    where: str(i.where), what: str(i.what), since: numOrNull(i.since), answer: str(i.answer),
+  const all = list(obj(w).items).map(obj)
+  // what the session that runs a campaign or batch acts on is not the person's; the `waiting` command lists it apart
+  const items = all.filter(i => i.who !== 'session').map(i => ({
+    where: [str(i.id), str(i.where)].filter(Boolean).join(' '), what: str(i.what), since: numOrNull(i.since), answer: str(i.answer),
   }))
-  return { items: items.filter(i => i.where), unread: list(obj(w).unreadable).length }
+  return { items: items.filter(i => i.where), unread: list(obj(w).unreadable).length, hasPr: all.some(i => !!i.pr) }
 }
 
 // The line under each answer: the first wait, and how many more there are. undefined when nothing waits; records that

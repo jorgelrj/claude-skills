@@ -63,6 +63,16 @@ class Ledger(Base):
         r = subprocess.run([sys.executable, str(CHECK), str(self.root / "tickets" / "AV-1" / "ledger.md")], capture_output=True, text=True)
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
 
+    def test_the_closing_line_says_whether_the_whole_ticket_is_finished(self):
+        self.ledger()  # its L-04 is ELSEWHERE: owned by someone else is left, not finished
+        for n in (1, 2, 3):
+            self.tk("set", f"L-0{n}", "--state", "DONE")
+        self.assertEqual(self.tk("show", "--summary"), "Ticket AV-1: not finished, 2 of 5 left: L-04 billing api v2 (ELSEWHERE); "
+                                                       "L-05 comment the release version\n")
+        for n in (4, 5):
+            self.tk("set", f"L-0{n}", "--state", "DONE")
+        self.assertEqual(self.tk("show", "--summary"), "Ticket AV-1: finished\n")
+
     def test_show_says_what_is_left_with_owners(self):
         self.ledger()
         self.tk("set", "L-01", "--state", "DONE", "--task", "AV-1", "--pr", "https://x.test/pull/1")

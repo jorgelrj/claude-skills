@@ -72,7 +72,7 @@ class Campaign(test_campaign.Base):
 
     def test_a_green_done_node_still_raises_the_merge_need(self):
         out = self.merge_lines([{"url": self.U, "state": "OPEN", "ci": "green"}])
-        self.assertIn(f"NEEDS YOU: camp-1 merge: A {self.U}", out)
+        self.assertIn(f"NEEDS JORGE: camp-1 merge: A {self.U}", out)
 
     def test_a_standing_changes_request_raises_no_merge_need(self):
         out = self.merge_lines([{"url": self.U, "state": "OPEN", "ci": "green", "review": "changes-requested"}])
@@ -81,11 +81,11 @@ class Campaign(test_campaign.Base):
 
     def test_a_standing_changes_request_raises_a_need_that_names_it_once(self):
         out = self.merge_lines([{"url": self.U, "state": "OPEN", "ci": "green", "review": "changes-requested"}])
-        self.assertIn(f"NEEDS YOU: camp-1 blocked-pr: A {self.U} review changes-requested", out)
+        self.assertIn(f"NEEDS JORGE: camp-1 blocked-pr: A {self.U} review changes-requested", out)
 
     def test_a_conflict_raises_a_need_that_names_it(self):
         out = self.merge_lines([{"url": self.U, "state": "OPEN", "ci": "green", "merge": "conflicts"}])
-        self.assertIn(f"NEEDS YOU: camp-1 blocked-pr: A {self.U} conflicts", out)
+        self.assertIn(f"NEEDS SESSION: camp-1 blocked-pr: A {self.U} conflicts", out)
 
     def test_the_blocked_pr_need_is_not_repeated(self):
         self.merge_lines([{"url": self.U, "state": "OPEN", "ci": "green", "merge": "behind"}])
