@@ -19,7 +19,8 @@ one row per node), with the memory of the watcher of every campaign and that of 
 
 Usage: tempo_campaign.py <command> ...
   check PLAN.json      validate the plan, compute waves, the critical path and estimates, and write plan.md beside
-                       it. Prints WARN:/ERROR: lines, then `CHECK: OK <n> nodes, <e> edges, <w> waves, critical path
+                       it. Prints WARN:/ERROR: lines, an `EDGE:` line per dependency with the hours it costs, a
+                       `COST:` line per kind, then `CHECK: OK <n> nodes, <e> edges, <w> waves, critical path
                        <A > B> (~<h> h)` and `PLAN: <plan.md>`, or `CHECK: FAILED <k> errors` (exit 1).
   start PLAN.json [--repo DIR]
                        check again, then start the campaign: refused on errors, on open questions, on an ID already
@@ -62,10 +63,10 @@ Usage: tempo_campaign.py <command> ...
                        ABORTED or BLOCKED-BY; one `NEEDS YOU: <ID> <n> new: <node> <question file>; ...` digest
                        (after the file, in parentheses, why the last answer was not used: `answer not taken: <why>`)
                        for the questions new in that poll, `NEEDS YOU: <ID> merge: <node> <pr url>` for the green PR (no conflict,
-                       BEHIND base or changes request) of a DONE node, while the campaign runs and does not combine
-                       its PRs; `NEEDS YOU: <ID> closed-pr: <node> <pr url>` for a
+                       BEHIND base or changes request) of a DONE node, while the campaign runs: the top one of a line of
+                       PRs that can merge now; `NEEDS YOU: <ID> closed-pr: <node> <pr url>` for a
                        PR closed without a merge (` (its worker still runs)` after it while the node is live); `NEEDS YOU: <ID>
-                       blocked-pr: <node> <pr url> <conflicts|behind|review changes-requested>` for an open PR of a
+                       blocked-pr: <node> <pr url> <conflicts|behind|review changes-requested|its base is still <branch>>` for an open PR of a
                        DONE node that cannot merge: tell you instead of the merge need; and `CAMPAIGN: <ID>
                        <STATE> <done>/<total> <reason>` when the campaign's state changes into LIMIT (the
                        reason names the window, its percent and the reset), PAUSED, CAPPED, ORPHANED or its end;
@@ -79,19 +80,6 @@ Usage: tempo_campaign.py <command> ...
                        with ID): started again, it prints nothing twice.
                        --watch is the same watcher, but it goes on after a change (for Claude Code's Monitor tool,
                        in a session with no background Bash).
-  stack ID [--branch B]
-                       stacked delivery (`campaign.delivery: stack`, the default): once the campaign is DONE or
-                       PARTIAL, merge every node's open PR branch, in dependency order, onto one branch per repo
-                       (default feat/campaign-<ID>, off origin/<the PRs' base>) in a worktree under the registry.
-                       A conflict in a CHANGELOG.md keeps both sides' lines. Any other stops it: `CONFLICT: <node>
-                       <files>` and the worktree (exit 1); resolve and commit there, then run it again. When all
-                       are in it prints `STACKED: <n> nodes <branch> base <base> worktree <path>` and `BODY: <file>`
-                       (the PR body: a section per node, a Closes line per GitHub issue). It pushes nothing, opens
-                       no PR and merges nothing into the base.
-  release ID --pr URL...
-                       after the stacked PR is open: for each node whose PR commits are all in the stack branch,
-                       end its parked task DONE, `tempo_fleet.py stop` its worker, and print `CLOSE: <url>` (a PR
-                       that is safe to close). `WARN: <node>: its PR stays open: <why>` (exit 1) for the rest.
   pause ID             start nothing new (no automatic retry, no resume after a usage limit either); running nodes
                        go on to their own stops (none is paused; a node paused at a LIMIT stays so until `resume ID`). Works in LIMIT too: PAUSED wins until `resume ID`.
   resume ID [--max-usd N] [--max-hours N]
@@ -181,11 +169,14 @@ Usage: tempo_campaign.py <command> ...
                        shows ORPHANED, so repair takes it again.
 Exit 0 ok, 1 refused or invalid (the reason on stderr), 2 usage, 3 no such campaign or node.
 
-Edges: `after-pr` is met when the dependency is DONE (its task ends once its PR is green and quiet) or each of its
-PRs is MERGED; `stack` the same, and the node starts with fleet --stack-on (not onto a dependency that ended DONE with
-no PR, or whose PRs all merged: it starts on the base); `after-merge` when each PR is MERGED (a plan node, or a DONE
-node with no PR, counts as merged; a DONE node's PRs must have been read since it turned DONE). A
-closed PR meets no edge, nor does a FAILED or ABORTED dependency (a retry clears its old PRs). An edge from a SKIPPED
+Edges: `code` (the node needs the other's code) is met when the dependency is DONE (its task ends once its PR is green
+and quiet) or each of its PRs is MERGED. The node starts with fleet --stack-on for every such dependency, and the script
+that starts its task picks the base (tempo_base.py pick). `merged` (it needs that PR merged) is met when each PR is MERGED
+(a plan node, or a DONE node with no PR, counts as merged; a DONE node's PRs must have been read since it turned DONE).
+Plans of 0.54.0 or older: `stack` is `code`, `after-merge` is `merged`, and `after-pr` waits as `code` does but starts on
+the base. A closed PR meets no edge, nor does a FAILED or ABORTED dependency (a retry clears its old PRs): the nodes
+behind it that have not started are BLOCKED-BY it. The tasks link their PRs into GitHub stacks when these open
+(`campaign.delivery: stack`, the default; `per-node` links none). An edge from a SKIPPED
 node is met. A plan node is DONE once its fleet record shows stage PLANNED: a plan-only worker waits at GATE-PLAN for a
 build that is Jorge's to give, so the campaign stops following it there.
 Own workers: a node follows the fleet record it adopted, or while its start runs one created since it started; a node
@@ -239,7 +230,7 @@ Campaign states: RUNNING, PAUSED, LIMIT, CAPPED (max_usd or max_hours), DONE, PA
 the supervisor died (a crash, a reboot): repair or resume ID takes it over without starting a node twice (a node
 STARTING with no fleet record after 120 s starts again; one with a record created since is adopted). Node states:
 PENDING, READY, STARTING, then fleet's (QUEUED, RUNNING, WAITING, BLOCKED, STALLED, LIMIT, CI-WAIT, PAUSED, ORPHANED, DONE,
-FAILED, ABORTED), BLOCKED-BY (a dependency failed) and SKIPPED. A FAILED node gets `campaign.retries` automatic retries,
+FAILED, ABORTED), BLOCKED-BY (a dependency failed, or its PR was closed) and SKIPPED. A FAILED node gets `campaign.retries` automatic retries,
 except one that is "run ended with no task folder": it waits for your retry or skip, and a resume fleet refuses
 for it starts no new session.
 Env (tests): TEMPO_CAMPAIGN_FLEET (the fleet script), TEMPO_CAMPAIGN_MACHINE (a JSON file of machine signals),
@@ -250,6 +241,7 @@ import copy
 import datetime as dt
 import functools
 import hashlib
+import itertools
 import json
 import os
 import re
@@ -277,7 +269,8 @@ ID_RE = re.compile(r"^[a-z0-9][a-z0-9-]{0,39}$")
 KEY_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,39}$")  # tempo_fleet.KEY_RE
 FLOWS = ("feature", "bug", "plan")
 LANES = ("S", "M", "L")
-EDGE_KINDS = ("after-pr", "stack", "after-merge")
+EDGE_KINDS = ("code", "merged")
+OLD_KINDS = {"stack": "code", "after-merge": "merged", "after-pr": "order"}  # plans of 0.54.0 or older
 EDGE_SOURCES = ("explicit", "description")
 SOURCE_KINDS = ("jira-jql", "jira-epic", "jira-sprint", "jira-board", "github-issues", "github-project", "pasted")
 BACKENDS = ("auto", "hc", "tmux", "headless")
@@ -707,6 +700,12 @@ def weight(node, settings):
 
 # ---------------------------------------------------------------- the plan's graph
 
+def kind_of(e):
+    """`code`: the node needs the other's code. `merged`: it needs that PR merged. `order`: an old plan's `after-pr`, which
+    only waits: the node starts on the base."""
+    return OLD_KINDS.get(e.get("kind"), e.get("kind"))
+
+
 def incoming(plan, nid):
     return [e for e in plan.get("edges") or [] if e.get("to") == nid]
 
@@ -795,6 +794,56 @@ def downstream(plan, cost):
     for i in reversed(topo(plan) or []):
         down[i] = cost(i) + max((down[e["to"]] for e in outgoing(plan, i)), default=0)
     return down
+
+
+def earliest(plan, cost):
+    """{id: the hours before it can start}, when only its dependencies hold it."""
+    at = {}
+    for i in topo(plan) or []:
+        at[i] = max((at[e["from"]] + cost(e["from"]) for e in incoming(plan, i)), default=0.0)
+    return at
+
+
+def edge_hours(plan, cost, edges):
+    """What these edges cost: (hours the plan takes longer, {node they lead to: hours it starts later})."""
+    less = {**plan, "edges": [e for e in plan.get("edges") or [] if e not in edges]}
+    now_at, then = earliest(plan, cost), earliest(less, cost)
+    return (round(longest(plan, cost)[0] - longest(less, cost)[0], 1),
+            {e["to"]: round(now_at[e["to"]] - then[e["to"]], 1) for e in edges})
+
+
+def pr_lines_of(plan, linked=True, apart=()):
+    """The lines of PRs, in dependency order: {nodes: bottom to top, after: the nodes to merge before the first one}. Each
+    line is one GitHub stack. A node on several separate PRs starts its own, as does the second one on the same PR: a
+    stack has no branches. Nothing links on top of those either. linked false: every node is its own line. apart: nodes
+    whose PR is in no stack with the one below."""
+    needs = {i: [e["from"] for e in incoming(plan, i) if kind_of(e) == "code"] for i in node_ids(plan)}
+    under, lines, where, loose = {}, [], {}, set()
+    for i in topo(plan) or []:
+        under[i] = set(needs[i]).union(*(under[d] for d in needs[i]))
+        tops = [d for d in needs[i] if not any(d in under[o] for o in needs[i])]
+        below = where[tops[0]] if len(tops) == 1 else None
+        if linked and i not in apart and below and tops[0] not in loose and below["nodes"][-1] == tops[0]:
+            below["nodes"].append(i)
+            where[i] = below
+            continue
+        where[i] = {"nodes": [i], "after": tops}
+        lines.append(where[i])
+        if tops:
+            loose.add(i)
+    return lines
+
+
+def github_lines(rec):
+    """pr_lines_of as it is on GitHub: an ended node whose task did not link its PR (a repo without stacks, a worker of an
+    older version) stands apart. A linked one holds all those below it."""
+    plan, nodes = rec["plan"], rec["nodes"]
+    apart = {i for i in node_ids(plan) if nodes[i]["status"] == "DONE" and not nodes[i].get("linked")}
+    for i in reversed(topo(plan) or []):
+        if nodes[i].get("linked"):
+            apart -= {i, *(e["from"] for e in incoming(plan, i) if kind_of(e) == "code")}
+            nodes = {**nodes, **{e["from"]: {**nodes[e["from"]], "linked": True} for e in incoming(plan, i) if kind_of(e) == "code"}}
+    return pr_lines_of(plan, stacked(rec), apart)
 
 
 # ---------------------------------------------------------------- check
@@ -891,7 +940,7 @@ def validate(plan):
         errs.append("edges must be a list")
         edges = []
     flows = {n["id"]: n.get("flow") for n in nodes if isinstance(n, dict) and isinstance(n.get("id"), str)}
-    pairs, stacks = set(), {}
+    pairs = set()
     for e in edges:
         if not isinstance(e, dict):
             errs.append("an edge is not an object")
@@ -911,19 +960,15 @@ def validate(plan):
         if (a, b) in pairs:
             errs.append(f"{name}: duplicate edge")
         pairs.add((a, b))
-        if e.get("kind") not in EDGE_KINDS:
+        if e.get("kind") not in EDGE_KINDS and e.get("kind") not in OLD_KINDS:
             errs.append(f"{name}: kind must be one of {', '.join(EDGE_KINDS)}")
         if e.get("source") not in EDGE_SOURCES:
             errs.append(f"{name}: source must be explicit or description")
         if not isinstance(e.get("reason"), str) or not e["reason"].strip():
             errs.append(f"{name}: reason must be a non-empty string")
-        if e.get("kind") == "stack" and not bad_end:
-            stacks.setdefault(b, []).append(a)
-            if flows.get(a) == "plan":
-                errs.append(f"{name}: a stack edge cannot start at a plan node (it has no branch)")
-    for b, froms in stacks.items():
-        if len(froms) > 1:
-            errs.append(f"{b} has {len(froms)} stack edges ({', '.join(froms)}); at most one")
+        if kind_of(e) == "code" and not bad_end and flows.get(a) == "plan":
+            errs.append(f"{name}: a {e['kind']} edge cannot start at a plan node (it has no code): make it merged, which is "
+                        f"met once the plan is written")
     if not errs:
         cyc = find_cycle(plan)
         if cyc:
@@ -994,8 +1039,7 @@ def stacked(rec):
 
 
 def left_parked(n):
-    """TEMPO 0.54.0 or older left the node's task waiting on its PR's merge or re-review: `resume_left` ends it, and
-    `stack` and `release` take one of a campaign that ended before."""
+    """TEMPO 0.54.0 or older left the node's task waiting on its PR's merge or re-review: `resume_left` ends it."""
     return n["status"] in ("WAITING", "CI-WAIT") and n.get("wait_kind") in ("merge", "review")
 
 
@@ -1018,15 +1062,39 @@ def analyze(plan, settings):
             "critical_path": path, "critical_hours": round(length, 1)}
 
 
+ORDER_ONLY = re.compile(r"^\W*order\b|\border only\b|\b(?:shared|same) files?\b|\bchangelog\b", re.I)
+
+
+def edge_lines(plan, a):
+    """One line per dependency with what it costs, then what each kind costs together."""
+    cost, edges, out = lambda i: a["est"][i], plan.get("edges") or [], []
+    for e in edges:
+        more, later = edge_hours(plan, cost, [e])
+        yours = f", plus the time until you merge {e['from']}'s PR" if kind_of(e) == "merged" else ""
+        out.append(f"EDGE: {e['from']} > {e['to']} ({e['kind']}): {e['to']} starts {later[e['to']]:g} h later, the plan takes "
+                   f"{more:g} h longer{yours}{' (inferred)' if e.get('source') == 'description' else ''}: {e['reason']}")
+    for kind, words in (("code", "needs the code"), ("merged", "needs the merge"), ("order", "order alone")):
+        some = [e for e in edges if kind_of(e) == kind]
+        if some:
+            out.append(f"COST: {len(some)} {kind} ({words}): {edge_hours(plan, cost, some)[0]:g} h of ~{a['critical_hours']:g} h"
+                       + (", plus the time until you merge" if kind == "merged" else ""))
+    return out
+
+
 def warnings(plan, settings, a, own_keys=(), live_keys=None):
     out = []
     for e in plan.get("edges") or []:
-        if e.get("source") == "description":
-            out.append(f"inferred edge {e['from']} > {e['to']} ({e['kind']}): {e['reason']}")
+        name = f"edge {e['from']} > {e['to']} ({e['kind']})"
+        if kind_of(e) == "order":
+            out.append(f"{name} only orders: {e['to']} waits, and starts without {e['from']}'s code. Drop it, or make it `code` "
+                       f"or `merged`")
+        elif ORDER_ONLY.search(e["reason"]):
+            out.append(f"{name} looks like order or a shared file, which is no dependency: drop it unless {e['to']} needs "
+                       f"{e['from']}'s {'code' if kind_of(e) == 'code' else 'PR merged'}")
+    if any(kind_of(e) == "code" for e in plan.get("edges") or []) and (Path(plan["repo"]) / ".tempo" / "workspace.yaml").is_file():
+        out.append("workspace tasks are not stacked: a node with a code edge starts on the base, without that code. Make the "
+                   "edge `merged` when it cannot be built without it")
     live = live_fleet_keys() if live_keys is None else live_keys
-    if delivery_of(plan, settings) == "stack":
-        out += [f"edge {e['from']} > {e['to']} is after-merge: you merge {e['from']}'s own PR before {e['to']} "
-                f"starts" for e in plan.get("edges") or [] if e.get("kind") == "after-merge"]
     for n in plan["nodes"]:
         if n["key"] in live and n["key"] not in own_keys:
             out.append(f"{n['key']} is live in the fleet registry; start will refuse it until it ends")
@@ -1047,6 +1115,14 @@ def live_fleet_keys():
     return {r.get("key") for r in recs if r.get("status") not in FLEET_ENDED}
 
 
+def delivery_words(plan, linked):
+    lines = pr_lines_of(plan, linked)
+    stacks = [" > ".join(x["nodes"]) for x in lines if len(x["nodes"]) > 1]
+    after = [f"{x['nodes'][0]} after {', '.join(x['after'])}" for x in lines if x["after"]]
+    return (f"{len(stacks)} GitHub stack{'s' if len(stacks) != 1 else ''} ({'; '.join(stacks)}): you merge each one's top PR. "
+            if stacks else "You merge each. ") + (f"Merge {'; '.join(after)}." if after else "")
+
+
 def render_plan(plan, a, settings):
     """plan.md: the plan Jorge approves at GATE-CAMPAIGN."""
     by = {n["id"]: n for n in plan["nodes"]}
@@ -1059,8 +1135,7 @@ def render_plan(plan, a, settings):
              f"{settings.get('max_weight')}.  ",
              f"Critical path: {' > '.join(a['critical_path'])} (~{a['critical_hours']:g} h). Estimates ignore "
              f"capacity and the time you take to merge: they are a floor.", "",
-             "Delivery: " + ("one stacked PR per repo at the end; you merge that one."
-                             if delivery_of(plan, settings) == "stack" else "one PR per node; you merge each."), ""]
+             "Delivery: one PR per node. " + delivery_words(plan, delivery_of(plan, settings) == "stack"), ""]
     for w in range(nw):
         lines += [f"## Wave {w}", ""]
         for i in [i for i in node_ids(plan) if a["waves"][i] == w]:
@@ -1077,7 +1152,9 @@ def render_plan(plan, a, settings):
                 lines.append(f"  - decided: {d}")
             for e in incoming(plan, i):
                 tag = " (inferred)" if e.get("source") == "description" else ""
-                lines.append(f"  - after {e['from']} ({e['kind']}){tag}: {e['reason']}")
+                more, later = edge_hours(plan, lambda x: a["est"][x], [e])
+                lines.append(f"  - after {e['from']} ({e['kind']}){tag}: {e['reason']} [starts {later[i]:g} h later, the plan "
+                             f"takes {more:g} h longer]")
         lines.append("")
     qs = [(n["id"], q) for n in plan["nodes"] for q in n.get("questions") or []]
     if qs:
@@ -1100,7 +1177,7 @@ def load_plan(path):
 
 
 def run_check(path, own_keys=(), live_keys=None, write=True, out=print):
-    """check: print WARN/ERROR lines and the CHECK line; returns (plan, analysis, settings, cap) or None on errors."""
+    """check: print the WARN, EDGE, COST or ERROR lines and the CHECK line; returns (plan, analysis, settings, cap) or None on errors."""
     p, plan = load_plan(path)
     if isinstance(plan, ValueError):
         out(f"ERROR: {p} is not JSON: {plan}")
@@ -1116,6 +1193,8 @@ def run_check(path, own_keys=(), live_keys=None, write=True, out=print):
     a = analyze(plan, settings)
     for w in ([warn] if warn else []) + warnings(plan, settings, a, own_keys, live_keys):
         out(f"WARN: {w}")
+    for x in edge_lines(plan, a):
+        out(x)
     nw = max(a["waves"].values(), default=-1) + 1
     out(f"CHECK: OK {len(plan['nodes'])} nodes, {len(plan.get('edges') or [])} edges, {nw} waves, critical path "
         f"{' > '.join(a['critical_path'])} (~{a['critical_hours']:g} h)")
@@ -1137,6 +1216,26 @@ def pr_num(url):
     return f"#{m.group(1)}" if m else (url or "?")
 
 
+def lower_branches(rec):
+    """The branches of the campaign's tasks and those they build on: a PR merged into one has not reached the base."""
+    return {b for n in rec["nodes"].values() for b in (n.get("branch"), *(n.get("below") or [])) if b}
+
+
+def stuck_in(rec, n, seen=()):
+    """The branch of unmerged work that a merged PR of the node went into, else None. That branch may have merged since."""
+    for p in n.get("prs") or []:
+        b = p.get("base")
+        if p.get("state") != "MERGED" or b in seen or b not in lower_branches(rec):
+            continue
+        low = next((x for x in rec["nodes"].values() if x.get("branch") == b), {})
+        prs = low.get("prs") or []
+        if not prs or any(x.get("state") != "MERGED" for x in prs):
+            return b
+        if deeper := stuck_in(rec, low, (*seen, b)):
+            return deeper
+    return None
+
+
 def edge_met(rec, e):
     """(met, why) of an edge, from the dependency's last known state and PRs (section 3 of the contract). A DONE
     dependency with no PR counts only once its PRs were read since it turned DONE (sync clears `prs_at` on every
@@ -1156,19 +1255,22 @@ def edge_met(rec, e):
     closed = [p for p in prs if p.get("state") == "CLOSED"]
     if closed:
         return False, f"{label}: PR {closed[0]['url']} closed"
-    if e["kind"] == "after-merge":
+    if kind_of(e) == "merged":
         if st == "DONE" and not prs:
             return (True, "") if dep.get("prs_at") else (False, f"{label}: reading its PRs")
         if not prs:
             return False, f"{label}: no PR yet ({st})"
         todo = [p for p in prs if p.get("state") != "MERGED"]
         if not todo:
-            return True, ""
+            low = stuck_in(rec, dep)
+            if any(x.get("branch") == low and x["status"] not in ("SKIPPED", "FAILED", "ABORTED") for x in rec["nodes"].values() if low):
+                return False, f"{label}: its PR was merged into {low}, which has not merged"
+            return True, ""  # nobody follows that branch: the script that picks the base looks (stacks_on)
         red = pr_not_green(dep, todo, label)
         return False, red or f"{label}: waits for your merge of {todo[0]['url']}"
-    if st == "DONE" and (e["kind"] != "stack" or prs):
+    if st == "DONE" and (kind_of(e) != "code" or prs):
         return True, ""
-    if e["kind"] == "stack" and st == "DONE":
+    if st == "DONE":
         # fleet's --stack-on takes a DONE dependency only with a PR: read its PRs first (none: no --stack-on)
         return (True, "") if dep.get("prs_at") else (False, f"{label}: reading its PRs")
     if not prs:
@@ -1205,7 +1307,15 @@ def max_retries(rec):
 def is_final(rec, n):
     if n.get("queued_resume"):  # your queued resume or answer is still to run
         return False
-    return n["status"] in ("DONE", "SKIPPED", "BLOCKED-BY") or failed_final(rec, n)
+    if n["status"] == "BLOCKED-BY":  # a closed PR may open again, or you decide: the campaign goes on until then
+        blocker = rec["nodes"].get(n.get("blocked_by")) or {"status": "?"}
+        return failed_final(rec, blocker) or not closed_pr(blocker)
+    return n["status"] in ("DONE", "SKIPPED") or failed_final(rec, n)
+
+
+def closed_pr(n):
+    """The PR of an ended node that was closed without a merge, else None."""
+    return next((p["url"] for p in n.get("prs") or [] if p.get("state") == "CLOSED"), None) if n["status"] in FLEET_ENDED else None
 
 
 def failed_without_folder(n):
@@ -1731,7 +1841,7 @@ def unclaim(cid, nid, claim, note=None, new=None, read=None):
 
 
 def waited_on(rec, nid):
-    return any(rec["nodes"].get(e["to"], {}).get("status") in ("PENDING", "READY")
+    return any(rec["nodes"].get(e["to"], {}).get("status") in ("PENDING", "READY", "BLOCKED-BY")
                for e in outgoing(rec["plan"], nid))
 
 
@@ -1784,13 +1894,16 @@ def apply_poll(rec, nid, j, t):
     if int(j.get("moves") or 0) != int(n.get("fleet_moves") or 0):
         return False
     n["prs"] = [{"url": p.get("url"), "state": p.get("state") or "?", "ci": p.get("ci") or "?",
-                 **{k: p[k] for k in ("merge", "review") if p.get(k)}}
+                 **{k: p[k] for k in ("merge", "review", "base") if p.get(k)}}
                 for p in j.get("pr_status") or [] if isinstance(p, dict)]
     n["prs_at"] = t
     n["polled_moves"] = n.get("fleet_moves")
     n["task"] = j.get("task") or n.get("task")
     n["task_dir"] = j.get("task_dir") or n.get("task_dir")
-    n["stage"] = (j.get("task_state") or {}).get("stage") or n.get("stage")
+    st = j.get("task_state") or {}
+    if st:
+        n["branch"], n["below"] = st.get("task_branch"), [x["branch"] for x in st.get("below") or [] if x.get("url") != "-"]
+    n["stage"] = st.get("stage") or n.get("stage")
     n["next"] = (j.get("task_state") or {}).get("next") or None
     if j.get("usd") is None and j.get("runs") is not None:
         read_cost(rec["id"], nid, n, j)
@@ -1824,17 +1937,22 @@ def request_text(rec, nid):
 
 
 def stacks_on(rec, e):
-    """Whether a `stack` edge starts its node with `--stack-on` the dependency. Not onto a SKIPPED dependency, a
-    DONE one with no PR (nothing to stack on, and fleet would queue the node for ever: its --after takes a DONE
-    dependency only with a PR), or one whose PRs all merged (its work is in the base: fleet would tell the worker
-    the branch is not merged yet and build on a branch that may be gone)."""
-    if e["kind"] != "stack":
-        return False
-    dep = rec["nodes"].get(e["from"]) or {}
-    prs = dep.get("prs") or []
-    if dep.get("status") == "SKIPPED" or (dep.get("status") == "DONE" and not prs):
-        return False
-    return not (prs and all(p.get("state") == "MERGED" for p in prs))
+    """Whether the edge starts its node with `--stack-on` the dependency: the worker's base is then picked from its branch
+    (tempo_base.py pick). Not a SKIPPED dependency, nor a DONE one with no PR (fleet would queue the node for ever: its
+    --after takes a DONE dependency only with a PR). When every PR it needs has merged, the base holds it all, unless one
+    merged into the branch of a PR below it. While one is open, the merged ones are named too: that branch may lack them."""
+    def dep(x):
+        return rec["nodes"].get(x["from"]) or {}
+
+    def usable(x):
+        return kind_of(x) != "order" and dep(x).get("status") != "SKIPPED" and plan_node(rec, x["from"]).get("flow") != "plan" \
+            and not (dep(x).get("status") == "DONE" and not dep(x).get("prs"))
+
+    def waiting(x):
+        prs = dep(x).get("prs") or []
+        return kind_of(x) == "code" and usable(x) and not (
+            prs and all(p.get("state") == "MERGED" for p in prs) and not stuck_in(rec, dep(x)))
+    return usable(e) and any(waiting(x) for x in incoming(rec["plan"], e["to"]))
 
 
 def start_argv(rec, nid):
@@ -2120,14 +2238,15 @@ def queue_stopped(rec, reads):
 
 
 def propagate(rec):
-    """Step 5: every not-started transitive dependent of a final FAILED or ABORTED node becomes BLOCKED-BY the
-    nearest one; a BLOCKED-BY node whose blocker is no longer failed goes back to PENDING."""
+    """Step 5: every not-started transitive dependent of a final FAILED or ABORTED node, or of one whose PR was closed
+    without a merge, becomes BLOCKED-BY the nearest one; a BLOCKED-BY node whose blocker is neither any more goes back to
+    PENDING."""
     plan = rec["plan"]
     for nid, n in rec["nodes"].items():
         blocker = rec["nodes"].get(n.get("blocked_by")) or {"status": "?"}
-        if n["status"] == "BLOCKED-BY" and not failed_final(rec, blocker):
+        if n["status"] == "BLOCKED-BY" and not failed_final(rec, blocker) and not closed_pr(blocker):
             n.update(status="PENDING", blocked_by=None, reason="")
-    frontier = [i for i in node_ids(plan) if failed_final(rec, rec["nodes"][i])]
+    frontier = [i for i in node_ids(plan) if failed_final(rec, rec["nodes"][i]) or closed_pr(rec["nodes"][i])]
     src = {i: i for i in frontier}
     while frontier:
         nxt = []
@@ -2137,7 +2256,9 @@ def propagate(rec):
                 if e["to"] in src or m["status"] not in ("PENDING", "READY", "BLOCKED-BY"):
                     continue
                 src[e["to"]] = src[i]
-                m.update(status="BLOCKED-BY", blocked_by=src[i], reason=f"{src[i]} {rec['nodes'][src[i]]['status']}")
+                cause = rec["nodes"][src[i]]
+                m.update(status="BLOCKED-BY", blocked_by=src[i], reason=f"{src[i]} {cause['status']}" if failed_final(rec, cause)
+                         else f"{src[i]}: its PR {closed_pr(cause)} was closed without a merge")
                 nxt.append(e["to"])
         frontier = nxt
 
@@ -2789,9 +2910,9 @@ def tick(cid):
                              else False) or rec
     for nid, n in list(rec["nodes"].items()):  # which files a conflicting PR conflicts in, read once, outside the lock
         clash = any(p.get("state") == "OPEN" and p.get("merge") == "conflicts" for p in n.get("prs") or [])
-        if not stacked(rec) and clash and n.get("conflicts") is None:
+        if clash and n.get("conflicts") is None:
             try:
-                heads = node_branches(rec, nid)[0]
+                heads = node_branches(rec, nid)
             except tempo_state.StoreError as e:  # this node is left as it is until the next poll; the others go on
                 log(cid, f"{nid}: {e}")
                 continue
@@ -2799,6 +2920,13 @@ def tick(cid):
             rec = update(cid, lambda r: r["nodes"][nid].update(conflicts=files)) or rec
         elif not clash and n.get("conflicts") is not None:
             rec = update(cid, lambda r: r["nodes"][nid].update(conflicts=None)) or rec
+        if n["status"] == "DONE" and n.get("task_dir") and any(kind_of(e) == "code" for e in incoming(rec["plan"], nid)):
+            try:
+                linked = (read_state(n["task_dir"]) or {}).get("linked")
+            except tempo_state.StoreError:
+                continue
+            if linked != n.get("linked"):
+                rec = update(cid, lambda r: r["nodes"][nid].update(linked=linked)) or rec
     # step 4: a FAILED node with retries left is run again by admission (step 8), so caps, pause and holds apply
     use = usage_now(rec["settings"], t)  # files only, outside the lock
     due = []
@@ -3127,14 +3255,37 @@ def needs_of(rec, nodes, state):
         """(url, words) of the node's first open PR that cannot merge, else None."""
         p = next((p for p in x["prs"] if p.get("state") == "OPEN" and (p.get("merge") or p.get("review") == "changes-requested")), None)
         return (p["url"], " · ".join(([p["merge"]] if p.get("merge") else []) + (["review changes-requested"] if p.get("review") == "changes-requested" else []))) if p else None
-    merges = {}
+    merges, by_id = {}, {x["id"]: x for x in nodes}
+
+    def settled(x):  # nothing of it is left to merge
+        n = rec["nodes"][x["id"]]
+        return n["status"] in ("SKIPPED", "BLOCKED-BY") or failed_final(rec, n) or (
+            n["status"] == "DONE" and all(p.get("state") == "MERGED" for p in x["prs"]))
+
+    # an unlinked PR on others keeps the branch below as its base when that one merges: a merge now would end in a dead branch
+    lines, lower = github_lines(rec), lower_branches(rec)
+    low_base = {}
+    for line in lines:
+        x = by_id[line["nodes"][0]]
+        p = next((p for p in x["prs"] if p.get("state") == "OPEN" and p.get("base") in lower), None) if line["after"] else None
+        if p and x["status"] == "DONE":
+            low_base[x["id"]] = p
+    # the highest PR of each line that can merge now: merging it merges those below it (GitHub), or it stands alone
+    for line in lines if state not in FINAL_STATES else ():
+        if line["nodes"][0] in low_base:
+            continue
+        left = list(itertools.takewhile(lambda x: x["status"] == "DONE" and green(x) and not blocked(x),
+                                        [by_id[i] for i in line["nodes"] if not settled(by_id[i])]))
+        if left and all(settled(by_id[i]) for i in line["after"]):
+            top = left[-1]
+            merges[top["id"]] = (top, f"{top['id']}: its green PR waits on your merge" + (
+                f"; it is the top of {' > '.join(x['id'] for x in left)}, one GitHub stack: it merges those below it too" if left[1:] else ""),
+                next((p["url"] for p in top["prs"] if p.get("state") == "OPEN"), None))
     for x in nodes:
-        open_pr = next((p["url"] for p in x["prs"] if p.get("state") == "OPEN"), None)
-        if not stacked(rec) and state not in FINAL_STATES and x["status"] == "DONE" and green(x) and not blocked(x):
-            merges.setdefault(x["id"], (x, f"{x['id']}: its green PR waits on your merge", open_pr))
         for w in x["waits_on"]:
             dep = next(d for d in nodes if d["id"] == w["id"])
-            if not w["met"] and ": waits for your merge of " in w["why"] and dep["status"] == "DONE" and not blocked(dep):
+            if not w["met"] and ": waits for your merge of " in w["why"] and dep["status"] == "DONE" and not blocked(dep) \
+                    and dep["id"] not in low_base:
                 url = w["why"].split(": waits for your merge of ", 1)[1]
                 merges.setdefault(w["id"], (dep, f"{x['id']} waits for your merge of {w['id']}'s PR {url}", url))
     for kind in NEED_ORDER:
@@ -3184,22 +3335,26 @@ def needs_of(rec, nodes, state):
                 elif closed and st not in NOT_STARTED:
                     need(kind, x, f"{x['id']}'s PR {closed} was closed without a merge; its worker still runs",
                          pr=closed, actions=[act("Skip", f"/tempo:campaign skip {cid} {x['id']} --stop")])
-            elif kind == "blocked-pr" and stacked(rec) and st == "DONE" \
-                    and not any(p.get("review") == "changes-requested" for p in x["prs"]):
-                continue  # its conflicts are settled when the branches are stacked
             elif kind == "blocked-pr" and blockers(x) and st == "DONE":
                 url, words = blockers(x)  # the merge need is dropped for it: say what stops the merge
                 files = n.get("conflicts") or []
                 if "conflicts" in words and files:
-                    words += (f" (only {', '.join(files)}: a rebase is enough)" if all(map(is_changelog, files))
+                    words += (f" (only {', '.join(files)}: a rebase is enough)" if all(Path(f).name == "CHANGELOG.md" for f in files)
                               else f" (in {', '.join(files)}: a rebase may not be enough; retry --rebuild redoes it)")
                 need(kind, x, f"{x['id']}'s PR {url} cannot merge: {words}", pr=url)
+            elif kind == "blocked-pr" and x["id"] in low_base and all(
+                    settled(by_id[i]) for line in lines if line["nodes"][0] == x["id"] for i in line["after"]):
+                p = low_base[x["id"]]
+                need(kind, x, f"{x['id']}'s PR {p['url']} cannot merge: its base is still {p['base']}, so a merge would not reach "
+                     f"the base branch (once the PR of {p['base']} has merged, move it: /tempo:feature --onto {x['task'] or '<task-id>'} "
+                     f"move the PR onto its new base)", pr=p["url"])
             elif kind == "merge" and x["id"] in merges:
                 # nothing to run once you merged: the supervisor reads the PRs again
                 dep, text, url = merges[x["id"]]
                 need(kind, dep, text, pr=url)
             elif kind == "blocked-by" and st == "BLOCKED-BY":
-                need(kind, x, f"{x['id']} waits on {x['blocked_by']}, which did not finish",
+                closed = closed_pr(rec["nodes"].get(x["blocked_by"]) or {"status": "?"})
+                need(kind, x, f"{x['id']} waits on {x['blocked_by']}, " + ("whose PR was closed" if closed else "which did not finish"),
                      actions=retry_skip(x["id"]))
         if kind == "cap" and state == "CAPPED":
             need(kind, None, rec.get("reason") or "cap reached",
@@ -3674,20 +3829,29 @@ def write_summary(rec):
     if picks:
         lines += ["", "## Decisions the campaign session took", ""]
         lines += [f"- {nid}: {d}" for nid, d in picks]
-    if stacked(rec):
-        lines += ["", "## Delivery", "", f"One stacked PR: run `stack {rec['id']}`. The node PRs above are its parts."]
     lines += ["", "## Merge order", ""]
     k = 0
-    for nid in order:
-        open_prs = [p for p in rec["nodes"][nid].get("prs") or [] if p.get("state") in ("OPEN", "?")]
-        if not open_prs:
-            continue
-        stack = next((e["from"] for e in incoming(plan, nid) if e["kind"] == "stack"
-                      and rec["nodes"][e["from"]]["status"] != "SKIPPED"), None)
-        for p in open_prs:
+    open_prs = {i: [p["url"] for p in rec["nodes"][i].get("prs") or [] if p.get("state") in ("OPEN", "?")] for i in order}
+    lower = lower_branches(rec)
+    for line in github_lines(rec):
+        left = [i for i in line["nodes"] if open_prs[i]]
+        first = [i for i in line["after"] if open_prs[i]]
+        low = next((p["base"] for i in left[:1] for p in rec["nodes"][i].get("prs") or [] if p.get("state") == "OPEN" and p.get("base") in lower),
+                   None) if line["after"] else None
+        after = f"after {', '.join(first)}" if first else ""
+        if low:
+            after += (", then " if after else "") + (f"while its base is still {low}, first `/tempo:feature --onto "
+                                                    f"{rec['nodes'][left[0]].get('task') or '<task-id>'} move the PR onto its new base`")
+        after = f" ({after})" if after else ""
+        if left[1:]:
             k += 1
-            note = (f" (stacked on {stack}: merge {stack} first, then retarget this PR to the base)" if stack else "")
-            lines.append(f"{k}. {nid} {p['url']}{note}")
+            lines.append(f"{k}. {left[-1]} {open_prs[left[-1]][0]}{after}: the top of {' > '.join(left)}. They are one GitHub stack: "
+                         f"it merges those below it too.")
+            lines += [f"   - {i} {u}" for i in left for u in open_prs[i]]
+        else:
+            for u in (u for i in left for u in open_prs[i]):
+                k += 1
+                lines.append(f"{k}. {left[0]} {u}{after}")
     if not k:
         lines.append("Nothing to merge: no PR is open.")
     out = Path(rec.get("plan_path") or rec_dir(rec["id"]) / "plan.json").with_name("summary.md")
@@ -3700,7 +3864,7 @@ def write_summary(rec):
     return out
 
 
-# ---------------------------------------------------------------- node branches, stacked delivery
+# ---------------------------------------------------------------- node branches
 
 def git(repo, *args, timeout=120):
     try:
@@ -3711,23 +3875,16 @@ def git(repo, *args, timeout=120):
         return subprocess.CompletedProcess(args, 127, "", str(e))
 
 
-def is_changelog(path):
-    return Path(path).name == "CHANGELOG.md"
-
-
 def read_state(d):
     return tempo_state.read(d)
 
 
 def node_branches(rec, nid):
-    """(heads, left) of a node's open PRs. heads: [{repo, branch, base, url}] for each task branch with an open PR
-    (a workspace task: each child's); left: the open PR urls whose branch the task state does not name. A PR `stack`
-    took is read from what it saved: `release` records the stacked PR on the task, which then names it no more."""
+    """[{repo, branch, base, url}] for each task branch of the node with an open PR (a workspace task: each child's)."""
     n = rec["nodes"][nid]
     open_urls = [p["url"] for p in n.get("prs") or [] if p.get("state") == "OPEN"]
     if not open_urls:
-        return [], []
-    saved = rec.get("stacked") or {}
+        return []
     folders = []
     st = read_state(n.get("task_dir")) if n.get("task_dir") else None
     if st:
@@ -3738,43 +3895,14 @@ def node_branches(rec, nid):
                 cs = read_state(child["folder"])
                 if cs:
                     folders.append((Path(child["folder"]), cs))
-    heads = [saved[u] for u in open_urls if u in saved]
+    heads = []
     for d, s in folders:
         main = next((e for e in s.get("prs") or [] if e.get("main")), None)
         url = s.get("pr") or (main or {}).get("url")
-        if url in open_urls and url not in saved and s.get("task_branch"):
-            heads.append({"dir": str(d), "repo": str((main or {}).get("checkout") or d.parent.parent), "branch": s["task_branch"],
+        if url in open_urls and s.get("task_branch"):
+            heads.append({"repo": str((main or {}).get("checkout") or d.parent.parent), "branch": s["task_branch"],
                           "base": (main or {}).get("base") or s.get("pr_base") or s.get("base_branch"), "url": url})
-    return heads, [u for u in open_urls if u not in {h["url"] for h in heads}]
-
-
-def node_branch_map(rec):
-    """{task branch: (node, the branch it was built on)} of every node whose task state says, delivered or not."""
-    out = {}
-    for nid, n in rec["nodes"].items():
-        st = read_state(n["task_dir"]) if n.get("task_dir") else None
-        if not st:
-            continue
-        for s in [st] + [read_state(c["folder"]) for c in (st.get("children") or {}).values()
-                         if isinstance(c, dict) and c.get("folder") and not tempo_state.archived(c["folder"])]:
-            if s and s.get("task_branch"):
-                main = next((e for e in s.get("prs") or [] if e.get("main")), None)
-                out[s["task_branch"]] = (nid, (main or {}).get("base") or s.get("pr_base") or s.get("base_branch"))
-    return out
-
-
-def root_base(rec, h, owners, included):
-    """(base, None): the first branch under head h that no node owns. (None, node): h is built on that node's branch,
-    which is neither in the stack nor merged."""
-    base, seen = h["base"], set()
-    while base in owners and base not in seen:
-        seen.add(base)
-        nid, below = owners[base]
-        prs = rec["nodes"][nid].get("prs") or []
-        if nid not in included and not (prs and all(p.get("state") == "MERGED" for p in prs)):
-            return None, nid
-        base = below
-    return base, None
+    return heads
 
 
 def head_ref(repo, branch):
@@ -3793,209 +3921,6 @@ def conflict_files(repo, base, branch):
         return []
     r = git(repo, "merge-tree", "--write-tree", "--name-only", "--no-messages", f"origin/{base}", head)
     return r.stdout.split()[1:] if r.returncode == 1 else []
-
-
-def union_resolve(wt, path):
-    """Keep both sides' lines of a conflicted file. False when a side deleted it (or git cannot)."""
-    blobs = []
-    for stage in (2, 1, 3):  # ours, base, theirs
-        r = git(wt, "show", f":{stage}:{path}")
-        if r.returncode != 0:
-            if stage != 1:
-                return False
-        blobs.append(r.stdout if r.returncode == 0 else "")
-    tmp = [Path(wt) / f"{path}.tempo-{i}" for i in range(3)]
-    try:
-        for f, text in zip(tmp, blobs):
-            f.write_text(text, encoding="utf-8")
-        r = git(wt, "merge-file", "-p", "--union", *map(str, tmp))
-        if r.returncode < 0 or r.returncode >= 127:
-            return False
-        (Path(wt) / path).write_text(r.stdout, encoding="utf-8")
-    finally:
-        for f in tmp:
-            f.unlink(missing_ok=True)
-    return git(wt, "add", "--", path).returncode == 0
-
-
-def merge_one(wt, ref, msg):
-    """Merge ref into the stack worktree. [] when it is in, else the files left in conflict."""
-    r = git(wt, "merge", "--no-ff", "-m", msg, ref)
-    if r.returncode == 0:
-        return []
-    files = git(wt, "diff", "--name-only", "--diff-filter=U").stdout.split()
-    if not files:
-        raise Refused(f"git merge of {ref} failed: {last_line(r)}")
-    left = [f for f in files if not (is_changelog(f) and union_resolve(wt, f))]
-    if not left and git(wt, "commit", "--no-edit").returncode != 0:
-        raise Refused(f"could not commit the merge of {ref} in {wt}")
-    return left
-
-
-def closes(node):
-    for word in (node.get("ticket"), node.get("key")):
-        m = re.fullmatch(r"(?:gh-|#)(\d+)", str(word or ""))
-        if m:
-            return f"Closes #{m.group(1)}"
-    return ""
-
-
-def cmd_stack(a):
-    rec = must_load(a.id)
-    if rec["state"] not in ("DONE", "PARTIAL"):
-        raise Refused(f"{a.id} is {rec['state']}; stack once it is DONE or PARTIAL")
-    repos, left, included = {}, [], set()
-    owners = node_branch_map(rec)
-    for nid in topo(rec["plan"]) or node_ids(rec["plan"]):
-        if rec["nodes"][nid]["status"] != "DONE" and not left_parked(rec["nodes"][nid]):
-            continue
-        heads, other = node_branches(rec, nid)
-        left += [(nid, u) for u in other]
-        for h in heads:
-            root, under = root_base(rec, h, owners, included)
-            if under:
-                print(f"WARN: {nid}: {h['url']} is left out: it is built on {under}, which is not delivered")
-                continue
-            included.add(nid)
-            repos.setdefault(h["repo"], []).append({**h, "node": nid, "root": root})
-    for nid, url in left:
-        print(f"WARN: {nid}: {url} stays its own PR: its task state names no branch for it")
-    if not repos:
-        print("STACK: no open node PR to combine")
-        return 0
-    branch = a.branch or f"feat/campaign-{a.id}"
-    for repo, heads in repos.items():
-        bases = sorted({h["root"] for h in heads})
-        if len(bases) != 1:
-            raise Refused(f"{repo}: the node PRs target {', '.join(bases)}; one stacked PR has one base")
-        base = bases[0]
-        wt = rec_dir(a.id) / "stack" / Path(repo).name
-        r = git(repo, "fetch", "--quiet", "origin")
-        if r.returncode != 0:
-            raise Refused(f"{repo}: git fetch failed: {last_line(r)}")
-        if not (wt / ".git").exists():
-            git(repo, "worktree", "prune")
-            have = git(repo, "rev-parse", "--verify", "--quiet", f"refs/heads/{branch}").returncode == 0
-            r = git(repo, "worktree", "add", str(wt), *([branch] if have else
-                                                         ["-b", branch, "--no-track", f"origin/{base}"]))
-            if r.returncode != 0:
-                raise Refused(f"{repo}: git worktree add failed: {last_line(r)}")
-        if git(wt, "rev-parse", "--verify", "--quiet", "MERGE_HEAD").returncode == 0 \
-                or git(wt, "status", "--porcelain", "--untracked-files=no").stdout.strip():
-            raise Refused(f"{wt} has uncommitted work (a conflict not committed yet?); commit it, then stack again")
-        for h in heads:
-            ref = head_ref(repo, h["branch"])
-            if not ref:
-                raise Refused(f"{h['node']}: branch {h['branch']} is not in {repo}")
-            if git(wt, "merge-base", "--is-ancestor", ref, "HEAD").returncode == 0:
-                continue
-            bad = merge_one(wt, ref, f"campaign {a.id}: {h['node']} ({h['url']})")
-            if bad:
-                print(f"CONFLICT: {h['node']} {' '.join(bad)}")
-                print(f"WORKTREE: {wt}")
-                return 1
-        done = {h["url"]: {**h, "into": branch} for h in heads}
-        update(a.id, lambda r: r.setdefault("stacked", {}).update(done))
-        body = wt.with_name(f"{wt.name}.pr.md")
-        lines = [f"Campaign {a.id}: {rec.get('title') or ''}".rstrip(), ""]
-        for h in heads:
-            p = plan_node(rec, h["node"])
-            # with several repos an issue number names a different issue in each: nothing is closed by number there
-            lines += [f"## {h['node']}: {p.get('title') or ''}".rstrip(), "", f"From {h['url']}.",
-                      closes(p) if len(repos) == 1 else f"Ticket: {p.get('ticket') or p.get('key')}", ""]
-        body.write_text("\n".join(lines), encoding="utf-8")
-        print(f"STACKED: {len(heads)} nodes {branch} base {base} worktree {wt}")
-        print(f"BODY: {body}")
-    return 0
-
-
-def not_delivered(rec, nid, heads, left, parked):
-    """Why the node's PRs must stay open and its worker alive, else None: all their commits are in the stack branch."""
-    if left:
-        return f"{', '.join(left)} is not in the stacked branch"
-    for h in heads:
-        branch = ((rec.get("stacked") or {}).get(h["url"]) or {}).get("into")
-        if not branch:
-            return f"{h['url']} is not stacked yet: run stack {rec['id']}"
-        if git(h["repo"], "fetch", "--quiet", "origin").returncode != 0:
-            return f"{h['repo']}: git fetch failed"
-        ref = head_ref(h["repo"], h["branch"])
-        if not ref or git(h["repo"], "merge-base", "--is-ancestor", ref, f"refs/heads/{branch}").returncode != 0:
-            return f"{h['branch']} has commits {branch} lacks: run stack {rec['id']} again, then push"
-    if parked:
-        j = fleet_one(plan_node(rec, nid)["key"])
-        if j is None or j.get("status") not in ("WAITING", "CI-WAIT", "DONE"):
-            return "its worker runs again, or could not be read: try once it is parked"
-        if any(p.get("review") == "changes-requested" for p in j.get("pr_status") or []):
-            return "a changes request stands on its PR"
-    return None
-
-
-def end_task(d, pr=None):
-    """A delivered node's task ends DONE (not ABORTED, as a bare fleet stop would leave it), so /tempo:cleanup
-    finishes it once the stacked PR merged. pr: that PR, recorded as the task's main one, so its merge is what
-    applies the task's staged docs."""
-    st = read_state(d) or {}
-    for args in (["wait", d, "--clear"], ["set", d, *(["--pr", pr] if pr else []), "--stage", "DONE"]):
-        try:
-            r = subprocess.run([sys.executable, str(HERE / "tempo_state.py"), "--no-import", *args], stdin=subprocess.DEVNULL,
-                               capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=120)
-        except (OSError, subprocess.TimeoutExpired) as e:
-            return str(e)
-        if r.returncode != 0:
-            if args[0] == "set" and st.get("waiting"):  # refused (an open follow-up): an older version's wait stands again
-                subprocess.run([sys.executable, str(HERE / "tempo_state.py"), "--no-import", "wait", d, st["waiting"]],
-                               stdin=subprocess.DEVNULL, capture_output=True, timeout=120)
-            return last_line(r)
-    return None
-
-
-def same_repo(url, prs):
-    """The stacked PR of url's repository, else None."""
-    return next((p for p in prs if p.rsplit("/pull/", 1)[0] == url.rsplit("/pull/", 1)[0]), None)
-
-
-def cmd_release(a):
-    rec = must_load(a.id)
-    if rec["state"] not in ("DONE", "PARTIAL"):
-        raise Refused(f"{a.id} is {rec['state']}; release once it is DONE or PARTIAL")
-    bad = 0
-    for nid in topo(rec["plan"]) or node_ids(rec["plan"]):
-        n = rec["nodes"][nid]
-        parked = left_parked(n)
-        if n.get("reason") == "delivered in the stacked PR":  # released before
-            for p in n.get("prs") or []:
-                if p.get("state") == "OPEN" and p.get("url") in (rec.get("stacked") or {}):
-                    print(f"CLOSE: {p['url']}")
-            continue
-        if not parked and n["status"] != "DONE":
-            continue
-        heads, left = node_branches(rec, nid)
-        if not heads and not left:
-            continue
-        why = not_delivered(rec, nid, heads, left, parked)
-        if not why and not all(same_repo(h["url"], a.pr) for h in heads):
-            why = "no --pr names the stacked PR of its repo"
-        if not why:  # a DONE node too: its task's main PR must be the one that merges, or cleanup drops its staged docs
-            ends = [(h["dir"], same_repo(h["url"], a.pr)) for h in heads]
-            if n.get("task_dir") and n["task_dir"] not in [d for d, _ in ends]:
-                ends.append((n["task_dir"], None))  # a workspace parent, after its children
-            why = next(filter(None, (end_task(d, pr) for d, pr in ends)), None)
-            if not why and parked:
-                end, text = stop_own(n, plan_node(rec, nid)["key"], "delivered in the stacked PR")
-                why = None if end else text
-                if end:
-                    print(text)  # it names what the stop left open
-            if not why and parked:
-                update(a.id, lambda r: r["nodes"][nid].update(status="DONE", reason="delivered in the stacked PR",
-                                                              wait_kind=None, ended_at=now()))
-        if why:
-            bad = 1
-            print(f"WARN: {nid}: its PR stays open: {why}")
-            continue
-        for h in heads:
-            print(f"CLOSE: {h['url']}")
-    return bad
 
 
 # ---------------------------------------------------------------- commands
@@ -4698,7 +4623,7 @@ def plan_diff(old, new):
             lines.append(f"+ edge {k[0]} > {k[1]} ({e['kind']})")
             cnt["+"] += 1
             edge_to.add(k[1])
-        elif oe[k]["kind"] != e["kind"]:
+        elif kind_of(oe[k]) != kind_of(e):
             lines.append(f"~ edge {k[0]} > {k[1]} {oe[k]['kind']}>{e['kind']}")
             cnt["~"] += 1
             edge_to.add(k[1])
@@ -4896,12 +4821,6 @@ def main(argv=None):
     rt.add_argument("node")
     rt.add_argument("--now", action="store_true")
     rt.add_argument("--rebuild", action="store_true")
-    sg = sp.add_parser("stack")
-    sg.add_argument("id")
-    sg.add_argument("--branch")
-    rl = sp.add_parser("release")
-    rl.add_argument("id")
-    rl.add_argument("--pr", action="append", required=True, help="the stacked PR's URL, one per repo")
     sk = sp.add_parser("skip")
     sk.add_argument("id")
     sk.add_argument("node")
@@ -4945,7 +4864,7 @@ def main(argv=None):
         return supervise(a.id)
     cmds = {"check": cmd_check, "start": cmd_start, "status": cmd_status, "pause": cmd_pause, "resume": cmd_resume,
             "answer": cmd_answer, "stop": cmd_stop, "retry": cmd_retry, "skip": cmd_skip, "replan": cmd_replan,
-            "repair": cmd_repair, "claim": cmd_claim, "unclaim": cmd_unclaim, "stack": cmd_stack, "release": cmd_release}
+            "repair": cmd_repair, "claim": cmd_claim, "unclaim": cmd_unclaim}
     try:
         return cmds[a.cmd](a)
     except Refused as e:

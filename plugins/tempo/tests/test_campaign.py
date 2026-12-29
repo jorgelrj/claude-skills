@@ -14,7 +14,6 @@ import io
 import json
 import os
 import re
-import shlex
 import shutil
 import signal
 import subprocess
@@ -392,7 +391,13 @@ class Check(Base):
                           edge("D", "C", "after-merge", "description", "C's description: needs D deployed")])
         got, lines = self.check(plan)
         self.assertTrue(got)
-        self.assertIn("WARN: inferred edge D > C (after-merge): C's description: needs D deployed", lines)
+        self.assertIn("EDGE: B > C (stack): C starts 5.2 h later, the plan takes 0.8 h longer: Jira: C is blocked by B", lines)
+        self.assertIn("EDGE: D > C (after-merge): C starts 0 h later, the plan takes 0 h longer, plus the time until you merge "
+                      "D's PR (inferred): C's description: needs D deployed", lines)
+        self.assertIn("COST: 1 code (needs the code): 0.8 h of ~6.8 h", lines)
+        self.assertIn("COST: 1 merged (needs the merge): 0 h of ~6.8 h, plus the time until you merge", lines)
+        self.assertIn("WARN: edge A > B (after-pr) only orders: B waits, and starts without A's code. Drop it, or make it `code` or "
+                      "`merged`", lines)
         ok = [x for x in lines if x.startswith("CHECK:")][0]
         self.assertEqual(ok, "CHECK: OK 4 nodes, 3 edges, 3 waves, critical path A > B > C (~6.8 h)")
         md = (self.repo / ".tempo" / "campaigns" / "camp-1" / "plan.md")
@@ -469,9 +474,15 @@ class Check(Base):
         text = "\n".join(lines)
         self.assertIn("edge A > A: a node cannot wait on itself", text)
         self.assertIn("edge A > B: duplicate edge", text)
-        self.assertIn("C has 2 stack edges (A, B); at most one", text)
+        self.assertNotIn("edge B > C", text)  # a node may need the code of several
         self.assertIn("edge P > B: a stack edge cannot start at a plan node", text)
         self.assertIn("duplicate node key A", text)
+
+    def test_an_edge_for_order_or_a_shared_file_is_pointed_out(self):
+        why = ("order only", "both edit the same file", "B calls the export service A adds")
+        _, lines = self.check(self.plan([node(x) for x in "ABCD"], [
+            edge("A", x, "code", reason=r) for x, r in zip("BCD", why)]))
+        self.assertEqual([x.split()[2:5:2] for x in lines if "looks like order or a shared file" in x], [["A", "B"], ["A", "C"]])
 
     def test_an_edge_end_or_node_id_that_is_no_string_is_an_error_not_a_crash(self):
         p = self.plan([node("A"), node("B")], [{"from": ["A"], "to": "B", "kind": "after-pr", "source": "explicit",
@@ -555,8 +566,8 @@ class Edges(Base):
     def pr(self, state, ci, n=12):
         return {"url": f"https://github.com/o/r/pull/{n}", "state": state, "ci": ci}
 
-    def test_after_pr_and_stack(self):
-        for kind in ("after-pr", "stack"):
+    def test_code_and_the_old_after_pr_and_stack(self):
+        for kind in ("code", "after-pr", "stack"):
             self.assertEqual(self.met(kind, status="DONE", prs_at=1.0), (True, ""))
             self.assertEqual(self.met(kind, status="DONE", prs=[self.pr("OPEN", "pending")]), (True, ""))  # its task judged it
             self.assertEqual(self.met(kind, status="CI-WAIT", prs=[self.pr("MERGED", "-")]), (True, ""))
@@ -596,9 +607,99 @@ class Edges(Base):
         self.assertEqual(argv[argv.index("--stack-on") + 1], "A")
         self.assertNotIn("note: this comes after A", argv[-1])
 
+    def test_a_node_that_needs_the_code_of_several_names_them_all(self):
+        """The merged one too: the open one's branch may lack it, and the script that picks the base decides."""
+        self.campaign(self.plan([node(x) for x in "ABMOC"], [edge("A", "C", "code"), edge("B", "C", "code"),
+                                                            edge("M", "C", "merged"), edge("O", "C")]))
+        r = self.rec()
+        for n, k in enumerate("ABMO"):
+            r["nodes"][k].update(status="DONE", prs=[self.pr("MERGED" if k in "BM" else "OPEN", "green", n)], prs_at=1.0)
+        argv = tc.start_argv(r, "C")
+        self.assertEqual([argv[i + 1] for i, x in enumerate(argv) if x == "--stack-on"], ["A", "B", "M"])
+        self.assertIn("this comes after O", argv[-1])
+        self.assertNotIn("this comes after A", argv[-1])
+
+    def test_a_chain_of_five_starts_each_within_five_minutes_of_the_one_below(self):
+        ids = "ABCDE"
+        self.campaign(self.plan([node(x) for x in ids], [edge(a, b, "code") for a, b in zip(ids, ids[1:])]))
+        self.tick()
+        for n, (low, up) in enumerate(zip(ids, ids[1:]), 1):
+            self.assertEqual(self.started()[-1], low)
+            d = self.repo / ".tempo" / low
+            state_seed.seed_task(d.parent, low, {"status": "DONE", "stage": "DONE", "linked": n > 1})
+            self.fleet_set(low, status="DONE", task_dir=str(d), pr_status=[{"url": f"https://github.com/o/r/pull/{n}", "state": "OPEN", "ci": "green"}])
+            ended = self.clock
+            while up not in self.started():
+                self.at(self.clock + self.rec()["settings"]["poll_seconds"])
+                self.tick()
+                self.assertLessEqual(self.clock - ended, 300)
+            self.assertEqual(self.calls("start")[-1][self.calls("start")[-1].index("--stack-on") + 1], low)
+        self.assertEqual(self.needs(), [("merge", "D")])  # one merge for the stack, on the highest that is ready
+        self.assertIn("1. D https://github.com/o/r/pull/4: the top of A > B > C > D.", tc.write_summary(self.rec()).read_text())
+
+    def needs(self):
+        return [(x["kind"], x["node"]) for x in tc.status_body()["campaigns"][0]["needs_you"]]
+
+    def low(self, prs, edges):
+        """A campaign whose nodes ended with these PRs: {node: (state, base)}, each on its branch feat/<node>."""
+        self.campaign(self.plan([node(x) for x in "ABC"], edges))
+        r = self.rec()
+        for n, (k, (state, base)) in enumerate(prs.items(), 1):
+            r["nodes"][k].update(status="DONE", prs_at=1.0, branch=f"feat/{k}", task=k, prs=[{**self.pr(state, "green", n), "base": base}])
+        tc._save(r)
+        return r
+
+    def test_an_unlinked_pr_on_a_merged_branch_is_to_be_moved_not_merged(self):
+        edges = [edge("A", "B", "code"), edge("B", "C", "merged")]
+        r = self.low({"A": ("OPEN", "main"), "B": ("OPEN", "feat/A")}, edges)
+        self.assertEqual(self.needs(), [("merge", "A")])
+        self.assertIn("(after A, then while its base is still feat/A, first `/tempo:feature --onto B ", tc.write_summary(r).read_text())
+        r["nodes"]["A"]["prs"][0]["state"] = "MERGED"
+        tc._save(r)
+        self.assertEqual(self.needs(), [("blocked-pr", "B")])
+        self.assertIn("its base is still feat/A", tc.status_body()["campaigns"][0]["needs_you"][0]["text"])
+        r["nodes"]["B"]["prs"][0]["base"] = "main"
+        tc._save(r)
+        self.assertEqual(self.needs(), [("merge", "B")])
+
+    def test_a_pr_merged_into_the_branch_below_is_not_in_the_base(self):
+        r = self.low({"A": ("OPEN", "main"), "B": ("MERGED", "feat/A")}, [edge("A", "B", "code"), edge("B", "C", "code")])
+        self.assertIn("--stack-on", tc.start_argv(r, "C"))
+        merged = {"from": "B", "to": "C", "kind": "merged"}
+        self.assertEqual(tc.edge_met(r, merged), (False, "merged B: its PR was merged into feat/A, which has not merged"))
+        r["nodes"]["A"]["prs"][0]["state"] = "MERGED"
+        self.assertNotIn("--stack-on", tc.start_argv(r, "C"))
+        self.assertEqual(tc.edge_met(r, merged), (True, ""))
+
+    def test_a_pr_closed_below_blocks_what_has_not_started_until_it_opens_again(self):
+        self.campaign(self.plan([node(x) for x in "ABC"], [edge("A", "B", "code"), edge("B", "C", "code")]))
+        self.tick()
+        u = "https://github.com/o/r/pull/1"
+        self.fleet_set("A", status="DONE", pr_status=[{"url": u, "state": "CLOSED", "ci": "-"}])
+        for _ in range(2):
+            self.at(self.clock + 121)
+            self.tick()
+        r = self.rec()
+        self.assertEqual([self.st(x) for x in "ABC"], ["DONE", "BLOCKED-BY", "BLOCKED-BY"])
+        self.assertEqual((r["nodes"]["B"]["reason"], r["state"]), (f"A: its PR {u} was closed without a merge", "RUNNING"))
+        self.fleet_set("A", pr_status=[{"url": u, "state": "OPEN", "ci": "green"}])
+        for _ in range(2):
+            self.at(self.clock + 121)
+            self.tick()
+        self.assertEqual((self.st("B") in ("STARTING", "RUNNING"), self.st("C")), (True, "PENDING"))
+
+    def test_lines_of_prs(self):
+        def lines(edges, linked=True):
+            p = self.plan([node(x) for x in "ABCDE"], [edge(a, b, "code") for a, b in edges])
+            return [("".join(x["nodes"]), "".join(x["after"])) for x in tc.pr_lines_of(p, linked)]
+        self.assertEqual(lines(["AB", "BC", "AC"]), [("ABC", ""), ("D", ""), ("E", "")])  # C needs both: one line
+        self.assertEqual(lines(["AC", "BC", "CD"]), [("A", ""), ("B", ""), ("C", "AB"), ("D", "C"), ("E", "")])
+        self.assertEqual(lines(["AB", "AC"]), [("AB", ""), ("C", "A"), ("D", ""), ("E", "")])  # a stack has no branches
+        self.assertEqual(lines(["AB"], False)[:2], [("A", ""), ("B", "A")])
+
     def test_a_closed_pr_meets_no_edge(self):
         u = "https://github.com/o/r/pull/12"
-        for kind in tc.EDGE_KINDS:
+        for kind in (*tc.EDGE_KINDS, *tc.OLD_KINDS):
             self.assertEqual(self.met(kind, status="DONE", prs=[self.pr("CLOSED", "-")]),
                              (False, f"{kind} A: PR {u} closed"))
 
@@ -613,7 +714,7 @@ class Edges(Base):
         self.assertFalse(self.met("after-merge", status="DONE", prs=[], prs_at=None)[0])
 
     def test_a_failed_dependency_meets_no_edge_whatever_its_last_prs(self):
-        for kind in tc.EDGE_KINDS:
+        for kind in (*tc.EDGE_KINDS, *tc.OLD_KINDS):
             for st in ("FAILED", "ABORTED"):
                 ok, why = self.met(kind, status=st, prs=[self.pr("OPEN", "green")], prs_at=1.0)
                 self.assertFalse(ok)
@@ -645,7 +746,7 @@ class Edges(Base):
         self.assertTrue(self.met("after-merge", status="DONE", prs=prs)[0])
 
     def test_a_plan_dependency_is_met_at_done_and_a_skipped_one_always(self):
-        for kind in tc.EDGE_KINDS:
+        for kind in (*tc.EDGE_KINDS, *tc.OLD_KINDS):
             self.assertEqual(self.met(kind, "plan", status="DONE"), (True, ""))
             self.assertFalse(self.met(kind, "plan", status="RUNNING")[0])
             self.assertEqual(self.met(kind, status="SKIPPED"), (True, ""))
@@ -4003,7 +4104,7 @@ class Poll(Base):
         self.tick()
         self.fleet_set("A", status="DONE", pr_status=[{"url": self.URL, "state": "CLOSED", "ci": "-"}])
         self.tick()
-        self.assertEqual((self.st("A"), self.st("B")), ("DONE", "PENDING"))
+        self.assertEqual((self.st("A"), self.st("B")), ("DONE", "BLOCKED-BY"))
         n = self.reads()
         self.at(self.clock + 10)
         self.tick()
@@ -4229,7 +4330,8 @@ class Watcher(Base):
         self.fleet_set("A", pr_status=[{"url": u, "state": "CLOSED", "ci": "green"}])  # A stays DONE
         self.at(self.clock + 300)
         self.tick()
-        self.assertEqual(self.step(mem), [f"NEEDS YOU: camp-1 closed-pr: A {u}"])
+        self.assertEqual(self.step(mem), [f"NODE: camp-1/B BLOCKED-BY B A: its PR {u} was closed without a merge",
+                                          f"NEEDS YOU: camp-1 closed-pr: A {u}"])
         self.assertEqual(self.step(mem), [])
 
     def test_a_campaign_that_ended_before_the_watcher_is_not_reported(self):
@@ -4268,18 +4370,23 @@ class Watcher(Base):
 
 
 class Summary(Base):
-    def test_merge_order_marks_stacked_chains(self):
+    def test_merge_order_names_the_top_of_a_stack(self):
         self.campaign(self.plan([node("A"), node("B"), node("C")], [edge("A", "B", "stack")]))
         r = self.rec()
         for k, n in (("A", 1), ("B", 2)):
             pr = {"url": f"https://github.com/o/r/pull/{n}", "state": "OPEN", "ci": "green"}
             r["nodes"][k].update(status="DONE", prs=[pr])
         r["nodes"]["C"].update(status="SKIPPED", reason="skipped by you")
+        one_by_one = "1. A https://github.com/o/r/pull/1\n2. B https://github.com/o/r/pull/2 (after A)"
+        self.assertIn(one_by_one, tc.write_summary(r).read_text())  # GitHub did not link them: the top would merge into A's branch
+        r["nodes"]["B"]["linked"] = True
         text = tc.write_summary(r).read_text()
         self.assertIn("- C SKIPPED Title C: skipped by you", text)
-        self.assertIn("1. A https://github.com/o/r/pull/1\n", text)
-        self.assertIn("2. B https://github.com/o/r/pull/2 (stacked on A: merge A first, then retarget this PR to "
-                      "the base)", text)
+        self.assertIn("1. B https://github.com/o/r/pull/2: the top of A > B.", text)
+        self.assertIn("   - A https://github.com/o/r/pull/1\n   - B https://github.com/o/r/pull/2", text)
+        r["settings"]["delivery"] = "per-node"
+        text = tc.write_summary(r).read_text()
+        self.assertIn(one_by_one, text)
 
 
 class EndToEnd(Base):
@@ -4354,63 +4461,8 @@ class WorkspaceNodePrs(Base):
         self.assertEqual(tc.node_line(x), f"  A  CI-WAIT  w2  wave 0  A  $-  {self.B2}  ci green")
 
 
-class Stacked(Base):
-    """#240: one stacked PR by default."""
-
-    def origin(self, branches):
-        """self.repo with an origin holding main and one branch per {name: {file: text}}, each off main."""
-        def g(*a):
-            return subprocess.run(["git", "-C", str(self.repo), "-c", "user.name=t", "-c", "user.email=t@t", *a],
-                                  check=True, capture_output=True, text=True).stdout
-        bare = self.tmp / "origin.git"
-        subprocess.run(["git", "init", "-q", "--bare", str(bare)], check=True)
-        g("config", "user.name", "t")
-        g("config", "user.email", "t@t")
-        g("checkout", "-q", "-b", "main")
-        (self.repo / "CHANGELOG.md").write_text("## Unreleased\n\n- old\n")
-        (self.repo / "code.py").write_text("x = 0\n")
-        g("add", "CHANGELOG.md", "code.py")
-        g("commit", "-q", "-m", "base")
-        g("remote", "add", "origin", str(bare))
-        g("push", "-q", "origin", "main")
-        for name, files in branches.items():
-            g("checkout", "-q", "-b", name, "main")
-            for f, text in files.items():
-                (self.repo / f).write_text(text)
-            g("commit", "-q", "-am", name)
-            g("push", "-q", "origin", name)
-        g("checkout", "-q", "main")
-        return g
-
-    def park(self, key, n, merge=None):
-        """The worker of `key` parked on its own green PR's merge, its task state on branch feat/<key>."""
-        url = f"https://github.com/o/r/pull/{n}"
-        d = self.repo / ".tempo" / key
-        d.mkdir(parents=True, exist_ok=True)
-        self.fleet_set(key, task_dir=str(d))
-        state_seed.seed_task(d.parent, d.name, {"task_branch": f"feat/{key}", "base_branch": "main", "pr": url,
-                                                  "prs": []})
-        self.wait_as(key, "merge")
-        pr = {"url": url, "state": "OPEN", "ci": "green", **({"merge": merge} if merge else {})}
-        self.fleet_set(key, pr_status=[pr])
-
-    def two_parked(self, a, b, **settings):
-        """A campaign that TEMPO 0.54.0 ended while its workers waited on the merge of their green PRs."""
-        self.origin({"feat/A": a, "feat/B": b})
-        self.campaign(self.plan([node("A", ticket="gh-1"), node("B", ticket="gh-2")]), **settings)
-        self.tick()
-        self.park("A", 1)
-        self.park("B", 2)
-        self.tick()
-        self.at(self.clock + 121)
-        self.tick()
-        for r in list(self.calls("resume")):  # this version resumes them; that one did not
-            self.wait_as(r[1], "merge")
-        tc.update("camp-1", lambda r: (r.update(state="DONE", ended=self.clock), [n.update(
-            status="WAITING", wait_kind="merge", queued_resume=None) for n in r["nodes"].values()]) and None)
-
-    LOG_A = {"CHANGELOG.md": "## Unreleased\n\n- A\n- old\n"}
-    LOG_B = {"CHANGELOG.md": "## Unreleased\n\n- B\n- old\n"}
+class Ending(Base):
+    """What the end of a campaign and an answer leave."""
 
     def test_green_done_nodes_finish_the_campaign_and_ask_for_no_merge(self):
         self.campaign(self.plan([node("A")]))
@@ -4428,39 +4480,6 @@ class Stacked(Base):
         self.run_main("answer", "camp-1", "A", "--by", "session", "--", "(a) keep it")
         self.assertEqual(self.calls("answer")[0][-1], tc.SESSION_PICK + "(a) keep it")
         self.assertIn("- A: (a) keep it", tc.write_summary(self.rec()).read_text())
-
-    def test_release_stops_the_parked_workers(self):
-        self.two_parked(self.LOG_A, self.LOG_B)
-        self.assertIn("not stacked yet", self.run_main("release", "camp-1", "--pr", "https://github.com/o/r/pull/9", code=1))
-        self.assertEqual(self.calls("stop"), [])
-        self.run_main("stack", "camp-1")
-        with mock.patch.object(tc, "end_task", lambda d, pr: None):
-            out = self.run_main("release", "camp-1", "--pr", "https://github.com/o/r/pull/9")
-        self.assertIn("CLOSE: https://github.com/o/r/pull/1", out)
-        self.assertEqual([c[1] for c in self.calls("stop")], ["A", "B"])
-        self.assertEqual(self.st("A"), "DONE")
-        self.assertIn("CLOSE: https://github.com/o/r/pull/2", self.run_main("release", "camp-1", "--pr", "https://github.com/o/r/pull/9"))
-
-    def test_release_keeps_a_pr_that_gained_commits_after_the_stack(self):
-        self.two_parked(self.LOG_A, self.LOG_B)
-        self.run_main("stack", "camp-1")
-        for args in (["checkout", "-q", "feat/B"], ["commit", "-q", "--allow-empty", "-m", "late"],
-                     ["push", "-q", "origin", "feat/B"]):
-            subprocess.run(["git", "-C", str(self.repo), *args], check=True)
-        with mock.patch.object(tc, "end_task", lambda d, pr: None):
-            out = self.run_main("release", "camp-1", "--pr", "https://github.com/o/r/pull/9", code=1)
-        self.assertIn("B: its PR stays open: feat/B has commits", out)
-        self.assertNotIn("CLOSE: https://github.com/o/r/pull/2", out)
-        self.assertEqual([c[1] for c in self.calls("stop")], ["A"])
-
-    def test_a_node_built_on_one_that_is_not_delivered_is_left_out(self):
-        self.two_parked(self.LOG_A, self.LOG_B)
-        d = self.repo / ".tempo" / "B"
-        state_seed.seed_task(d.parent, "B", {**tempo_state.read(d), "base_branch": "feat/A"})
-        tc.update("camp-1", lambda r: r["nodes"]["A"].update(status="SKIPPED"))
-        out = self.run_main("stack", "camp-1")
-        self.assertIn("B: https://github.com/o/r/pull/2 is left out: it is built on A", out)
-        self.assertNotIn("STACKED:", out)
 
 
 class Guard(Base):
@@ -4570,18 +4589,6 @@ class ResumeStopped(Base):
         self.campaign(self.plan([node("A")], cid="camp-2"))
         self.refused_unchanged("A (camp-2)")
 
-    def test_release_says_what_the_stop_of_a_parked_worker_left_open(self):
-        self.running("A")
-        tc.update("camp-1", lambda r: r.update(state="DONE"))
-        u, line = "https://github.com/o/r/pull/", "STOP: A ABORTED; could not end the session, it may still run"
-        head = {"dir": "/nowhere/.tempo/A", "branch": "feat/A", "base": "main", "url": u + "1"}
-        with mock.patch.multiple(tc, left_parked=lambda *a: True, node_branches=lambda *a: ([head], []),
-                                 not_delivered=lambda *a: None, end_task=lambda *a: None,
-                                 stop_own=lambda *a: (("ABORTED", "x"), line)):
-            out = self.run_main("release", "camp-1", "--pr", u + "9")
-        self.assertEqual(out.splitlines(), [line, f"CLOSE: {u}1"])
-        self.assertEqual(self.st("A"), "DONE")
-
     def test_nodes_that_ended_without_the_stop_stay_ended(self):
         self.cap = 5
         self.running("ABCD", retries=0)
@@ -4618,17 +4625,6 @@ class NotUtf8(Base):
 
 class NoImport(unittest.TestCase):
     """A campaign's own calls start no import: its command already did, and an import deletes old files."""
-
-    def test_its_state_commands(self):
-        for code in (0, 1):  # 1: the DONE is refused, so the wait is set again
-            with self.subTest(code=code), mock.patch.object(tc, "read_state", return_value={"waiting": "w.md"}), \
-                    mock.patch.object(tc.subprocess, "run",
-                                      side_effect=lambda cmd, **kw: subprocess.CompletedProcess(
-                                          cmd, code if "set" in cmd else 0, "", "")) as run:
-                tc.end_task("/nowhere/.tempo/T-001")
-                calls = [c.args[0][2:4] for c in run.call_args_list]
-                self.assertEqual(calls, [["--no-import", "wait"], ["--no-import", "set"]]
-                                 + ([["--no-import", "wait"]] if code else []))
 
     def test_its_fleet_commands(self):
         with mock.patch.object(tc.subprocess, "run", return_value=subprocess.CompletedProcess([], 0, "", "")) as run:

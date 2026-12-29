@@ -815,23 +815,6 @@ class Queue(Base):
 
 
 class Kinds(Base):
-    def test_a_merge_wait_a_stacked_campaign_covers_sends_nothing(self):
-        rec = {"state": "RUNNING", "settings": {"delivery": "stack"}, "plan": {},
-               "nodes": {"K": {"task_dir": str(self.repo / ".tempo" / "T-QA")}}}
-        state_seed.seed_record("campaign", "c", rec, cache=self.cache)
-        d = self.task("T-QA", f="pr.md", text="# PR\n", fleet="K", wait=False)
-        self.st(d, "set", "--stage", "SHIP")
-        self.st(d, "set", "--pr", "https://github.com/o/r/pull/1", "--stage", "CI-WAIT")
-        self.st(d, "wait", "pr.md", now=NOW0)
-        self.at(NOW0)
-        self.assertIn("alert: a campaign's stacked delivery covers this merge wait", self.alert(d))
-        self.tick(at(300))
-        self.assertEqual(self.reqs(), [])
-        rec["state"] = "STOPPED"
-        state_seed.seed_record("campaign", "c", rec, cache=self.cache)
-        self.tick(at(301))
-        self.assertTrue(self.reqs())
-
     def test_a_kind_with_alert_off_still_gets_its_ladder(self):
         self.notify["kinds"]["external"] = {"alert": False, "ladder": [240]}
         b = self.task("T-QAB", f="pr.md", text="# PR\n", since="2026-12-18 08:00", wait=False)

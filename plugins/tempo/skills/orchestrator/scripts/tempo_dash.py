@@ -623,7 +623,6 @@ def waiting_body(found, unread=()):
 
     def fleet():
         import tempo_fleet
-        import tempo_notify
         lost = []
         recs = tempo_fleet.records(lost)
         bad.extend({"where": f"fleet {key}", "why": str(why)} for key, why in lost)
@@ -650,8 +649,6 @@ def waiting_body(found, unread=()):
                 own = st and st.get("status") == "WAITING-ON-JORGE"
                 open_ = [(d, st)] if own else tempo_fleet.child_waits(st) if st else []
                 for folder, cs in open_:
-                    if tempo_notify.stacked_merge_wait(folder, cs):
-                        continue  # its campaign merges it
                     what, who, file, since = asks(folder, cs)
                     if rec.get("not_taken") and "not taken" not in what:
                         what += f" ({rec['not_taken']})"
@@ -663,7 +660,6 @@ def waiting_body(found, unread=()):
                         rec["repo"], since=quiet)
 
     def sessions():
-        import tempo_notify
         up = {}
         for t in found:
             for ch in (t["state"].get("children") or {}).values():
@@ -685,7 +681,7 @@ def waiting_body(found, unread=()):
             resume = f"/tempo:resume {Path(top).name}"
             if d in gone:
                 add("gone", where, f"its session ended at {st.get('stage')}: resume or drop it", resume, folder, since=t["mtime"])
-            elif not tempo_notify.stacked_merge_wait(d, st):
+            else:
                 what, who, file, since = asks(d, st)
                 add("question" if who == "you" else "merge", where, what, resume + (" <answer>" if who == "you" else ""),
                     folder, who, file, since)

@@ -28,10 +28,27 @@ Two more commands serve a task branch that moved onto a newer base (orchestrator
 move into <task>/base-moves.jsonl, from which the next integrate goes on. `carry` keeps the last QA PASS over a move that
 touched no criterion: it appends the move to <task>/stamp-moves.txt, which the audit and the QA comment follow.
 
+Three commands serve a task that builds on work not merged yet (orchestrator 1.0.9). They read the pull requests with gh
+and the branches from the remote, and never touch a local branch: another task may be at work on it.
+`pick` finds where the task starts. What it needs -> what it starts on:
+  nothing, or everything has merged           the base branch
+  one open PR                                 that PR's branch
+  several open PRs in one stack               the highest one it needs, also when a lower one has merged since
+  several separate open PRs                   the first of them, with the others merged in (the base branch, with all of
+                                              them merged in, when it also needs work that only the base branch holds)
+A CHANGELOG.md that conflicts there keeps both sides' lines. The task's own work begins at the `HEAD:` commit: its tests,
+review and QA read only what comes after it.
+`below` says whether the work below moved since: a new commit, a merge, a PR that got another base.
+`link` puts the task's PR and the open ones below it into one GitHub stack (tempo_stack.py), so that their checks run. A
+PR that stays out is an ordinary chained PR.
+
 Usage: tempo_base.py sync --repo R --branch B [--remote NAME] [--offline] [--timeout SEC]
        tempo_base.py moved --task DIR --repo R --from OLD_HEAD --to NEW_HEAD --base NEW_BASE [--old-base SHA]
                            [--resolved PATH ...] [--cfg CMD]
        tempo_base.py carry --task DIR --repo R --from OLD_HEAD --to HEAD --cfg CMD
+       tempo_base.py pick --repo R --needs BRANCH[,BRANCH...] --cfg CMD [--offline] [--timeout SEC]
+       tempo_base.py below --task DIR --repo R --cfg CMD [--force] [--timeout SEC]
+       tempo_base.py link --task DIR --repo R --cfg CMD
 `moved` prints one `BOTH: <path>` line per file, with `  DOC` at its end when no build, lint or test reads it, or
 `BOTH: NIL`. --resolved: a file whose conflict was resolved by hand is always listed. So are the files of an earlier move
 that no passed integrate or QA covers yet.
@@ -44,19 +61,42 @@ run. It refuses when QA did not pass, or code changed between the head QA saw an
   CHECKOUT: BASE <path>                      the repo checkout is the base head
   CHECKOUT: OTHER <path> <branch|detached> <sha>   it is not: read the base elsewhere
   HEAD: <full sha>                           the base commit to record (not on STOP)
-Exit 0 OK or UPDATED, 2 STOP, 3 CARRY: NO, 1 usage or unexpected git error.
+`pick` prints BASE:, CHECKOUT: and HEAD: as `sync` does, and
+  MERGED: <branch> <PR url|-> is in <branch>          nothing to build on: its work is there already
+  MERGED-IN: <branch> <sha> <PR url|->                a separate PR whose work the start commit holds too
+  INIT: <options>                                     for `tempo_state.py init`, as they are
+`below` prints one of
+  BELOW: NONE                                         the task builds on no unmerged work
+  BELOW: SAME                                         nothing below moved
+  BELOW: MOVED <branch> <what happened>               one per branch, then MERGED: and MERGED-IN: lines as above and
+  ONTO: <commit>  PR-BASE: <branch>                   rebase onto it (tempo_integrate.py --kind REBASE --onto <commit>)
+  SET: <options>                                      then, for `tempo_state.py set`, as they are
+  BELOW: CLOSED <branch> <PR url>                     closed without a merge: the task keeps the commits it holds of it.
+                                                      With MOVED lines too when another one moved
+  BELOW: UNKNOWN <why>                                no answer from the remote or gh: ask again later
+--force: give ONTO: although nothing below moved (the PR conflicts with the base branch).
+Both print, when the separate PRs conflict with each other,
+  BASE: AGENT <branch> conflicts in <paths>  WORKTREE: <path>      exit 3
+Resolve and commit there, then run the same command again: it goes on from that commit.
+`link` prints `LINK: OK stack <n>  PRS: <#n> ...` or `LINK: NO | <why>`, bottom to top; exit 0 for both.
+Exit 0 OK or UPDATED, 2 STOP, 3 CARRY: NO or BASE: AGENT, 1 usage or unexpected git error.
 """
+import argparse
+import contextlib
+import hashlib
+import io
+import json
+import os
+import re
+import shlex
+import subprocess
 import sys
 from pathlib import Path
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
 if __name__ == "__main__":  # on a fixed Python, before anything else
     import tempo_python  # noqa: E402
     tempo_python.switch(required=not tempo_python.helps())
-
-import argparse  # noqa: E402
-import json  # noqa: E402
-import re  # noqa: E402
-import subprocess  # noqa: E402
 
 if sys.platform == "win32":  # the console code page cannot carry every character a task or a hook holds
     for _s in (sys.stdin, sys.stdout, sys.stderr):
@@ -351,6 +391,410 @@ def carry(a):
     return 0
 
 
+# ---------- a task on work that is not merged yet ----------
+
+MAX_CHAIN = 100  # GitHub's longest stack
+
+
+class Unknown(Exception):
+    """The remote or gh gave no answer."""
+
+
+class Refuse(Exception):
+    """The task cannot start on what it needs."""
+
+
+class Clash(Exception):
+    """Separate PRs that conflict with each other: an agent resolves them in the worktree."""
+
+
+def is_changelog(path):
+    return Path(path).name == "CHANGELOG.md"
+
+
+def union_resolve(wt, path):
+    """Keep both sides' lines of a conflicted file. False when a side deleted it (or git cannot)."""
+    blobs = []
+    for stage in (2, 1, 3):  # ours, base, theirs
+        r = git(wt, "show", f":{stage}:{path}", check=False)
+        if r.returncode != 0 and stage != 1:
+            return False
+        blobs.append(r.stdout if r.returncode == 0 else "")
+    tmp = [Path(wt) / f"{path}.tempo-{i}" for i in range(3)]
+    try:
+        for f, text in zip(tmp, blobs):
+            f.write_text(text, encoding="utf-8")
+        r = git(wt, "merge-file", "-p", "--union", *map(str, tmp), check=False)
+        if r.returncode < 0 or r.returncode >= 127:
+            return False
+        (Path(wt) / path).write_text(r.stdout, encoding="utf-8")
+    finally:
+        for f in tmp:
+            f.unlink(missing_ok=True)
+    return git(wt, "add", "--", path, check=False).returncode == 0
+
+
+def unmerged(wt):
+    return [p for p in git(str(wt), "diff", "--name-only", "--diff-filter=U", "-z").stdout.split("\0") if p]
+
+
+class Below:
+    """The PRs and remote branches under a task, each asked for once."""
+
+    def __init__(self, repo, config, offline=False, timeout=90):
+        self.repo, self.offline, self.timeout, self.prs, self.tips = repo, offline, timeout, {}, {}
+        settings = config.get("git") or {}
+        self.final = settings.get("base_branch") or "main"
+        self.pr_base = (config.get("pr") or {}).get("base") or self.final
+        self.finals = list(dict.fromkeys([self.final, self.pr_base]))
+        self.root = Path(repo, settings.get("worktree_root") or ".tempo/worktrees")
+        self.remote = pick_remote(repo, self.final, None)
+        if not self.remote:
+            raise Refuse("the repo has no remote, so no branch is waiting to be merged")
+
+    def tip(self, branch):
+        """The branch's head on the remote, fetched; None when the remote has no such branch."""
+        if branch not in self.tips:
+            ref = f"refs/remotes/{self.remote}/{branch}"
+            if not self.offline:
+                try:
+                    r = git(self.repo, "ls-remote", self.remote, f"refs/heads/{branch}", timeout=self.timeout, check=False)
+                    if r.returncode == 0 and r.stdout.strip():
+                        sha = r.stdout.split()[0]
+                        if rev(self.repo, ref) != sha:
+                            r = git(self.repo, "fetch", "--quiet", self.remote, f"+refs/heads/{branch}:{ref}", timeout=self.timeout, check=False)
+                            if r.returncode and rev(self.repo, ref) == sha:  # another session fetched it at the same moment
+                                r.returncode = 0
+                    elif r.returncode == 0:
+                        self.tips[branch] = None
+                        return None
+                except subprocess.TimeoutExpired:
+                    raise Unknown(f"git gave no answer from {self.remote} within {self.timeout} s")
+                if r.returncode != 0:
+                    raise Unknown(f"git could not read {branch} from {self.remote}: {' '.join((r.stderr or r.stdout).split())[:300]}")
+            self.tips[branch] = rev(self.repo, ref)
+        return self.tips[branch]
+
+    def pr(self, branch):
+        """The PR whose head is this branch of the repo: the open one, else the newest. {} for none, None when nobody can
+        say (--offline, or no gh here)."""
+        if branch not in self.prs:
+            self.prs[branch] = self.ask(branch)
+        return self.prs[branch]
+
+    def ask(self, branch):
+        import tempo_os
+        if self.offline or not tempo_os.which("gh"):
+            return None
+        fields = "number,url,state,baseRefName,headRefOid,mergeCommit,isCrossRepository"
+        try:
+            r = subprocess.run(["gh", "pr", "list", "--head", branch, "--state", "all", "--limit", "50", "--json", fields], cwd=self.repo,
+                               capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=self.timeout, stdin=subprocess.DEVNULL)
+            found = json.loads(r.stdout or "[]") if r.returncode == 0 else None
+        except (OSError, ValueError, subprocess.TimeoutExpired) as e:
+            raise Unknown(f"gh gave no answer about {branch}: {e}")
+        if found is None:
+            raise Unknown(f"gh gave no answer about {branch}: {' '.join((r.stderr or r.stdout).split())[:300]}")
+        found = [p for p in found if not p.get("isCrossRepository")]  # a fork's branch of the same name is another one
+        return next((p for p in found if p["state"] == "OPEN"), max(found, key=lambda p: p["number"], default={}))
+
+    def under(self, branch):
+        """The branches below this one: its open PR's base, that one's, and so on down to a branch with no open PR."""
+        out = []
+        while len(out) < MAX_CHAIN:
+            pr = self.pr(branch) or {}
+            branch = pr.get("baseRefName") if pr.get("state") == "OPEN" else None
+            if not branch or branch in self.finals or branch in out:
+                break
+            out.append(branch)
+        return out
+
+    def settle(self, needs, current=None, kept=None):
+        """(the branch to start on, [(branch, head, url)] of the open work the start holds, [(branch, url, where)] of what
+        merged, [(branch, url)] of what was closed). current: the base branch the task stands on already, with separate work
+        merged in; it stays there. kept: {branch: head} of what the task holds: that head stays when the PR was closed."""
+        states, todo, merged, live, closed = {}, list(needs), [], {}, []
+        while todo:  # every PR is asked about before any branch is fetched: what gh calls merged is then in what git gives
+            b = todo.pop(0)
+            if b in states or b in self.finals:
+                continue
+            pr = states[b] = self.pr(b)
+            if (pr or {}).get("state") == "MERGED":
+                into = pr.get("baseRefName") or self.final
+                merged.append((b, pr.get("url") or "-", into))
+                todo.append(into)  # merged into another PR's branch: that one holds the work now
+        final = self.tip(self.final)
+        if not final:
+            raise Refuse(f"{self.remote} has no branch {self.final}")
+        there = []  # (what merged into a final branch, its merge commit, its last head)
+        for b, url, into in merged:
+            if into in self.finals:
+                made = (states[b].get("mergeCommit") or {}).get("oid")
+                if made and not (self.tip(into) and ancestor(self.repo, made, self.tip(into))):
+                    raise Unknown(f"{url} was merged, but {into} on {self.remote} does not hold its merge commit {made[:10]}")
+                there.append(((b, url, into), made, states[b].get("headRefOid")))
+        for b, pr in states.items():
+            state, url = (pr or {}).get("state"), (pr or {}).get("url") or "-"
+            if state == "MERGED":
+                continue
+            if state == "CLOSED":
+                closed.append((b, url))
+                if (kept or {}).get(b):
+                    live[b] = (kept[b], url)
+                continue
+            tip = self.tip(b)
+            if not tip:
+                raise Refuse(f"{self.remote} has no branch {b}" + ("" if pr is None else ", and no PR was opened from it"))
+            into = None if url.startswith("http") else next((f for f in self.finals if self.tip(f) and ancestor(self.repo, tip, self.tip(f))), None)
+            if into:
+                merged.append((b, "-", into))
+                there.append((merged[-1], tip, tip))
+                continue
+            live[b] = (tip, url)
+        covered = {x for b in live for x in self.under(b)}
+        tops = sorted((b for b in live if b not in covered), key=lambda b: b in dict(closed))  # an open one is the better base
+        for b in list(tops):  # one whose head another holds, the later of two with the same head
+            if any(o != b and ancestor(self.repo, live[b][0], live[o][0]) and (live[o][0] != live[b][0] or tops.index(o) < tops.index(b)) for o in tops):
+                tops.remove(b)
+        holds = [(b, *live[b]) for b in tops]
+        lost = [m for m in there if not any(self.carries(h, *m) for h in holds)]
+        if not (lost or current or not holds):
+            return tops[0], holds, merged, closed
+        # the final branch that holds all that merged, the one the task stands on first
+        fits = (f for f in dict.fromkeys([current or self.final, *self.finals]) if self.tip(f) and all(
+            into == f or (made and ancestor(self.repo, made, self.tip(f))) for (_, _, into), made, _ in lost))
+        onto = next(fits, None)
+        if not onto or (current and onto != current):
+            raise Refuse("no one branch holds all it needs: " + ", ".join(f"{b} merged into {into}" for (b, _, into), _, _ in lost))
+        return onto, holds, merged, closed
+
+    def carries(self, hold, merged, made, last):
+        """Whether an open branch holds the work of a merged PR, or was cut from it: then it is the next one up in that line,
+        and takes the rest of it when it moves."""
+        branch, tip, _ = hold
+        if last and not self.offline and not rev(self.repo, last):  # its branch may be gone; the commit is still served
+            with contextlib.suppress(subprocess.TimeoutExpired):
+                git(self.repo, "fetch", "--quiet", self.remote, last, timeout=self.timeout, check=False)
+        if any(c and rev(self.repo, c) and ancestor(self.repo, c, tip) for c in (made, last)):
+            return True
+        if (self.pr(branch) or {}).get("baseRefName") == merged[0]:
+            return True
+        meet = git(self.repo, "merge-base", last, tip, check=False).stdout.strip() if last and rev(self.repo, last) else ""
+        if not (meet and made and rev(self.repo, f"{made}^")) or ancestor(self.repo, meet, self.tip(merged[2])):
+            return False
+        # both may only stand on one lower PR that merged before: then what they share was in the base ahead of this merge, and
+        # the open branch lacks the merged work. A conflict, or a git older than 2.38, says no: the start then takes both.
+        r = git(self.repo, "merge-tree", "--write-tree", f"{made}^", meet, check=False)
+        return r.returncode == 0 and r.stdout.split()[:1] != [git(self.repo, "rev-parse", f"{made}^^{{tree}}").stdout.strip()]
+
+    def start(self, onto, holds, owner=""):
+        """The commit the task's own work begins at. The separate PRs are merged in a worktree of this process alone; the same
+        heads always give the same commit, so a session that died before it wrote the commit down loses nothing. Only a
+        worktree with a conflict is kept for the next call: a file in the git folder names it. owner: whose start it is, so
+        that two tasks on the same PRs never resolve in one worktree."""
+        tip = next((h[1] for h in holds if h[0] == onto), None) or self.tip(onto)
+        extra = [h for h in holds if h[0] != onto]
+        if not extra:
+            return tip
+        tag = hashlib.sha1(" ".join([owner, tip, *(h[1] for h in extra)]).encode()).hexdigest()[:12]
+        common = git(self.repo, "rev-parse", "--git-common-dir").stdout.strip()
+        note = Path(self.repo, common) / f"tempo-start-{tag}"
+        wt = Path(note.read_text(encoding="utf-8").strip()) if note.exists() else None
+        if wt and (wt / ".git").exists():
+            open_paths = unmerged(wt)
+            if open_paths or rev(str(wt), "MERGE_HEAD") or git(str(wt), "status", "--porcelain", "--untracked-files=no").stdout.strip():
+                branch = next((h[0] for h in extra if not ancestor(str(wt), h[1], "HEAD")), extra[-1][0])
+                raise self.clash(branch, open_paths or ["a merge that is not committed yet"], wt)
+        else:
+            self.sweep(tag, tip)
+            wt = (self.root / f"start-{tag}-{os.getpid()}").resolve()
+            git(self.repo, "worktree", "add", "--quiet", "--detach", str(wt), tip, timeout=600)
+        kept = False
+        try:
+            for branch, head, url in extra:
+                self.merge(wt, branch, head, url)
+            return rev(str(wt), "HEAD")
+        except Clash:
+            tmp = note.with_name(f"{note.name}.{os.getpid()}")
+            tmp.write_text(str(wt), encoding="utf-8")
+            os.replace(tmp, note)
+            kept = True
+            raise
+        finally:
+            # one an agent worked in goes only once its result is a commit that the next lines hand out
+            if not kept and (sys.exc_info()[0] is None or not note.exists()):
+                git(self.repo, "worktree", "remove", "--force", str(wt), check=False, timeout=600)
+                note.unlink(missing_ok=True)
+
+    def sweep(self, tag, tip):
+        """Remove what a killed call left: a worktree of a dead process in which nothing was merged yet."""
+        import tempo_os
+        for old in self.root.glob(f"start-{tag}-*"):
+            pid = old.name.rpartition("-")[2]
+            if pid.isdigit() and not tempo_os.alive(int(pid)) and (old / ".git").exists() and rev(str(old), "HEAD") == tip \
+                    and not rev(str(old), "MERGE_HEAD"):
+                git(self.repo, "worktree", "remove", "--force", str(old), check=False, timeout=600)
+
+    def clash(self, branch, paths, wt):
+        return Clash(f"BASE: AGENT {branch} conflicts in {', '.join(paths)}  WORKTREE: {wt}")
+
+    def merge(self, wt, branch, head, url):
+        wt = str(wt)
+        if ancestor(wt, head, "HEAD"):
+            return
+        when = max(int(git(wt, "show", "-s", "--format=%ct", c).stdout.split()[0]) for c in ("HEAD", head))
+        env = {**os.environ, "GIT_AUTHOR_DATE": f"@{when} +0000", "GIT_COMMITTER_DATE": f"@{when} +0000", "GIT_EDITOR": "true"}
+        run = lambda *args: subprocess.run(["git", "-C", wt, *args], capture_output=True, text=True, encoding="utf-8",  # noqa: E731
+                                           errors="replace", env=env, stdin=subprocess.DEVNULL, timeout=600)
+        r = run("merge", "--quiet", "--no-ff", "--no-verify", "-m", f"Merge branch '{branch}'" + (f" ({url})" if url != "-" else ""), head)
+        if r.returncode == 0:
+            return
+        paths = unmerged(wt)
+        if not paths:
+            raise RuntimeError(f"cannot merge {branch}: {((r.stderr or r.stdout).strip() or 'failed').splitlines()[-1]}")
+        bad = [p for p in paths if not (is_changelog(p) and union_resolve(wt, p))]
+        if bad:
+            raise self.clash(branch, bad, wt)
+        r = run("commit", "--quiet", "--no-verify", "--no-edit")
+        if r.returncode:
+            raise RuntimeError(f"cannot commit the merge of {branch}: {((r.stderr or r.stdout).strip() or 'failed').splitlines()[-1]}")
+
+    def options(self, onto, holds, head):
+        """What the state records, for `init` and `set`."""
+        words = ["--base-branch", onto, "--base-commit", head]
+        words += ["--pr-base", onto if onto not in self.finals else ""]
+        for branch, tip, url in holds:
+            words += ["--below", f"{tip}:{branch}:{url}"]
+        return shlex.join(words if holds else [*words, "--below", ""])
+
+    def notes(self, onto, holds, merged):
+        return [f"MERGED: {b} {url} is in {into}" for b, url, into in merged] + \
+               [f"MERGED-IN: {b} {tip[:10]} {url}" for b, tip, url in holds if b != onto]
+
+
+def pick(a):
+    needs = [b for b in re.split(r"[,\s]+", a.needs) if b]
+    try:
+        if not needs:
+            raise Refuse("--needs names no branch")
+        below = Below(a.repo, config_of(a.cfg, a.repo), a.offline, a.timeout)
+        onto, holds, merged, closed = below.settle(needs)
+        if closed:
+            return stop(closed[0][0], f"its PR {closed[0][1]} was closed without a merge")
+        head = below.start(onto, holds, os.environ.get("TEMPO_FLEET", ""))
+    except Clash as e:
+        print(e)
+        return 3
+    except (Refuse, Unknown) as e:
+        return stop(",".join(needs), str(e))
+    why = "everything it needs has merged" if not holds else "with separate work merged in" if any(h[0] != onto for h in holds) else "not merged yet"
+    print(f"BASE: OK {onto} {below.tip(onto)[:10]} ({why})")
+    print("\n".join(below.notes(onto, holds, merged) or ["MERGED: NIL"]))
+    checkout_line(a.repo, head)
+    print(f"HEAD: {head}\nINIT: {below.options(onto, holds, head)}")
+    return 0
+
+
+def below_command(a):
+    import tempo_state
+    st = tempo_state.read(a.task) or {}
+    had = st.get("below") or []
+    if not had:
+        print("BELOW: NONE")
+        return 0
+    try:
+        below = Below(a.repo, config_of(a.cfg, a.repo), timeout=a.timeout)
+        onto, holds, merged, closed = below.settle([x["branch"] for x in had], st["base_branch"] if st.get("base_branch") in below.finals else None,
+                                                   {x["branch"]: x["head"] for x in had})
+        now, moved, gone = {b: tip for b, tip, _ in holds}, [], [f"BELOW: CLOSED {b} {url}" for b, url in closed]
+        for x in had:
+            into = next((w for b, _, w in merged if b == x["branch"]), None)
+            if into:
+                moved.append(f"BELOW: MOVED {x['branch']} merged into {into}")
+            elif x["branch"] in now and now[x["branch"]] != x["head"]:
+                moved.append(f"BELOW: MOVED {x['branch']} {x['head'][:10]}..{now[x['branch']][:10]}")
+        if not moved and not a.force:
+            print("\n".join(gone or ["BELOW: SAME"]))
+            return 0
+        head = below.start(onto, holds, str(Path(a.task).resolve()))
+    except Clash as e:
+        print(e)
+        return 3
+    except (Refuse, Unknown) as e:
+        print(f"BELOW: UNKNOWN {e}")
+        return 0
+    print("\n".join([*gone, *(moved or ([] if gone else ["BELOW: SAME"])), *below.notes(onto, holds, merged),
+                     f"ONTO: {head}  PR-BASE: {below.pr_base if onto in below.finals else onto}",
+                     f"SET: {below.options(onto, holds, head)}"]))
+    return 0
+
+
+def delivery(task, config):
+    """`stack` or `per-node`: the choice of the campaign the task runs in, else the repo's."""
+    import tempo_state
+    task = Path(task).resolve()
+    for rec in tempo_state.records("campaign", unreadable=[]).values():
+        try:
+            if any(n.get("task_dir") and Path(n["task_dir"]).resolve() == task for n in rec["nodes"].values()):
+                return rec["plan"].get("delivery") or rec["settings"].get("delivery") or "per-node"
+        except (KeyError, TypeError, AttributeError):
+            continue
+    return (config.get("campaign") or {}).get("delivery") or "stack"
+
+
+def link(a):
+    import tempo_state
+
+    def keep(word):  # the campaign reads it: only a linked stack merges from its top
+        with contextlib.redirect_stdout(io.StringIO()), contextlib.suppress(SystemExit, tempo_state.StoreError):
+            tempo_state.main(["set", str(a.task), "--linked", word])
+
+    def no(why):
+        if below:
+            keep("off")
+        print(f"LINK: NO | {why}")
+        return 0
+
+    st = tempo_state.read(a.task) or {}
+    below, base = st.get("below") or [], st.get("base_branch")
+    if not below:
+        return no("it builds on no open PR")
+    if not st.get("pr"):
+        return no("the task has no PR yet")
+    if len(below) > 1 or below[0]["branch"] != base:
+        return no(f"it is built on separate PRs; merge {', '.join(x['url'] for x in below)} first")
+    config = config_of(a.cfg, a.repo)
+    if delivery(a.task, config) == "per-node":
+        return no("campaign.delivery is per-node; merge the PRs below it first")
+    mixed = {s.get("pr") for _, s in tempo_state.tasks() if len(s.get("below") or []) > 1
+             or any(x["branch"] != s.get("base_branch") for x in s.get("below") or [])} - {None}
+    chain = [st["pr"]]
+    try:
+        tree = Below(a.repo, config, timeout=a.timeout)
+        for branch in [base, *tree.under(base)]:
+            pr = tree.pr(branch) or {}
+            if pr.get("state") != "OPEN":
+                break
+            chain.insert(0, pr["url"])
+            if pr["url"] in mixed:
+                return no(f"{pr['url']} below it is built on separate PRs")
+    except (Refuse, Unknown) as e:
+        return no(str(e))
+    if len(chain) < 2:
+        return no(f"no open PR has the branch {base}")
+    try:
+        r = subprocess.run([sys.executable, str(Path(__file__).resolve().parent / "tempo_stack.py"), "link", "--prs", ",".join(chain),
+                            "--repo", str(a.repo)], capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=600, stdin=subprocess.DEVNULL)
+    except (OSError, subprocess.TimeoutExpired) as e:
+        return no(str(e))
+    lines = [x for x in r.stdout.splitlines() if x] or [(r.stderr.strip() or f"exit {r.returncode}").splitlines()[-1]]
+    if r.returncode:
+        return no(" ".join(lines))
+    keep("on")
+    print(f"LINK: OK {lines[-1].partition(': ')[2]}")
+    return 0
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = ap.add_subparsers(dest="cmd", required=True)
@@ -370,6 +814,19 @@ def main():
             s.add_argument("--base", required=True)
             s.add_argument("--old-base")
             s.add_argument("--resolved", nargs="+", action="extend", default=[])
+    for name, run in (("pick", pick), ("below", below_command), ("link", link)):
+        s = sub.add_parser(name)
+        s.add_argument("--repo", required=True)
+        s.add_argument("--cfg", required=True)
+        s.add_argument("--timeout", type=int, default=90)
+        s.set_defaults(run=run)
+        if name == "pick":
+            s.add_argument("--needs", required=True)
+            s.add_argument("--offline", action="store_true")
+        else:
+            s.add_argument("--task", required=True)
+        if name == "below":
+            s.add_argument("--force", action="store_true")
     a = ap.parse_args()
     try:
         return getattr(a, "run", sync)(a)

@@ -532,7 +532,7 @@
         "delivery": {
           "type": "string",
           "enum": ["stack", "per-node"],
-          "description": "How a campaign delivers. stack (default): at the end the nodes' branches are combined into one PR per repo. per-node: each node's PR is merged on its own."
+          "description": "How PRs that build on each other are delivered. stack (default): they are linked into one GitHub stack as they open, and merging the top one merges those below. per-node: they are not linked, and each is merged on its own."
         },
         "max_weight": {
           "type": "integer",
