@@ -82,7 +82,7 @@ Usage: tempo_fleet.py <command> ...
                        MERGED or CLOSED PR); `?` means gh is missing, failed or took over 10 s. ` · conflicts` (mergeable
                        CONFLICTING or merge state DIRTY) or ` · behind` (BEHIND its base) and ` · review changes-requested|
                        approved|review-required` (the review decision) come from the same read, only when the PR has one.
-                       --json with KEY adds them as "pr_status": [{"url", "state", "ci"[, "merge"][, "review"]}]. No PR, no gh call. --json with no KEY adds
+                       --json with KEY adds them as "pr_status": [{"url", "state", "ci"[, "base"][, "merge"][, "review"]}]. No PR, no gh call. --json with no KEY adds
                        "task_next" to each record: the task's next line from its state (null with none), no gh call.
                        Read these instead
                        of running `gh pr view` or `gh pr checks` yourself. A record whose supervisor
@@ -672,7 +672,7 @@ def standing_request(reviews):
 
 
 def pr_look(url, ignored=(), quiet=None):
-    """{"url", "state", "ci"} of one PR, read now with gh through tempo_ci (as the dashboard reads it). state: OPEN,
+    """{"url", "state", "ci"[, "base"]} of one PR, read now with gh through tempo_ci (as the dashboard reads it). state: OPEN,
     MERGED, CLOSED, or `?` when gh is missing, fails or times out. ci: green, pending, red or none for an OPEN PR, `-`
     for a MERGED or CLOSED one (not read), `?` when it could not be read. An OPEN PR also gets `merge` (`conflicts` for
     mergeable CONFLICTING or merge state DIRTY, `behind` for BEHIND) and `review` (`changes-requested`, `approved`,
@@ -689,6 +689,8 @@ def pr_look(url, ignored=(), quiet=None):
         out["state"] = str(view.get("state") or "?")
     except gone:
         return out
+    if view.get("baseRefName"):
+        out["base"] = view["baseRefName"]
     if out["state"] in ("MERGED", "CLOSED"):
         out["ci"] = "-"
     elif out["state"] == "OPEN":

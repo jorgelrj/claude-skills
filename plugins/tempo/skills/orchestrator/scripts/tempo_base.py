@@ -33,7 +33,7 @@ and the branches from the remote, and never touch a local branch: another task m
 `pick` finds where the task starts. What it needs -> what it starts on:
   nothing, or everything has merged           the base branch
   one open PR                                 that PR's branch
-  several open PRs in one stack               the highest one it needs
+  several open PRs in one stack               the highest one it needs, also when a lower one has merged since
   several separate open PRs                   the first of them, with the others merged in (the base branch, with all of
                                               them merged in, when it also needs work that only the base branch holds)
 A CHANGELOG.md that conflicts there keeps both sides' lines. The task's own work begins at the `HEAD:` commit: its tests,
@@ -71,7 +71,8 @@ run. It refuses when QA did not pass, or code changed between the head QA saw an
   BELOW: MOVED <branch> <what happened>               one per branch, then MERGED: and MERGED-IN: lines as above and
   ONTO: <commit>  PR-BASE: <branch>                   rebase onto it (tempo_integrate.py --kind REBASE --onto <commit>)
   SET: <options>                                      then, for `tempo_state.py set`, as they are
-  BELOW: CLOSED <branch> <PR url>                     closed without a merge: the task stays on the base it has
+  BELOW: CLOSED <branch> <PR url>                     closed without a merge: the task keeps the commits it holds of it.
+                                                      With MOVED lines too when another one moved
   BELOW: UNKNOWN <why>                                no answer from the remote or gh: ask again later
 --force: give ONTO: although nothing below moved (the PR conflicts with the base branch).
 Both print, when the separate PRs conflict with each other,
@@ -403,12 +404,6 @@ class Refuse(Exception):
     """The task cannot start on what it needs."""
 
 
-class Closed(Refuse):
-    def __init__(self, branch, url):
-        super().__init__(f"its PR {url} was closed without a merge")
-        self.branch, self.url = branch, url
-
-
 class Clash(Exception):
     """Separate PRs that conflict with each other: an agent resolves them in the worktree."""
 
@@ -439,6 +434,10 @@ def union_resolve(wt, path):
     return git(wt, "add", "--", path, check=False).returncode == 0
 
 
+def unmerged(wt):
+    return [p for p in git(str(wt), "diff", "--name-only", "--diff-filter=U", "-z").stdout.split("\0") if p]
+
+
 class Below:
     """The PRs and remote branches under a task, each asked for once."""
 
@@ -446,7 +445,8 @@ class Below:
         self.repo, self.offline, self.timeout, self.prs, self.tips = repo, offline, timeout, {}, {}
         settings = config.get("git") or {}
         self.final = settings.get("base_branch") or "main"
-        self.finals = {self.final, (config.get("pr") or {}).get("base") or self.final}
+        self.pr_base = (config.get("pr") or {}).get("base") or self.final
+        self.finals = list(dict.fromkeys([self.final, self.pr_base]))
         self.root = Path(repo, settings.get("worktree_root") or ".tempo/worktrees")
         self.remote = pick_remote(repo, self.final, None)
         if not self.remote:
@@ -460,7 +460,11 @@ class Below:
                 try:
                     r = git(self.repo, "ls-remote", self.remote, f"refs/heads/{branch}", timeout=self.timeout, check=False)
                     if r.returncode == 0 and r.stdout.strip():
-                        r = git(self.repo, "fetch", "--quiet", self.remote, f"+refs/heads/{branch}:{ref}", timeout=self.timeout, check=False)
+                        sha = r.stdout.split()[0]
+                        if rev(self.repo, ref) != sha:
+                            r = git(self.repo, "fetch", "--quiet", self.remote, f"+refs/heads/{branch}:{ref}", timeout=self.timeout, check=False)
+                            if r.returncode and rev(self.repo, ref) == sha:  # another session fetched it at the same moment
+                                r.returncode = 0
                     elif r.returncode == 0:
                         self.tips[branch] = None
                         return None
@@ -505,70 +509,132 @@ class Below:
             out.append(branch)
         return out
 
-    def settle(self, needs, on_final=False):
+    def settle(self, needs, current=None, kept=None):
         """(the branch to start on, [(branch, head, url)] of the open work the start holds, [(branch, url, where)] of what
-        merged). on_final: the task stands on the base branch already, with separate work merged in, and stays there."""
-        live, merged, todo, seen = {}, [], list(needs), set()
+        merged, [(branch, url)] of what was closed). current: the base branch the task stands on already, with separate work
+        merged in; it stays there. kept: {branch: head} of what the task holds: that head stays when the PR was closed."""
+        states, todo, merged, live, closed = {}, list(needs), [], {}, []
+        while todo:  # every PR is asked about before any branch is fetched: what gh calls merged is then in what git gives
+            b = todo.pop(0)
+            if b in states or b in self.finals:
+                continue
+            pr = states[b] = self.pr(b)
+            if (pr or {}).get("state") == "MERGED":
+                into = pr.get("baseRefName") or self.final
+                merged.append((b, pr.get("url") or "-", into))
+                todo.append(into)  # merged into another PR's branch: that one holds the work now
         final = self.tip(self.final)
         if not final:
             raise Refuse(f"{self.remote} has no branch {self.final}")
-        while todo:
-            b = todo.pop(0)
-            if b in seen or b in self.finals:
-                continue
-            seen.add(b)
-            pr = self.pr(b)
+        there = []  # (what merged into a final branch, its merge commit, its last head)
+        for b, url, into in merged:
+            if into in self.finals:
+                made = (states[b].get("mergeCommit") or {}).get("oid")
+                if made and not (self.tip(into) and ancestor(self.repo, made, self.tip(into))):
+                    raise Unknown(f"{url} was merged, but {into} on {self.remote} does not hold its merge commit {made[:10]}")
+                there.append(((b, url, into), made, states[b].get("headRefOid")))
+        for b, pr in states.items():
             state, url = (pr or {}).get("state"), (pr or {}).get("url") or "-"
-            if state == "CLOSED":
-                raise Closed(b, url)
             if state == "MERGED":
-                into = pr.get("baseRefName") or self.final
-                merged.append((b, url, into, [(pr.get("mergeCommit") or {}).get("oid"), pr.get("headRefOid")]))
-                todo.append(into)  # merged into another PR's branch: that one holds the work now
+                continue
+            if state == "CLOSED":
+                closed.append((b, url))
+                if (kept or {}).get(b):
+                    live[b] = (kept[b], url)
                 continue
             tip = self.tip(b)
             if not tip:
                 raise Refuse(f"{self.remote} has no branch {b}" + ("" if pr is None else ", and no PR was opened from it"))
-            if not url.startswith("http") and ancestor(self.repo, tip, final):
-                merged.append((b, "-", self.final, [tip]))
+            into = None if url.startswith("http") else next((f for f in self.finals if self.tip(f) and ancestor(self.repo, tip, self.tip(f))), None)
+            if into:
+                merged.append((b, "-", into))
+                there.append((merged[-1], tip, tip))
                 continue
             live[b] = (tip, url)
         covered = {x for b in live for x in self.under(b)}
-        tops = [b for b in live if b not in covered]
+        tops = sorted((b for b in live if b not in covered), key=lambda b: b in dict(closed))  # an open one is the better base
         for b in list(tops):  # one whose head another holds, the later of two with the same head
             if any(o != b and ancestor(self.repo, live[b][0], live[o][0]) and (live[o][0] != live[b][0] or tops.index(o) < tops.index(b)) for o in tops):
                 tops.remove(b)
         holds = [(b, *live[b]) for b in tops]
-        known = lambda commits: [c for c in commits if c and rev(self.repo, c)]  # noqa: E731
-        lost = [m for m in merged if not any(ancestor(self.repo, c, tip) for c in known(m[3]) for _, tip, _ in holds)]
-        return (self.final if lost or on_final or not holds else tops[0]), holds, [m[:3] for m in merged]
+        lost = [m for m in there if not any(self.carries(h, *m) for h in holds)]
+        if not (lost or current or not holds):
+            return tops[0], holds, merged, closed
+        # the final branch that holds all that merged, the one the task stands on first
+        fits = (f for f in dict.fromkeys([current or self.final, *self.finals]) if self.tip(f) and all(
+            into == f or (made and ancestor(self.repo, made, self.tip(f))) for (_, _, into), made, _ in lost))
+        onto = next(fits, None)
+        if not onto or (current and onto != current):
+            raise Refuse("no one branch holds all it needs: " + ", ".join(f"{b} merged into {into}" for (b, _, into), _, _ in lost))
+        return onto, holds, merged, closed
 
-    def start(self, onto, holds):
-        """The commit the task's own work begins at. The separate PRs are merged in a worktree of their own; the same heads
-        always give the same commit, so a session that died before it wrote the commit down loses nothing."""
-        tip = self.tip(onto)
+    def carries(self, hold, merged, made, last):
+        """Whether an open branch holds the work of a merged PR, or was cut from it: then it is the next one up in that line,
+        and takes the rest of it when it moves."""
+        branch, tip, _ = hold
+        if last and not self.offline and not rev(self.repo, last):  # its branch may be gone; the commit is still served
+            with contextlib.suppress(subprocess.TimeoutExpired):
+                git(self.repo, "fetch", "--quiet", self.remote, last, timeout=self.timeout, check=False)
+        if any(c and rev(self.repo, c) and ancestor(self.repo, c, tip) for c in (made, last)):
+            return True
+        if (self.pr(branch) or {}).get("baseRefName") == merged[0]:
+            return True
+        meet = git(self.repo, "merge-base", last, tip, check=False).stdout.strip() if last and rev(self.repo, last) else ""
+        return bool(meet) and not ancestor(self.repo, meet, self.tip(merged[2]))
+
+    def start(self, onto, holds, owner=""):
+        """The commit the task's own work begins at. The separate PRs are merged in a worktree of this process alone; the same
+        heads always give the same commit, so a session that died before it wrote the commit down loses nothing. Only a
+        worktree with a conflict is kept for the next call: a file in the git folder names it. owner: whose start it is, so
+        that two tasks on the same PRs never resolve in one worktree."""
+        tip = next((h[1] for h in holds if h[0] == onto), None) or self.tip(onto)
         extra = [h for h in holds if h[0] != onto]
         if not extra:
             return tip
-        tag = hashlib.sha1(" ".join([tip, *(h[1] for h in extra)]).encode()).hexdigest()[:12]
-        wt = (self.root / f"start-{tag}").resolve()
-        if not (wt / ".git").exists():
-            if wt.exists():
-                raise RuntimeError(f"{wt} is in the way: it is no worktree")
-            git(self.repo, "worktree", "prune")
+        tag = hashlib.sha1(" ".join([owner, tip, *(h[1] for h in extra)]).encode()).hexdigest()[:12]
+        common = git(self.repo, "rev-parse", "--git-common-dir").stdout.strip()
+        note = Path(self.repo, common) / f"tempo-start-{tag}"
+        wt = Path(note.read_text(encoding="utf-8").strip()) if note.exists() else None
+        if wt and (wt / ".git").exists():
+            open_paths = unmerged(wt)
+            if open_paths or rev(str(wt), "MERGE_HEAD") or git(str(wt), "status", "--porcelain", "--untracked-files=no").stdout.strip():
+                branch = next((h[0] for h in extra if not ancestor(str(wt), h[1], "HEAD")), extra[-1][0])
+                raise self.clash(branch, open_paths or ["a merge that is not committed yet"], wt)
+        else:
+            self.sweep(tag, tip)
+            wt = (self.root / f"start-{tag}-{os.getpid()}").resolve()
             git(self.repo, "worktree", "add", "--quiet", "--detach", str(wt), tip, timeout=600)
-        for branch, head, url in extra:
-            self.merge(wt, branch, head, url)
-        head = rev(str(wt), "HEAD")
-        git(self.repo, "worktree", "remove", "--force", str(wt), check=False, timeout=600)
-        return head
+        kept = False
+        try:
+            for branch, head, url in extra:
+                self.merge(wt, branch, head, url)
+            return rev(str(wt), "HEAD")
+        except Clash:
+            tmp = note.with_name(f"{note.name}.{os.getpid()}")
+            tmp.write_text(str(wt), encoding="utf-8")
+            os.replace(tmp, note)
+            kept = True
+            raise
+        finally:
+            # one an agent worked in goes only once its result is a commit that the next lines hand out
+            if not kept and (sys.exc_info()[0] is None or not note.exists()):
+                git(self.repo, "worktree", "remove", "--force", str(wt), check=False, timeout=600)
+                note.unlink(missing_ok=True)
+
+    def sweep(self, tag, tip):
+        """Remove what a killed call left: a worktree of a dead process in which nothing was merged yet."""
+        import tempo_os
+        for old in self.root.glob(f"start-{tag}-*"):
+            pid = old.name.rpartition("-")[2]
+            if pid.isdigit() and not tempo_os.alive(int(pid)) and (old / ".git").exists() and rev(str(old), "HEAD") == tip \
+                    and not rev(str(old), "MERGE_HEAD"):
+                git(self.repo, "worktree", "remove", "--force", str(old), check=False, timeout=600)
+
+    def clash(self, branch, paths, wt):
+        return Clash(f"BASE: AGENT {branch} conflicts in {', '.join(paths)}  WORKTREE: {wt}")
 
     def merge(self, wt, branch, head, url):
         wt = str(wt)
-        left = lambda: [p for p in git(wt, "diff", "--name-only", "--diff-filter=U", "-z").stdout.split("\0") if p]  # noqa: E731
-        clash = lambda paths: Clash(f"BASE: AGENT {branch} conflicts in {', '.join(paths)}  WORKTREE: {wt}")  # noqa: E731
-        if rev(wt, "MERGE_HEAD") or git(wt, "status", "--porcelain", "--untracked-files=no").stdout.strip():
-            raise clash(left() or ["a merge that is not committed yet"])
         if ancestor(wt, head, "HEAD"):
             return
         when = max(int(git(wt, "show", "-s", "--format=%ct", c).stdout.split()[0]) for c in ("HEAD", head))
@@ -578,12 +644,12 @@ class Below:
         r = run("merge", "--quiet", "--no-ff", "--no-verify", "-m", f"Merge branch '{branch}'" + (f" ({url})" if url != "-" else ""), head)
         if r.returncode == 0:
             return
-        paths = left()
+        paths = unmerged(wt)
         if not paths:
             raise RuntimeError(f"cannot merge {branch}: {((r.stderr or r.stdout).strip() or 'failed').splitlines()[-1]}")
         bad = [p for p in paths if not (is_changelog(p) and union_resolve(wt, p))]
         if bad:
-            raise clash(bad)
+            raise self.clash(branch, bad, wt)
         r = run("commit", "--quiet", "--no-verify", "--no-edit")
         if r.returncode:
             raise RuntimeError(f"cannot commit the merge of {branch}: {((r.stderr or r.stdout).strip() or 'failed').splitlines()[-1]}")
@@ -607,13 +673,13 @@ def pick(a):
         if not needs:
             raise Refuse("--needs names no branch")
         below = Below(a.repo, config_of(a.cfg, a.repo), a.offline, a.timeout)
-        onto, holds, merged = below.settle(needs)
-        head = below.start(onto, holds)
+        onto, holds, merged, closed = below.settle(needs)
+        if closed:
+            return stop(closed[0][0], f"its PR {closed[0][1]} was closed without a merge")
+        head = below.start(onto, holds, os.environ.get("TEMPO_FLEET", ""))
     except Clash as e:
         print(e)
         return 3
-    except Closed as e:
-        return stop(e.branch, str(e))
     except (Refuse, Unknown) as e:
         return stop(",".join(needs), str(e))
     why = "everything it needs has merged" if not holds else "with separate work merged in" if any(h[0] != onto for h in holds) else "not merged yet"
@@ -633,8 +699,9 @@ def below_command(a):
         return 0
     try:
         below = Below(a.repo, config_of(a.cfg, a.repo), timeout=a.timeout)
-        onto, holds, merged = below.settle([x["branch"] for x in had], st.get("base_branch") in below.finals)
-        now, moved = {b: tip for b, tip, _ in holds}, []
+        onto, holds, merged, closed = below.settle([x["branch"] for x in had], st["base_branch"] if st.get("base_branch") in below.finals else None,
+                                                   {x["branch"]: x["head"] for x in had})
+        now, moved, gone = {b: tip for b, tip, _ in holds}, [], [f"BELOW: CLOSED {b} {url}" for b, url in closed]
         for x in had:
             into = next((w for b, _, w in merged if b == x["branch"]), None)
             if into:
@@ -642,19 +709,17 @@ def below_command(a):
             elif x["branch"] in now and now[x["branch"]] != x["head"]:
                 moved.append(f"BELOW: MOVED {x['branch']} {x['head'][:10]}..{now[x['branch']][:10]}")
         if not moved and not a.force:
-            print("BELOW: SAME")
+            print("\n".join(gone or ["BELOW: SAME"]))
             return 0
-        head = below.start(onto, holds)
+        head = below.start(onto, holds, str(Path(a.task).resolve()))
     except Clash as e:
         print(e)
         return 3
-    except Closed as e:
-        print(f"BELOW: CLOSED {e.branch} {e.url}")
-        return 0
     except (Refuse, Unknown) as e:
         print(f"BELOW: UNKNOWN {e}")
         return 0
-    print("\n".join([*(moved or ["BELOW: SAME"]), *below.notes(onto, holds, merged), f"ONTO: {head}  PR-BASE: {onto}",
+    print("\n".join([*gone, *(moved or ([] if gone else ["BELOW: SAME"])), *below.notes(onto, holds, merged),
+                     f"ONTO: {head}  PR-BASE: {below.pr_base if onto in below.finals else onto}",
                      f"SET: {below.options(onto, holds, head)}"]))
     return 0
 

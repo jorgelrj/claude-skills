@@ -178,6 +178,74 @@ class Pick(Bench):
         subprocess.run(["git", "-C", wt, "commit", "-qam", "both"], check=True)
         self.assertEqual(self.git("show", f"{self.pick('feat/a', 'feat/b')['HEAD']}:shared.txt"), "a and b")
 
+    def test_two_tasks_that_start_at_once_on_the_same_prs_do_not_share_a_worktree(self):
+        self.commit("feat/a", "a1", "main", a="a", **{"shared.txt": "a\n"})
+        self.commit("feat/b", "b1", "main", b="b")
+        self.open_pr(1, "feat/a")
+        self.open_pr(2, "feat/b")
+        first, merge, inner = tempo_base.Below(self.repo, self.config), tempo_base.Below.merge, []
+
+        def between(me, wt, *args):  # the second one runs from start to end while the first has its worktree
+            if me is first:
+                with mock.patch.object(tempo_base.os, "getpid", return_value=1):
+                    inner.append(self.pick("feat/a", "feat/b")["HEAD"])
+            return merge(me, wt, *args)
+        with mock.patch.object(tempo_base.Below, "merge", between):
+            onto, holds, *_ = first.settle(["feat/a", "feat/b"])
+            self.assertEqual([first.start(onto, holds)], inner)
+        self.assertEqual(self.git("worktree", "list").count("\n"), 0)
+
+    def test_a_conflict_is_resolved_by_each_task_in_its_own_worktree(self):
+        self.commit("feat/a", "a1", "main", **{"shared.txt": "a\n"})
+        self.commit("feat/b", "b1", "main", **{"shared.txt": "b\n"})
+        self.open_pr(1, "feat/a")
+        self.open_pr(2, "feat/b")
+        said = []
+        for n, key in enumerate(("C", "D", "C"), 1):
+            with mock.patch.dict(os.environ, {"TEMPO_FLEET": key}), mock.patch.object(tempo_base.os, "getpid", return_value=n):
+                said.append(self.pick("feat/a", "feat/b", code=3)["BASE"])
+        self.assertNotEqual(said[0], said[1])
+        self.assertEqual(said[0], said[2])
+
+    def test_a_lower_pr_that_changed_after_the_upper_was_cut_and_merged_keeps_the_line(self):
+        self.commit("feat/a", "a1", "main", **{"shared.txt": "a\n"})
+        b = self.commit("feat/b", "b1", "feat/a", b="b")
+        self.open_pr(1, "feat/a")
+        self.open_pr(2, "feat/b", "feat/a")
+        self.commit("feat/a", "a2", **{"shared.txt": "a2\n"})
+        self.squash("feat/a")
+        for base in ("feat/a", "main"):  # GitHub moved it to the base, or did not
+            self.prs["feat/b"]["baseRefName"] = base
+            got = self.pick("feat/a", "feat/b")
+            self.assertEqual((got["HEAD"], got["INIT"].split()[1]), (b, "feat/b"))
+
+    def test_work_merged_into_another_final_branch_is_taken_from_there(self):
+        self.config["pr"] = {"base": "release"}
+        self.commit("release", "r1", "main", r="r")
+        self.commit("feat/a", "a1", "main", a="a")
+        self.open_pr(1, "feat/a", "release")
+        self.init(self.pick("feat/a"))
+        merge = self.squash("feat/a", "release")
+        self.base("below", "--task", self.d)
+        self.assertIn(f"ONTO: {merge}  PR-BASE: release", self.said)
+        self.assertIn("SET: --base-branch release", self.said)
+
+    def test_a_merge_the_fetched_base_does_not_hold_is_no_answer(self):
+        self.commit("feat/a", "a1", "main", a="a")
+        self.open_pr(1, "feat/a")
+        self.init(self.pick("feat/a"))
+        stray = self.commit("stray", "s1", "main", push=False, s="s")
+        self.prs["feat/a"].update(state="MERGED", mergeCommit={"oid": stray})
+        self.assertIn("does not hold its merge commit", self.base("below", "--task", self.d)["BELOW"])
+
+        def ask(_, b):  # it merges while gh is asked: the base is fetched after that
+            self.squash("feat/a")
+            return self.prs[b]
+        self.prs["feat/a"].update(state="OPEN")
+        with mock.patch.object(tempo_base.Below, "ask", ask):
+            self.base("below", "--task", self.d)
+        self.assertIn(f"ONTO: {self.git('rev-parse', 'main')}  PR-BASE: main", self.said)
+
     def test_a_closed_pr_and_a_missing_branch_stop(self):
         self.commit("feat/a", "a1", "main", a="a")
         self.open_pr(1, "feat/a")
@@ -250,6 +318,23 @@ class Moves(Bench):
         self.squash("feat/b")
         self.move()
         self.assertEqual(self.subjects("main", "feat/me"), ["m1"])
+
+    def test_a_closed_pr_does_not_hide_that_another_one_merged(self):
+        self.commit("feat/a", "a1", "main", a="a\n")
+        b = self.commit("feat/b", "b1", "main", b="b\n")
+        self.open_pr(1, "feat/a")
+        self.open_pr(2, "feat/b")
+        got = self.pick("feat/a", "feat/b")
+        self.init(got)
+        self.commit("feat/me", "m1", got["HEAD"], push=False, me="1\n")
+        self.squash("feat/a")
+        self.prs["feat/b"]["state"] = "CLOSED"
+        self.git("push", "-q", "origin", "--delete", "feat/b")
+        self.move()
+        self.assertIn(f"BELOW: CLOSED feat/b {URL}2", self.said)
+        st = self.state()
+        self.assertEqual((st["base_branch"], st["pr_base"], [x["head"] for x in st["below"]]), ("main", None, [b]))
+        self.assertEqual(self.git("show", "feat/me:b"), "b")
 
     def test_a_closed_pr_below_leaves_the_task_where_it_is(self):
         self.upper()

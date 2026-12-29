@@ -640,6 +640,37 @@ class Edges(Base):
     def needs(self):
         return [(x["kind"], x["node"]) for x in tc.status_body()["campaigns"][0]["needs_you"]]
 
+    def low(self, prs, edges):
+        """A campaign whose nodes ended with these PRs: {node: (state, base)}, each on its branch feat/<node>."""
+        self.campaign(self.plan([node(x) for x in "ABC"], edges))
+        r = self.rec()
+        for n, (k, (state, base)) in enumerate(prs.items(), 1):
+            r["nodes"][k].update(status="DONE", prs_at=1.0, branch=f"feat/{k}", task=k, prs=[{**self.pr(state, "green", n), "base": base}])
+        tc._save(r)
+        return r
+
+    def test_an_unlinked_pr_on_a_merged_branch_is_to_be_moved_not_merged(self):
+        edges = [edge("A", "B", "code"), edge("B", "C", "merged")]
+        r = self.low({"A": ("OPEN", "main"), "B": ("OPEN", "feat/A")}, edges)
+        self.assertEqual(self.needs(), [("merge", "A")])
+        self.assertIn("(after A, then while its base is still feat/A, first `/tempo:feature --onto B ", tc.write_summary(r).read_text())
+        r["nodes"]["A"]["prs"][0]["state"] = "MERGED"
+        tc._save(r)
+        self.assertEqual(self.needs(), [("blocked-pr", "B")])
+        self.assertIn("its base is still feat/A", tc.status_body()["campaigns"][0]["needs_you"][0]["text"])
+        r["nodes"]["B"]["prs"][0]["base"] = "main"
+        tc._save(r)
+        self.assertEqual(self.needs(), [("merge", "B")])
+
+    def test_a_pr_merged_into_the_branch_below_is_not_in_the_base(self):
+        r = self.low({"A": ("OPEN", "main"), "B": ("MERGED", "feat/A")}, [edge("A", "B", "code"), edge("B", "C", "code")])
+        self.assertIn("--stack-on", tc.start_argv(r, "C"))
+        merged = {"from": "B", "to": "C", "kind": "merged"}
+        self.assertEqual(tc.edge_met(r, merged), (False, "merged B: its PR was merged into feat/A, which has not merged"))
+        r["nodes"]["A"]["prs"][0]["state"] = "MERGED"
+        self.assertNotIn("--stack-on", tc.start_argv(r, "C"))
+        self.assertEqual(tc.edge_met(r, merged), (True, ""))
+
     def test_a_pr_closed_below_blocks_what_has_not_started_until_it_opens_again(self):
         self.campaign(self.plan([node(x) for x in "ABC"], [edge("A", "B", "code"), edge("B", "C", "code")]))
         self.tick()

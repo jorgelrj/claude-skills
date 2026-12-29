@@ -66,7 +66,7 @@ Usage: tempo_campaign.py <command> ...
                        BEHIND base or changes request) of a DONE node, while the campaign runs: the top one of a line of
                        PRs that can merge now; `NEEDS YOU: <ID> closed-pr: <node> <pr url>` for a
                        PR closed without a merge (` (its worker still runs)` after it while the node is live); `NEEDS YOU: <ID>
-                       blocked-pr: <node> <pr url> <conflicts|behind|review changes-requested>` for an open PR of a
+                       blocked-pr: <node> <pr url> <conflicts|behind|review changes-requested|its base is still <branch>>` for an open PR of a
                        DONE node that cannot merge: tell you instead of the merge need; and `CAMPAIGN: <ID>
                        <STATE> <done>/<total> <reason>` when the campaign's state changes into LIMIT (the
                        reason names the window, its percent and the reset), PAUSED, CAPPED, ORPHANED or its end;
@@ -1216,6 +1216,26 @@ def pr_num(url):
     return f"#{m.group(1)}" if m else (url or "?")
 
 
+def lower_branches(rec):
+    """The branches of the campaign's tasks and those they build on: a PR merged into one has not reached the base."""
+    return {b for n in rec["nodes"].values() for b in (n.get("branch"), *(n.get("below") or [])) if b}
+
+
+def stuck_in(rec, n, seen=()):
+    """The branch of unmerged work that a merged PR of the node went into, else None. That branch may have merged since."""
+    for p in n.get("prs") or []:
+        b = p.get("base")
+        if p.get("state") != "MERGED" or b in seen or b not in lower_branches(rec):
+            continue
+        low = next((x for x in rec["nodes"].values() if x.get("branch") == b), {})
+        prs = low.get("prs") or []
+        if not prs or any(x.get("state") != "MERGED" for x in prs):
+            return b
+        if deeper := stuck_in(rec, low, (*seen, b)):
+            return deeper
+    return None
+
+
 def edge_met(rec, e):
     """(met, why) of an edge, from the dependency's last known state and PRs (section 3 of the contract). A DONE
     dependency with no PR counts only once its PRs were read since it turned DONE (sync clears `prs_at` on every
@@ -1242,7 +1262,10 @@ def edge_met(rec, e):
             return False, f"{label}: no PR yet ({st})"
         todo = [p for p in prs if p.get("state") != "MERGED"]
         if not todo:
-            return True, ""
+            low = stuck_in(rec, dep)
+            if any(x.get("branch") == low and x["status"] not in ("SKIPPED", "FAILED", "ABORTED") for x in rec["nodes"].values() if low):
+                return False, f"{label}: its PR was merged into {low}, which has not merged"
+            return True, ""  # nobody follows that branch: the script that picks the base looks (stacks_on)
         red = pr_not_green(dep, todo, label)
         return False, red or f"{label}: waits for your merge of {todo[0]['url']}"
     if st == "DONE" and (kind_of(e) != "code" or prs):
@@ -1871,13 +1894,16 @@ def apply_poll(rec, nid, j, t):
     if int(j.get("moves") or 0) != int(n.get("fleet_moves") or 0):
         return False
     n["prs"] = [{"url": p.get("url"), "state": p.get("state") or "?", "ci": p.get("ci") or "?",
-                 **{k: p[k] for k in ("merge", "review") if p.get(k)}}
+                 **{k: p[k] for k in ("merge", "review", "base") if p.get(k)}}
                 for p in j.get("pr_status") or [] if isinstance(p, dict)]
     n["prs_at"] = t
     n["polled_moves"] = n.get("fleet_moves")
     n["task"] = j.get("task") or n.get("task")
     n["task_dir"] = j.get("task_dir") or n.get("task_dir")
-    n["stage"] = (j.get("task_state") or {}).get("stage") or n.get("stage")
+    st = j.get("task_state") or {}
+    if st:
+        n["branch"], n["below"] = st.get("task_branch"), [x["branch"] for x in st.get("below") or [] if x.get("url") != "-"]
+    n["stage"] = st.get("stage") or n.get("stage")
     n["next"] = (j.get("task_state") or {}).get("next") or None
     if j.get("usd") is None and j.get("runs") is not None:
         read_cost(rec["id"], nid, n, j)
@@ -1913,8 +1939,8 @@ def request_text(rec, nid):
 def stacks_on(rec, e):
     """Whether the edge starts its node with `--stack-on` the dependency: the worker's base is then picked from its branch
     (tempo_base.py pick). Not a SKIPPED dependency, nor a DONE one with no PR (fleet would queue the node for ever: its
-    --after takes a DONE dependency only with a PR). When every PR it needs has merged, the base holds it all. While one is
-    open, the merged ones are named too: that branch may lack them."""
+    --after takes a DONE dependency only with a PR). When every PR it needs has merged, the base holds it all, unless one
+    merged into the branch of a PR below it. While one is open, the merged ones are named too: that branch may lack them."""
     def dep(x):
         return rec["nodes"].get(x["from"]) or {}
 
@@ -1924,7 +1950,8 @@ def stacks_on(rec, e):
 
     def waiting(x):
         prs = dep(x).get("prs") or []
-        return kind_of(x) == "code" and usable(x) and not (prs and all(p.get("state") == "MERGED" for p in prs))
+        return kind_of(x) == "code" and usable(x) and not (
+            prs and all(p.get("state") == "MERGED" for p in prs) and not stuck_in(rec, dep(x)))
     return usable(e) and any(waiting(x) for x in incoming(rec["plan"], e["to"]))
 
 
@@ -3235,8 +3262,18 @@ def needs_of(rec, nodes, state):
         return n["status"] in ("SKIPPED", "BLOCKED-BY") or failed_final(rec, n) or (
             n["status"] == "DONE" and all(p.get("state") == "MERGED" for p in x["prs"]))
 
+    # an unlinked PR on others keeps the branch below as its base when that one merges: a merge now would end in a dead branch
+    lines, lower = github_lines(rec), lower_branches(rec)
+    low_base = {}
+    for line in lines:
+        x = by_id[line["nodes"][0]]
+        p = next((p for p in x["prs"] if p.get("state") == "OPEN" and p.get("base") in lower), None) if line["after"] else None
+        if p and x["status"] == "DONE":
+            low_base[x["id"]] = p
     # the highest PR of each line that can merge now: merging it merges those below it (GitHub), or it stands alone
-    for line in github_lines(rec) if state not in FINAL_STATES else ():
+    for line in lines if state not in FINAL_STATES else ():
+        if line["nodes"][0] in low_base:
+            continue
         left = list(itertools.takewhile(lambda x: x["status"] == "DONE" and green(x) and not blocked(x),
                                         [by_id[i] for i in line["nodes"] if not settled(by_id[i])]))
         if left and all(settled(by_id[i]) for i in line["after"]):
@@ -3247,7 +3284,8 @@ def needs_of(rec, nodes, state):
     for x in nodes:
         for w in x["waits_on"]:
             dep = next(d for d in nodes if d["id"] == w["id"])
-            if not w["met"] and ": waits for your merge of " in w["why"] and dep["status"] == "DONE" and not blocked(dep):
+            if not w["met"] and ": waits for your merge of " in w["why"] and dep["status"] == "DONE" and not blocked(dep) \
+                    and dep["id"] not in low_base:
                 url = w["why"].split(": waits for your merge of ", 1)[1]
                 merges.setdefault(w["id"], (dep, f"{x['id']} waits for your merge of {w['id']}'s PR {url}", url))
     for kind in NEED_ORDER:
@@ -3304,6 +3342,12 @@ def needs_of(rec, nodes, state):
                     words += (f" (only {', '.join(files)}: a rebase is enough)" if all(Path(f).name == "CHANGELOG.md" for f in files)
                               else f" (in {', '.join(files)}: a rebase may not be enough; retry --rebuild redoes it)")
                 need(kind, x, f"{x['id']}'s PR {url} cannot merge: {words}", pr=url)
+            elif kind == "blocked-pr" and x["id"] in low_base and all(
+                    settled(by_id[i]) for line in lines if line["nodes"][0] == x["id"] for i in line["after"]):
+                p = low_base[x["id"]]
+                need(kind, x, f"{x['id']}'s PR {p['url']} cannot merge: its base is still {p['base']}, so a merge would not reach "
+                     f"the base branch (once the PR of {p['base']} has merged, move it: /tempo:feature --onto {x['task'] or '<task-id>'} "
+                     f"move the PR onto its new base)", pr=p["url"])
             elif kind == "merge" and x["id"] in merges:
                 # nothing to run once you merged: the supervisor reads the PRs again
                 dep, text, url = merges[x["id"]]
@@ -3788,10 +3832,17 @@ def write_summary(rec):
     lines += ["", "## Merge order", ""]
     k = 0
     open_prs = {i: [p["url"] for p in rec["nodes"][i].get("prs") or [] if p.get("state") in ("OPEN", "?")] for i in order}
+    lower = lower_branches(rec)
     for line in github_lines(rec):
         left = [i for i in line["nodes"] if open_prs[i]]
         first = [i for i in line["after"] if open_prs[i]]
-        after = f" (after {', '.join(first)})" if first else ""
+        low = next((p["base"] for i in left[:1] for p in rec["nodes"][i].get("prs") or [] if p.get("state") == "OPEN" and p.get("base") in lower),
+                   None) if line["after"] else None
+        after = f"after {', '.join(first)}" if first else ""
+        if low:
+            after += (", then " if after else "") + (f"while its base is still {low}, first `/tempo:feature --onto "
+                                                    f"{rec['nodes'][left[0]].get('task') or '<task-id>'} move the PR onto its new base`")
+        after = f" ({after})" if after else ""
         if left[1:]:
             k += 1
             lines.append(f"{k}. {left[-1]} {open_prs[left[-1]][0]}{after}: the top of {' > '.join(left)}. They are one GitHub stack: "
