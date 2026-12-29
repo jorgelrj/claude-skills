@@ -778,13 +778,11 @@ class NotImported(NotImportedReaders, NotImportedScripts):
                 call()
             self.assertRegex(str(caught.exception), r"\Anotify, 1 old files: run .* db import-files\Z")
 
-    def test_the_commands_that_stale_and_audit_start_start_no_import(self):
-        import tempo_audit
+    def test_the_commands_that_stale_starts_start_no_import(self):
         import tempo_stale
         done = subprocess.CompletedProcess([], 0, "REVIEWS: OK\n", "")
         with mock.patch.object(subprocess, "run", return_value=done) as run:
             tempo_stale.call_state(["set", self.task])
-            tempo_audit.check_reviews(self.task, self.repo, types.SimpleNamespace(head="x", order_check=False))
         for call in run.call_args_list:
             words = call.args[0]
             self.assertEqual(words[words.index(str(SCRIPTS / "tempo_state.py")) + 1], "--no-import", words)

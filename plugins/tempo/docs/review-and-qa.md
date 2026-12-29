@@ -10,7 +10,7 @@ Review and QA answer different questions:
 |---|---|---|
 | Asks | Is the code right, safe, and what the Spec and the project's rules say? | Does the product do what each criterion says, when you use it? |
 | Looks at | the diff, read-only | the running app: the API with curl, the web app in a headless browser, the mobile app on an emulator or simulator |
-| Who | one `reviewer` per lens in parallel, then the `verifier` | `qa` |
+| Who | one `reviewer` per lens in parallel, then a script that merges their findings | `qa` |
 | Writes | `review/<lens>-rN.md`, `findings-rN.md` | `qa-rN.md` and the evidence in `qa/` |
 | On a fail | findings go back to the builders as a fix round | the failing criteria go back to Build |
 
@@ -18,7 +18,7 @@ Review and QA answer different questions:
 
 ### Review beside the integrate's tests
 
-Once the Work Order branches are merged, the reviewers start on that head while the integrate still runs its tests, and QA starts when review passes and the orchestrator has ruled on every Set aside line. When every candidate is LOW, QA runs beside the verifier; if the verifier then fails the round, QA is stopped at once instead of holding up the fix. While the integrate still runs, QA works in its own worktree, and waits for the integrate instead when both would use the same database, server, port or device.
+Once the Work Order branches are merged, the reviewers start on that head while the integrate still runs its tests, and QA starts when review passes and the orchestrator has ruled on every Set aside line. While the integrate still runs, QA works in its own worktree, and waits for the integrate instead when both would use the same database, server, port or device.
 
 Nothing ships until integrate, review and QA have all passed on the same head. A red integrate voids the review and QA that ran beside it: their files move to `void/`, no review round is spent on them (the red integrate counts as one, as before), and both run again on the fixed head. `tempo_state.py` refuses to move on while the integrate is open. CI rounds keep the old order.
 
@@ -33,7 +33,19 @@ Nothing ships until integrate, review and QA have all passed on the same head. A
 | ORDER | M and L, each Work Order before it integrates | the order's diff against its criteria, rules, contracts and deviations |
 | DOCS-DELIVERY | every lane, each project doc the task's diff made stale | read-only: ready-to-paste edits for that doc, or "no updates required" ([project-docs.md](project-docs.md#in-every-task)) |
 
-Security joins at QUICK and STANDARD when the task is Critical, or the diff touches authentication or authorization, parses external input into a query, command, path or template, handles secrets or tokens, moves money, or adds a dependency.
+Security joins at QUICK and STANDARD when the task is Critical, or when `tempo_sensitive.py` finds sensitive code in the diff. The script decides, not a judgement: it reads the changed lines, removed ones too, of Python, JavaScript and TypeScript, Dart, Java, Kotlin, Go, Ruby, PHP, shell and SQL, tests and docs aside, and names each place by a code.
+
+| Code | What it finds |
+|---|---|
+| DELETE | files, rows, branches or data deleted, overwritten or moved |
+| ACCESS | sign-in, roles, permissions, file modes |
+| SECRETS | passwords, tokens, keys |
+| MONEY | prices, payments, refunds |
+| MIGRATION | schema and data migrations |
+| COMMAND | started programs, evaluated code, queries and paths built from input |
+| KILL | stopped processes |
+
+It flags too much rather than too little. A task cannot move to QA, and its PR cannot open, while a sensitive change has no security review. A task that started before this rule finishes with the lenses it started with.
 
 Rules come from the base branch, never the task branch, so a change cannot rewrite its own rules: `CLAUDE.md` (root and every touched directory), `REVIEW.md`, `AGENTS.md`, rule-stating project docs, and `.tempo/rules.md`. A starter `REVIEW.md` is in `skills/review-rules/templates/`.
 
@@ -41,21 +53,25 @@ Rules come from the base branch, never the task branch, so a change cannot rewri
 
 - **Reading the request.** The SPEC reviewer, and the CORRECTNESS reviewer at QUICK or SLICE depth, read the Task Card's request (`task.md` §1) and its assumptions before the criteria, and write one line: `- Reading: Wanted: <their interpretation of the request>. Delivered: <the behaviour this diff ships>.` When the two differ, that is a READING finding. It goes to the architect (AMEND), or to OUT-OF-ORDER-DECISION or BEHAVIOUR-CHANGE when only you can say which reading you meant. It never takes the small-fix path.
 - **The criteria check** (review-rules §3.5). Follow each criterion to where its behaviour happens, not to where it is named. Read limiting words and quoted text literally. Split a criterion with several conditions and judge it by its weakest part. A test that mocks the piece being judged proves nothing. A placeholder or a hard-coded value does not meet a criterion: difficulty never lowers a criterion, a rule the architect and the builder follow too.
-- **Set aside.** Where a reviewer judged in the branch's favour on a reading that could go either way, it writes the line in raw-findings §4, in the three-part form. The verifier copies these into the findings as `SET ASIDE` lines, and the orchestrator rules on each: `KEEP` ships it as an assumption in the PR body; `UNDO` makes it a fix in the same round. It rules before QA starts, so QA never runs on code an `UNDO` is about to change. It judges by the request's words and the Task Card's assumptions, not by the cost of the fix. A doubt whose wrong side is an outcome the card calls unwanted, or one a user can reach that is wrong under every sensible reading, is a finding, not a Set aside line; one that arrives as a line anyway is ruled `UNDO`.
+- **Set aside.** Where a reviewer judged in the branch's favour on a reading that could go either way, it writes the line in raw-findings §4, in the three-part form. The findings script copies these into the findings as `SET ASIDE` lines, and the orchestrator rules on each: `KEEP` ships it as an assumption in the PR body; `UNDO` makes it a fix in the same round. It rules before QA starts, so QA never runs on code an `UNDO` is about to change. It judges by the request's words and the Task Card's assumptions, not by the cost of the fix. A doubt whose wrong side is an outcome the card calls unwanted, or one a user can reach that is wrong under every sensible reading, is a finding, not a Set aside line; one that arrives as a line anyway is ruled `UNDO`.
 - **No empty review.** Before the reviewers start, the orchestrator checks that the diff is not empty (`git diff --shortstat`). A reviewer that replies `EMPTY DIFF`, or `FILES: 0/<n>` (it read none of the diff's files), is started again once; a second such reply stops the round.
-- **Facts, not verdicts.** Reviewer, verifier and QA prompts carry facts only: never a verdict, an expected result, or a list of things to ignore (orchestrator 5.2.4).
+- **Facts, not verdicts.** Reviewer and QA prompts carry facts only: never a verdict, an expected result, or a list of things to ignore (orchestrator 5.2.4).
 
-### The verifier
+### From candidates to findings
 
-Reviewers write candidate findings only. The verifier checks each against the code, drops false positives, merges duplicates, ranks the rest HIGH, MEDIUM or LOW, and assigns each to the Work Order that owns the file. Every confirmed finding has a failure scenario and a `Blocking:` line: HIGH blocks, LOW does not, and a MEDIUM blocks when it breaks a criterion or is a defect in a changed line. The verifier is skipped only when reviewers found nothing.
+A reviewer opens the cited line, walks its own scenario and drops what the code disproves. What it writes is complete: severity, area, scenario, evidence, whether the last fix introduced it, and whether it blocks. `tempo_findings.py merge` then writes the round's findings file: it merges duplicates, keeps the highest severity, and gives each finding to the Work Order that owns the file. No agent sits between the reviewers and the fix.
+
+- Every HIGH finding gets a second look first: one fresh reviewer checks all of them against the code and answers holds, false positive, out of scope or MEDIUM. A dropped one is listed with its reason.
+- Only a blocking finding starts a fix round. HIGH blocks, LOW does not, and a MEDIUM blocks when it breaks a criterion or is a defect in a changed line that cannot wait. The rest is left open and named in the PR text.
+- The script ends with what comes next: `NEXT: PASS`, `NEXT: FIX` or `NEXT: PLAN`.
 
 ### How review converges
 
 - Before the plan, a scout reads how called services behave on repeats, timeouts and failures, not just their DTOs.
 - For retries, callbacks, scheduled jobs and idempotency keys, the Spec has a §8 state model with every state and event pair; the spec pre-check fails a missing pair.
 - Every fix starts with an interaction check: each criterion that reads the same state is re-checked, and one whose result the fix changes gets a regression test.
-- The verifier tags findings introduced by the last fix. Two such rounds in a row in one area, or 2 or more in one round, raise FIX-CHAIN, which recommends re-specifying that area rather than another patch.
-- A small fix (`limits.narrow_fix_lines`) gets a NARROW round: correctness plus the lenses that raised findings, on the fix diff only.
+- One fix round and one re-review are normal. When the re-review finds a blocking problem that the last fix introduced, there is no second patch: FIX-CHAIN goes back to the plan for that area, or cuts that scope.
+- A small fix (`limits.narrow_fix_lines`) gets a NARROW round: correctness, the lenses that raised findings, and security when the fix is sensitive. It covers the fix, the functions it changed, their callers and the same pattern elsewhere.
 - Before the PR, fixes are `fixup!` commits squashed into the commit they correct (`git.fold_fixes`). After the PR is open, fixes are plain commits.
 - Past `limits.review_rounds` you may grant `limits.review_extensions` more rounds. After that, open findings ship as known risks, listed at every gate. Only `/tempo:resume <task-id> review-limit <N>`, or the accepted option of a loop-limit stop that asks for one more round, reopens review. A HIGH known risk needs your yes before the PR opens, on autopilot too, and the PR names it. Only a passing integration reaches QA and the PR.
 
@@ -63,9 +79,13 @@ Reviewers write candidate findings only. The verifier checks each against the co
 
 `tempo_state.py` refuses to move a task to QA (`set --stage QA`, `log --to QA`) while a review lens it owes never ran in a full round, or code changed after the newest reviewed head. It is the review audit below, run on the task branch, without the order checks. The refusal names each missing lens (`MISSING:`), the files no review saw (`UNREVIEWED:`) and their commits. A review round clears it. Past the review limit, a last fix that no review saw gets one small round outside the limit; what it finds ships as a known risk and opens no new fix. Only a missing lens past the limit asks you (AUDIT), on autopilot too: (a) one more full round, or (b) accept that head, which counts for the audit before the PR as well. `/tempo:qa` and a workspace parent owe no review.
 
-### The audit before the PR
+### The audit
 
-Before the PR opens, and before each later push, the run is audited read-only. `tempo_audit.py` checks what a script can decide; a task with a decision, an escalation, slices or a parent, or a check that does not clearly pass, goes to the verifier (mode AUDIT): decisions autopilot took that should have stopped (the [critical list](flows.md#autopilot)), QA on the pushed head (a doc-only move keeps the pass, and so does an update onto the base whose only conflict was the docs home's `.acks.json`, which is not retested; a QA comment rendered for that head says so), the reproduction test, docs, and the review audit. A mismatch is the AUDIT escalation, on autopilot too.
+`tempo_audit.py` audits the run read-only, with no agent: right after QA passes, before the PR opens, and before each later push. It checks the decisions autopilot took (none that should have stopped, by the [critical list](flows.md#autopilot)), that every escalation has its answer, QA on that head (a doc-only move keeps the pass, and so does an update onto the base whose only conflict was the docs home's `.acks.json`, which is not retested; a QA comment rendered for that head says so), the reproduction test, the planned docs, and the review audit. A workspace is audited per child repo.
+
+- Right after QA, TEMPO corrects what it names (a criterion with no result, a planned doc) without asking.
+- A document whose form alone is wrong is a `FORM:` line: TEMPO corrects the form and runs the audit again.
+- Any other mismatch before the PR or a push is the AUDIT escalation, on autopilot too.
 
 ### The review audit (check 6)
 
@@ -82,7 +102,7 @@ Each `UNREVIEWED` file gets a `RESOLUTION:` line, from its change against the ne
 - `ADDS-ONLY`: every line of the reviewed file is still there, byte for byte and in the same order, and in each conflict the base only inserted lines and the resolution is the task's lines first, then the base's lines whole. A merge that adds the base's new tests after the task's is ADDS-ONLY; the base's lines put first (a `return` above the task's guard) or inside the task's own function are not, nor is any conflict where the base changed lines.
 - `REWRITES`: anything else. A dropped, edited, re-indented or moved line, a line the resolution wrote itself, a base line first, split from its hunk or put inside a reviewed one, a conflict where the base changed or removed lines, a file without a final newline, a deleted or binary file. A file resolved base first is never taken as reviewed just because its diff lines match the task's: it must be the reviewed change applied cleanly to the new base.
 
-A FAIL is `MISMATCH: 6`. You choose: (a) a FULL review round, or (b) accept it for this head only (`decide --accept-audit 6 --hash <head>`); a later head with the same code, after the fold or a docs commit, needs no new accept. On autopilot TEMPO does not ask when every mismatch is a check-6 file that is ADDS-ONLY or BOOKKEEPING, no lens is missing, and QA and the integrate passed on that head: the verifier replies `AUTOPILOT: ACCEPT-6`, and TEMPO records the accept as a `SMALL-ASK` decision (`--from "3.12 check 6"`), which the PR body lists. `decide` runs the review audit again (with the order check when `limits.order_check` is on, whatever the call says) and refuses it for any REWRITES file or missing lens, and in a workspace task, parent or child. After a CI-WAIT update that resolved a conflict, TEMPO first tests the files both sides changed on that head and has the resolved code reviewed. The audit names who accepted (`NOTE: accepted by Jorge` or `by autopilot`). In a workspace task your accept is recorded on the workspace task, and the audit of each child counts it. The orchestrator records the result with `--record` into the state's `review_audit`, which `<state> show <dir>` §4 ([commands.md](commands.md#script-commands-you-may-run-by-hand)) and the dashboard's "review not run" chip show. A lens that did not run blocks the PR until a full review round runs it.
+A FAIL is `MISMATCH: 6`. You choose: (a) a FULL review round, or (b) accept it for this head only (`decide --accept-audit 6 --hash <head>`); a later head with the same code, after the fold or a docs commit, needs no new accept. On autopilot TEMPO does not ask when every mismatch is a check-6 file that is ADDS-ONLY or BOOKKEEPING, no lens is missing, and QA and the integrate passed on that head: the audit prints `AUTOPILOT: ACCEPT-6`, and TEMPO records the accept as a `SMALL-ASK` decision (`--from "3.12 check 6"`), which the PR body lists. `decide` runs the review audit again (with the order check when `limits.order_check` is on, whatever the call says) and refuses it for any REWRITES file or missing lens, and in a workspace task, parent or child. After a CI-WAIT update that resolved a conflict, TEMPO first tests the files both sides changed on that head and has the resolved code reviewed. The audit names who accepted (`NOTE: accepted by Jorge` or `by autopilot`). In a workspace task your accept is recorded on the workspace task, and the audit of each child counts it. The orchestrator records the result with `--record` into the state's `review_audit`, which `<state> show <dir>` §4 ([commands.md](commands.md#script-commands-you-may-run-by-hand)) and the dashboard's "review not run" chip show. A lens that did not run blocks the PR until a full review round runs it.
 
 
 ## QA

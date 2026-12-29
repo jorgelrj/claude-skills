@@ -256,7 +256,7 @@ class DoneWhenRules(unittest.TestCase):
 
 FINDINGS = """\
 # Findings: T-1 / R1
-Inputs: review/raw-correctness-r1.md · Issued by: verifier
+Inputs: review/raw-correctness-r1.md · Issued by: tempo_findings.py
 Severity: as in the Raw Findings template.
 
 ## 1 Scope

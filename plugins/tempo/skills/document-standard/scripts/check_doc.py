@@ -33,6 +33,9 @@ An Investigation gets rule ANSWERS: Questions holds 1 to 6 `- Q-n:` lines, each 
 answer for a question Questions lacks.
 A Findings document also gets rule BLOCKING: every confirmed MEDIUM has a Failure scenario and a
 `Blocking: yes|no` line, and a `Blocking: yes` MEDIUM names what it breaks and why it can't wait.
+A Raw Findings document of a diff lens (CORRECTNESS, SECURITY, SPEC) is held to BLOCKING too, HIGH candidates included, and to
+rule CANDIDATE: each candidate names its Introduced, Area, Fix kind, Failure scenario, Blocking and Evidence, which
+tempo_findings.py copies into the findings file.
 An unanswered Escalation gets rule CRITICAL: §2 holds one plain `Critical: <code>` line, which decides whose answer it needs. So
 does each open decision `D-n` of a Spec or Plan, in its own line.
 A Raw Findings document gets rules READING and SETASIDE: a `- Reading:` line sets the reviewer's interpretation of the
@@ -96,8 +99,8 @@ HANDED_OFF_RE = re.compile(r"\b(?:left to|leaves? (?:it|this|the \w+) to|for (?:
 QA_EVIDENCE_RE = re.compile(r"Evidence:\s*(.*?)(?:\s+Supporting:|$)")
 QA_PATH_RE = re.compile(r"qa/[^\s,;`'\")]+")
 QA_REPRO_RE = re.compile(r"\bReproduced:\s*(\d+)\s*/\s*(\d+)(\s+INTERMITTENT\b)?")
-FINDING_RE = re.compile(r"^###\s+(F-\d+):\s*(HIGH|MEDIUM|LOW)\b", re.IGNORECASE)
-FINDING_HEAD_RE = re.compile(r"^###\s+(F-\d+)\b")
+FINDING_RE = re.compile(r"^###\s+([FC]-\d+):\s*(HIGH|MEDIUM|LOW)\b", re.IGNORECASE)
+FINDING_HEAD_RE = re.compile(r"^###\s+([FC]-\d+)\b")
 SCENARIO_RE = re.compile(r"^\s*[-*]\s+Failure scenario:[ \t]*(.*)$", re.IGNORECASE)
 BLOCKING_RE = re.compile(r"^\s*[-*]\s+Blocking:\s*(yes|no)\b(.*)$", re.IGNORECASE)
 NIL_RE = re.compile(r"^(?:nil|none|n/a)?\.?$", re.IGNORECASE)
@@ -222,6 +225,8 @@ def check_file(path, templates):
     kind = norm(m.group(1))
     if kind == "raw findings":
         check_raw(found, add)
+        if re.search(r"^- Lens:\s*(?:CORRECTNESS|SECURITY|SPEC)\s*$", "\n".join(lines), re.M):
+            check_findings(lines, add, raw=True)
     if kind in ASSUMPTION_SECTIONS:
         check_assumptions(found, ASSUMPTION_SECTIONS[kind], kind == "spec", add)
     if kind in COSTLY_TYPES:
@@ -406,8 +411,12 @@ def blank(text):
     return len(text) < 10 or bool(NIL_RE.match(text))
 
 
-def check_findings(lines, add):
-    """Findings: a confirmed MEDIUM says whether it blocks and how it fails, so the board's bar can read it."""
+CANDIDATE_FIELDS = {"Introduced": r"INTRODUCED BY \S+ F-\d+|REPEAT\b|NIL\b", "Area": r"\S", "Fix kind": r"(?:LOCAL|STATE)\b", "Evidence": r"\S"}
+
+
+def check_findings(lines, add, raw=False):
+    """Findings: a confirmed MEDIUM says whether it blocks and how it fails, so the board's bar can read it. `raw`: a
+    reviewer's candidates, which hold every field the findings file needs; a HIGH one too, since its check may make it MEDIUM."""
     section, in_fence, blocks = None, False, []
     for i, line in enumerate(lines, start=1):
         if line.startswith("```"):
@@ -418,28 +427,32 @@ def check_findings(lines, add):
             s = SECTION_RE.match(line)
             section = norm(s.group(2)) if s else None
             continue
-        if section != "confirmed findings":
+        if section != ("candidate findings" if raw else "confirmed findings"):
             continue
         f = FINDING_RE.match(line)
         if not f and FINDING_HEAD_RE.match(line):
             add(i, "SEVERITY", f"{FINDING_HEAD_RE.match(line).group(1)} needs a severity of HIGH, MEDIUM or LOW, "
                 "in English whatever the project language (document-standard §1.5)")
         if f:
-            blocks.append({"id": f.group(1), "severity": f.group(2).upper(), "line": i, "scenario": None, "blocking": None})
+            blocks.append({"id": f.group(1), "severity": f.group(2).upper(), "line": i, "scenario": None, "blocking": None, "body": []})
         elif blocks:
+            blocks[-1]["body"].append(line)
             sc, bl = SCENARIO_RE.match(line), BLOCKING_RE.match(line)
             if sc and blocks[-1]["scenario"] is None:
                 blocks[-1]["scenario"] = sc.group(1)
             if bl and blocks[-1]["blocking"] is None:
                 blocks[-1]["blocking"] = (bl.group(1).lower(), bl.group(2), i)
     for b in blocks:
-        if b["severity"] != "MEDIUM":
-            continue
         tag = b["id"]
+        for name, form in CANDIDATE_FIELDS.items() if raw else ():
+            if not any(re.match(rf"\s*[-*]\s+{name}:\s*(?:{form})", x) for x in b["body"]):
+                add(b["line"], "CANDIDATE", f"{tag} needs a '- {name}:' line as review-rules §4.7 says")
+        if b["severity"] == "LOW" or b["severity"] == "HIGH" and not raw:
+            continue
         if b["scenario"] is None or blank(b["scenario"]):
-            add(b["line"], "BLOCKING", f"{tag} is MEDIUM but has no '- Failure scenario:' with a concrete input and wrong result")
+            add(b["line"], "BLOCKING", f"{tag} is {b['severity']} but has no '- Failure scenario:' with a concrete input and wrong result")
         if b["blocking"] is None:
-            add(b["line"], "BLOCKING", f"{tag} is MEDIUM but has no '- Blocking: yes|no' line")
+            add(b["line"], "BLOCKING", f"{tag} is {b['severity']} but has no '- Blocking: yes|no' line")
             continue
         answer, rest, at = b["blocking"]
         if answer != "yes":

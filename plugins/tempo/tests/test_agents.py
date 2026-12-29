@@ -81,7 +81,7 @@ class NoStateFiles(unittest.TestCase):
         self.assertEqual([x[:80] for x in text.splitlines() if files.search(x) and "import" not in x], [])
 
     def test_what_read_the_files_asks_the_state_script(self):
-        for rel in ("skills/orchestrator/SKILL.md", "commands/resume.md", "agents/verifier.md",
+        for rel in ("skills/orchestrator/SKILL.md", "commands/resume.md",
                     "skills/artifact-templates/SKILL.md", "skills/artifact-templates/templates/pr-summary.md",
                     "README.md", "docs/commands.md"):
             self.assertIn("<state> show", (PLUGIN / rel).read_text(encoding="utf-8"), rel)
@@ -202,8 +202,6 @@ class QaStart(unittest.TestCase):
         self.assertIn("before QA starts", self.rule(self.review, "- Set aside."))
         start = self.rule(self.qa, "- QA starts at once.")
         self.assertIn("every Set aside line is ruled KEEP", start)
-        self.assertLess(start.index("rule on the §4 Set aside lines of the raw review files"),
-                        start.index("start QA and the docs checks once every line is KEEP"))
         self.assertIn("IF a ruling is UNDO, THEN start no QA", start)
         self.assertIn("does not hold QA", start)  # the hard stop opens no fix round, so QA must still run
 
@@ -251,11 +249,11 @@ class ReachableWrongOutcome(unittest.TestCase):
         for p in (AGENTS / "reviewer.md", template):
             self.assertIn("review-rules §3.6.5", p.read_text(encoding="utf-8"), p.name)
 
-    def test_the_verifier_does_not_drop_it_for_the_criterias_silence(self):
-        text = (AGENTS / "verifier.md").read_text(encoding="utf-8")
-        rule = next(x for x in text.splitlines() if x.strip().startswith("8. A correctness, security or spec candidate"))
+    def test_no_reviewer_drops_it_for_the_criterias_silence(self):
+        text = (PLUGIN / "skills" / "review-rules" / "SKILL.md").read_text(encoding="utf-8")
+        rule = next(x for x in text.splitlines() if x.strip().startswith("- 4.8.4 A correctness, security or spec candidate"))
         self.assertIn("the criteria's silence is no reason to drop it", rule)
-        self.assertIn("neither causes nor changes, or that a later slice builds, is still OUT OF SCOPE", rule)
+        self.assertIn("neither causes nor changes, or that a later slice builds, is still out of scope", rule)
 
     def test_the_ruling_reads_the_cards_assumptions(self):
         skill = _skill.orchestrator()
@@ -332,16 +330,16 @@ class ReviewDisciplineTest(unittest.TestCase):
         self.assertIn("Ruling: KEEP", orch)  # the orchestrator rules on each Set aside line
 
     def test_the_review_audit_is_check_6(self):
-        verifier = self.read("agents/verifier.md")
-        self.assertRegex(verifier, r"(?m)^6\. Reviews\. Run `<state> reviews ")
-        self.assertIn("MISMATCH: <1-6>", verifier)
+        audit = self.read("skills/orchestrator/scripts/tempo_audit.py")
+        self.assertIn("(6, check_reviews)", audit)
+        self.assertIn("MISMATCH: <1-6>", audit)
         orch = _skill.orchestrator()
         self.assertIn("--accept-audit 6", orch)
         self.assertIn("reviews <dir> --head <that head> --record", orch)
 
     def test_one_place_says_what_stops_on_autopilot(self):
         """#337: the texts point at tempo_asks.critical, and none keeps a list of kinds of its own."""
-        for rel in ("skills/orchestrator/SKILL.md", "commands/campaign.md", "commands/fleet.md", "agents/verifier.md"):
+        for rel in ("skills/orchestrator/SKILL.md", "commands/campaign.md", "commands/fleet.md"):
             self.assertIn("`<asks> critical", self.read(rel), rel)
         for rel in ("commands/campaign.md", "commands/fleet.md"):
             self.assertIn("rubric's costly readings (2.11)", self.read(rel), rel)  # asked before the start
@@ -360,14 +358,23 @@ class ReviewDisciplineTest(unittest.TestCase):
 
     def test_costly_stop_in_every_lane_and_on_resume(self):
         orch = _skill.orchestrator()
-        self.assertIn("A \"COSTLY stop\" below, in resume step 5 and in verifier check 2 means either form", orch)
+        self.assertIn("A \"COSTLY stop\" below, in resume step 5 and in AUDIT check 2 means either form", orch)
         resume = self.read("commands/resume.md").splitlines()
         answer = next(l for l in resume if l.startswith("   - IF an answer is given above"))
         bare = next(l for l in resume if l.startswith("   - IF no answer is given and the open stop is a COSTLY stop"))
         self.assertIn("--explain off", answer)  # a GATE-SPEC answer that carried the explanation clears it
         self.assertNotIn("copy the answer", bare)  # a bare resume has no answer to copy
         self.assertIn("GATE-SPEC or GATE-PLAN whose `spec.md` §1 or `plan.md` holds a `COSTLY:` D-n", bare)
-        self.assertIn("(COSTLY <class>, taken without words)", self.read("agents/verifier.md"))
+        self.assertIn("(COSTLY <class>, taken without words)", orch)
+
+    def test_no_agent_judges_the_findings_or_the_audit(self):
+        """#361: the script merges what reviewers wrote, a second reviewer checks the HIGH ones, and the audit is a script."""
+        found = [str(p.relative_to(PLUGIN)) for p in sorted(PLUGIN.rglob("*")) if p.suffix in (".md", ".py", ".yaml", ".json")
+                 and p.name not in ("CHANGELOG.md", "test_agents.py") and re.search("verif" + "ier", p.read_text(encoding="utf-8"), re.I)]
+        self.assertEqual(found, [])
+        reviewer = self.read("agents/reviewer.md")
+        for lens in ("HIGH-CHECK", "REPRO-CHANGE"):
+            self.assertIn(lens, reviewer)
 
     def test_autopilot_decisions_are_written_in_three_parts(self):
         orch = _skill.orchestrator()
@@ -484,7 +491,7 @@ class StateDbInit(unittest.TestCase):
 class FrontmatterTest(unittest.TestCase):
     def test_every_key_is_one_claude_code_applies_to_a_plugin_agent(self):
         files = sorted(AGENTS.glob("*.md"))
-        self.assertGreaterEqual(len(files), 10)
+        self.assertGreaterEqual(len(files), 9)
         for p in files:
             fm = frontmatter(p.read_text(encoding="utf-8"))
             self.assertEqual(set(fm) - AGENT_KEYS, set(), f"{p.name}: unknown frontmatter keys")

@@ -137,8 +137,8 @@ HIGH = re.compile(r"\bHIGH\b|\b[Hh]igh(?=[- ](?:severity|findings?)\b|:|\))")
 NO_HIGH = re.compile(r"\b(?:no|not|0|zero|none(?: is| are| of them(?: is| are)?)?|without(?: an?)?)\s+(?:\w+\s+)?HIGH\b|"
                      r"\bHIGH(?:\s+findings?)?\s*(?::\s*(?:0|none|nil)\b|0\b)", re.I)
 SHIPS = re.compile(r"\bship\w*\b|\bknown risks?\b|\bopen the PR\b|\bend the task\b|\baccept\w* the (?:branch|head|risk)", re.I)
-# What a recommendation on open findings may do without a person: another round, or a re-spec. Anything else leaves them open.
-FIXES = re.compile(r"\b(?:one more|another|extension|extra|second|third|further|next)\s+(?:\w+[- ]){0,3}?round\b|\bre-?spec\w*", re.I)
+# What a recommendation on open findings may do without a person: another round, or back to the plan. Anything else leaves them open.
+FIXES = re.compile(r"\b(?:one more|another|extension|extra|second|third|further|next)\s+(?:\w+[- ]){0,3}?round\b|\bre-?spec\w*|\bback to the plan\b", re.I)
 LEAVES = re.compile(r"\bleft open\b|\bleav\w+|\bstop fixing\b|\b(?:go on|continue|proceed|move on)\b|\bnoted\b|\blisted\b|\bfollow-?ups?\b|"
                     r"\b(?:no|not|without|instead of|skip)\s+(?:an?\s+|the\s+)?(?:one more|another|extension|extra|further|next|re-?spec)", re.I)
 # How a recommendation or an answer names an option: `(b)`, `b, because`, `b because`, `option b`, `take (b)`

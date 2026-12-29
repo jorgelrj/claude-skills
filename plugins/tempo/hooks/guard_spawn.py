@@ -38,7 +38,7 @@ expansion (`${${D}%/}`, `${$(cmd)%/}`) prompts too, also in the script of a `zsh
 
 It also denies a `sh -c` script (bash, zsh, dash, ksh) that holds a zsh flag or a quote inside a quoted `${...}` when the
 command names rm anywhere, even as text in a heredoc: Claude Code then prompts "This shell -c script runs rm and could
-not be checked", though nothing is removed (#319: a verifier's probe stopped a worker). The reason says to run the script
+not be checked", though nothing is removed (#319: a judge's probe stopped a worker). The reason says to run the script
 from a file, which does not prompt.
 
 It also denies running a shell variable that this same command set to several words:

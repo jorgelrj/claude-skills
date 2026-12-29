@@ -1,4 +1,4 @@
-"""Tests for tempo_audit.py: it passes a clean task by itself and sends everything else to the verifier.
+"""Tests for tempo_audit.py: the whole audit by script. It passes a clean task and names every mismatch of another.
 
 Run: python3 -m unittest discover -s <plugin>/tests -p test_audit.py -v
 """
@@ -98,8 +98,8 @@ class Audit(unittest.TestCase):
         r = subprocess.run([sys.executable, str(SCRIPTS / "tempo_audit.py"), str(self.d), "--head", head or self.head,
                             "--base", self.base, *extra], capture_output=True, text=True, env=self.env)
         self.assertEqual(r.stderr, "")
-        lines = r.stdout.strip().splitlines()
-        self.assertEqual(r.returncode, 0 if lines[-1] == "AUDIT: PASS" else 3)
+        lines = self.lines = r.stdout.strip().splitlines()
+        self.assertEqual(r.returncode, {"AUDIT: PASS": 0, "AUDIT: FAIL": 3, "AUDIT: FORM": 4}[lines[-1]])
         return {x.split(":")[0].split()[-1]: x for x in lines}
 
     def reviewed(self):
@@ -111,54 +111,145 @@ class Audit(unittest.TestCase):
             (self.d / "review" / f"{lens}-r1.md").write_text(f"# Raw Findings: T-001 / {lens.upper()} / r1\n")
             self.state("agent", "start", f"a{lens}", "--label", f"reviewer-{lens}-r1", "--output", f".tempo/T-001/review/{lens}-r1.md")
         (self.d / "findings-r1.md").write_text(
-            f"# Findings: T-001 / R1\nInputs: x · Issued by: verifier\n\n## 1 Scope\n- Round kind: FULL\n- Lenses: CORRECTNESS, SPEC\n"
+            f"# Findings: T-001 / R1\nInputs: x · Issued by: tempo_findings.py\n\n## 1 Scope\n- Round kind: FULL\n- Lenses: CORRECTNESS, SPEC\n"
             f"- Diff: {self.base[:9]}..{self.head[:9]}\n\n## 2 Confirmed findings\n- NIL\n\n## 3 Dropped findings\n- NIL\n\n"
             "## 4 Sibling sweep\n- NIL\n\n## 5 Left open\n- NIL\n\n## 6 Result\n- PASS\n- Introduced findings: 0. Areas: NIL\n")
 
-    def test_a_clean_task_passes_without_the_verifier(self):
-        self.reviewed()
-        out = self.audit()
-        self.assertEqual(out["AUDIT"], "AUDIT: PASS", out)
+    ESC = ("# Escalation: T-001 / ESC-1\nRaised by: x · From: y\n\n## 1 Question\nWhich list order?\n\n## 2 Kind\n{kind}\nCritical: {mark}\n\n"
+           "## 3 Context\n- x\n\n## 4 Options\n- (a) newest first: it sorts\n- (b) oldest first: it does not\n\n"
+           "## 5 Recommendation\na, because users look for new ones.\n\n## 6 Answer\n{answer}\n")
 
-    def test_a_missing_review_goes_to_the_verifier(self):
-        out = self.audit()
-        self.assertIn("MISSING", out["6"])
-        self.assertEqual(out["AUDIT"], "AUDIT: VERIFIER | check 6")
+    def esc(self, answer="b, 2026-12-01", kind="ASK", mark="NO"):
+        (self.d / "esc-1.md").write_text(self.ESC.format(answer=answer, kind=kind, mark=mark))
 
-    def test_an_escalation_or_a_decision_goes_to_the_verifier(self):
-        self.reviewed()
-        (self.d / "esc-1.md").write_text("x")
-        self.assertIn("escalations to judge (esc-1.md)", self.audit()["AUDIT"])
-        (self.d / "esc-1.md").unlink()
+    def decided(self, **more):
         s = tempo_state.read(self.d)
-        s["decisions"] = [{"kind": "GATE-SPEC"}]
+        s["decisions"] = [{"at": "2026-12-01 10:00", "kind": "ASK", "question": "Which list order?", "choice": "(a) newest first",
+                           "why": "users look for new ones", "from": "esc-1.md", **more}]
         state_seed.seed_task(self.d.parent, self.d.name, s)
-        self.assertIn("decisions to judge", self.audit()["AUDIT"])
 
-    def test_a_split_or_child_task_goes_to_the_verifier(self):
+    def test_a_clean_task_passes_and_needs_no_agent(self):
         self.reviewed()
-        (self.d.parent / "T-001-s1").mkdir()
-        self.assertIn("a split task", self.audit()["AUDIT"])
+        self.assertEqual(self.audit()["AUDIT"], "AUDIT: PASS")
 
-    def test_qa_that_did_not_pass_or_saw_other_code_is_unclear(self):
+    def test_a_missing_review_is_a_mismatch(self):
+        out = self.audit()
+        self.assertIn("FAIL | MISSING", out["6"])
+        self.assertIn("MISMATCH: 6 | MISSING r1 correctness", out["MISMATCH"])
+        self.assertIn("ASK (a review lens is missing)", out["AUTOPILOT"])
+
+    def test_an_escalation_needs_its_answer(self):
+        self.reviewed()
+        self.esc()
+        self.assertEqual(self.audit()["AUDIT"], "AUDIT: PASS")
+        self.esc("NIL")
+        self.assertEqual(self.audit()["MISMATCH"], f"MISMATCH: 2 | its §6 Answer is empty | {self.d / 'esc-1.md'}")
+        self.esc("Autopilot: accepted (a), 2026-12-01")
+        self.assertIn("no decision records that", self.audit()["2"])
+
+    def test_only_a_costly_stop_is_resumed_without_words(self):
+        self.reviewed()
+        self.esc("resumed without words, 2026-12-01")
+        self.assertIn("FAIL | ASK was resumed without words", self.audit()["2"])
+        self.esc("resumed without words, 2026-12-01", kind="COSTLY", mark="DATA")
+        p = self.d / "wo-01.md"
+        p.write_text(p.read_text().replace("\n## 3", "- Sort by date — instead of by name — if wrong: the order changes (COSTLY CONTRACT, taken without words)\n\n## 3"))
+        self.assertEqual(self.audit()["AUDIT"], "AUDIT: PASS")  # before the PR text is written
+        (self.d / "pr.md").write_text("# PR Summary: T-001\n\n## 2 Assumptions\n- NIL\n\n## 5 Findings left open\n- NIL\n")
+        out = self.audit()
+        self.assertIn("lacks the assumption esc-1.md took: Sort by date", out["FORM"])
+        self.assertEqual(out["AUDIT"], "AUDIT: FORM")
+
+    def test_a_decision_is_judged_by_its_source(self):
+        self.reviewed()
+        self.esc("Autopilot: accepted (a), 2026-12-01")
+        self.decided()
+        self.assertEqual(self.audit()["AUDIT"], "AUDIT: PASS")
+        self.decided(choice="(b) oldest first")
+        self.assertIn("D-1: it is not the recommendation of esc-1.md", self.audit()["MISMATCH"])
+        self.assertIn("a mismatch other than an unreviewed file", self.audit()["AUTOPILOT"])
+        self.esc("Autopilot: accepted (a), 2026-12-01", mark="DATA")
+        self.decided()
+        self.assertIn("D-1: only Jorge answers esc-1.md", self.audit()["MISMATCH"])
+        self.decided(superseded={"at": "2026-12-02 10:00", "gate": "ok"})
+        self.assertEqual(self.audit()["AUDIT"], "AUDIT: PASS")
+
+    def test_a_decision_written_by_hand_is_a_mismatch(self):
+        self.reviewed()
+        (self.d / "decisions.md").write_text("# Autopilot decisions: T-001\n\n## 1 Decisions\n- D-1 | now | ASK | x | Chose: y | Why: z\n")
+        self.assertIn("D-1 is not in the task state", self.audit()["1"])
+
+    def test_a_workspace_is_audited_per_child(self):
+        self.reviewed()
+        ws = self.repo.parent / "ws" / ".tempo" / "T-009"
+        ws.mkdir(parents=True)
+        s = {**tempo_state.read(self.d), "task": "T-009", "flow": "WORKSPACE"}
+        state_seed.seed_task(ws.parent, ws.name, s)
+        (ws / "plan.md").write_text("# Plan: T-009\n\n## 9 Joint checks\n- [AC-1] a. Live: API /x\n- [AC-2] b. Live: NONE (guard: x)\n")
+        (ws / "qa").mkdir()
+        for f in ("AC-1.http.txt", "AC-2.txt"):
+            (ws / "qa" / f).write_text("x\n")
+        (ws / "qa-joint-r1.md").write_text(QA.format(head=self.head, result="PASS").replace("- Branch:", "- repo: Branch:"))
+
+        def audit(head):
+            r = subprocess.run([sys.executable, str(SCRIPTS / "tempo_audit.py"), str(ws), "--child", f"{self.d}={head}"], capture_output=True, text=True, env=self.env)
+            return r.returncode, r.stdout
+        self.assertEqual(audit(self.head)[0], 0, audit(self.head))
+        code, out = audit(self.commit("later", **{"app.py": "x = 3\n"}))
+        self.assertEqual(code, 3)
+        self.assertIn("MISMATCH: 3 | code moved since QA saw", out)
+        self.assertNotIn("AUTOPILOT", out)
+
+    def test_autopilot_accepts_a_base_line_beside_the_tasks_only_with_a_green_integrate_on_that_head(self):
+        self.base = self.commit("base", **{"app.py": "one = 1\n"})
+        self.git("checkout", "-q", "-b", "task")
+        self.head = self.commit("change", **{"app.py": "one = 1\ntask = 1\n"})
+        self.reviewed()
+        self.git("checkout", "-q", "main")
+        self.base = self.commit("base moved", **{"app.py": "one = 1\nbase = 1\n"})
+        self.git("checkout", "-q", "-B", "task", "main")
+        self.head = self.commit("change", **{"app.py": "one = 1\ntask = 1\nbase = 1\n"})
+        self.state("set", "--base-commit", self.base)
+        self.qa()
+        out = self.audit()
+        self.assertIn("UNREVIEWED ADDS-ONLY", out["MISMATCH"])
+        self.assertEqual(out["AUTOPILOT"], "AUTOPILOT: ASK | no integration report")
+        report = "# Integration Report: T-001\n\n## 4 Verification\n- `t`: exit 0, run 1, TREE {} clean AT /x\n\n## 5 Result\nPASS\n"
+        (self.d / "integration.md").write_text(report.format(self.base))
+        self.assertIn("not at this head", self.audit()["AUTOPILOT"])
+        (self.d / "integration.md").write_text(report.format(self.head))
+        self.assertIn("AUTOPILOT: ACCEPT-6", self.lines if self.audit() else [])
+        self.head = self.commit("rewrite", **{"app.py": "one = 2\n"})
+        self.qa()
+        self.assertIn("not ADDS-ONLY or BOOKKEEPING", self.audit()["AUTOPILOT"])
+
+    def test_qa_that_did_not_pass_or_saw_other_code_is_a_mismatch(self):
         self.qa(result="FAIL")
-        self.assertIn("UNCLEAR", self.audit()["3"])
+        self.assertIn("FAIL |", self.audit()["3"])
         self.qa(head=self.base)
-        self.assertIn("UNCLEAR | the tree moved", self.audit()["3"])
+        self.assertIn("FAIL | code moved since QA saw", self.audit()["3"])
+
+    def test_a_report_that_only_reads_badly_is_a_form_fault(self):
+        self.reviewed()
+        p = self.d / "qa-r1.md"
+        p.write_text(p.read_text() + "\n## 9 Extra\n- x\n")
+        out = self.audit()
+        self.assertEqual(out["AUDIT"], "AUDIT: FORM")
+        self.assertIn(f"FORM: {p} | SECTION", out["FORM"])
 
     def test_a_recorded_base_update_keeps_the_qa_pass(self):
         self.qa(head=self.base)
         (self.d / "stamp-moves.txt").write_text(f"{self.base} {self.head}\n")
         self.assertIn("PASS | qa-r1.md PASS, and only base updates", self.audit()["3"])
 
-    def test_a_criterion_with_no_result_is_unclear(self):
+    def test_a_criterion_with_no_result_is_a_mismatch(self):
         p = self.d / "wo-01.md"
         p.write_text(p.read_text().replace("\n## 3", "- [AC-3] WHEN e, the system shall f. Test: t. Live: API /z\n\n## 3"))
         self.assertIn("no result for AC-3", self.audit()["3"])
 
     def test_a_planned_adr_on_a_nested_line_is_checked(self):
         self.order(docs="\n  - Update: `app.py` s: x\n  - ADR: `docs/adr/0007-x.md` t")
-        self.assertIn("UNCLEAR | docs/adr/0007-x.md was planned", self.audit()["5"])
+        self.assertIn("FAIL | docs/adr/0007-x.md was planned", self.audit()["5"])
 
     def test_a_doc_only_move_is_what_the_config_says(self):
         cfg = self.repo.parent / "cfg.py"
@@ -166,15 +257,15 @@ class Audit(unittest.TestCase):
         docs = self.commit("docs", **{"README.md": "x\n"})
         self.assertIn("PASS", self.audit("--cfg", f"{sys.executable} {cfg}", head=docs)["3"])
         code = self.commit("code", **{"app.py": "x = 3\n"})
-        self.assertIn("UNCLEAR | code moved", self.audit("--cfg", f"{sys.executable} {cfg}", head=code)["3"])
+        self.assertIn("FAIL | code moved", self.audit("--cfg", f"{sys.executable} {cfg}", head=code)["3"])
 
-    def test_a_live_criterion_proven_by_a_test_is_unclear(self):
+    def test_a_live_criterion_proven_by_a_test_is_a_mismatch(self):
         self.order(live2="API /y · Do: GET")
         self.assertIn("AC-2 is proven by a test", self.audit()["3"])
 
     def test_planned_docs_must_be_in(self):
         self.order(docs="Update: `docs/a.md` Usage: new flag. Because: 1. TASK: TASK-1")
-        self.assertIn("UNCLEAR | docs/a.md was planned", self.audit()["5"])
+        self.assertIn("FAIL | docs/a.md was planned", self.audit()["5"])
         self.assertIn("PASS", self.audit("--docs-update", "off")["5"])
         self.head = self.commit("doc", **{"docs/a.md": "x\n"})
         self.assertIn("PASS", self.audit()["5"])
@@ -183,7 +274,7 @@ class Audit(unittest.TestCase):
 
     def test_an_adr_is_matched_by_its_slug(self):
         self.order(docs="ADR: `docs/adr/0002-use-a-queue.md` Use a queue. Records: D-1. TASK: TASK-1")
-        self.assertIn("UNCLEAR", self.audit()["5"])
+        self.assertIn("FAIL", self.audit()["5"])
         self.head = self.commit("adr", **{"docs/adr/0007-use-a-queue.md": "x\n"})
         self.assertIn("PASS", self.audit()["5"])
 
@@ -194,7 +285,7 @@ class Audit(unittest.TestCase):
                                          f"- Test blob: {blob}\n- Test source: NIL (x)\n\n## 3 Hypotheses\n")
         self.assertIn("PASS", self.audit()["4"])
         self.head = self.commit("weaken", **{"test_x.py": "def test_x():\n    pass\n"})
-        self.assertIn("UNCLEAR | FAIL", self.audit()["4"])
+        self.assertIn("FAIL | FAIL", self.audit()["4"])
 
 
 if __name__ == "__main__":
