@@ -249,6 +249,10 @@ def _does(question, options, pick):
     the option only points back at it ("yes", "delete them")."""
     act = "\n".join(options[x] for x in sorted(pick[0])) if options else pick[1]
     text = pick[1]
+    other = "".join(sorted(set(options) - pick[0]))
+    if other:  # "a, because with (b) or (c) the next save overwrites it": what an option that is not taken would do
+        named = rf"(?:options?\s+)?\([{other}]\)"
+        text = re.sub(rf"\b(?:with|under)\s+{named}(?:(?:\s*,|\s+(?:or|and))+\s*{named})*,?(?:(?!\b(?:while|but|and|whereas)\b)[^.;,\n])*", " ", text, flags=re.I)
     if not options or BACK.search(act):
         text = f"{act.strip()} {' '.join(question.split())}\n{pick[1]}"
     found = _words(text, CHOICE) or _words(text, ACTS) or _words(text, (("SCOPE", OUTWARD),))

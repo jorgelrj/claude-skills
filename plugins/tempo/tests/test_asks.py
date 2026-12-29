@@ -452,6 +452,11 @@ class Asks(unittest.TestCase):
                 ("DATA", "Invoices with no customer? Options: (a) delete them (b) keep. Recommended: a. Critical: NO"),
                 ("ACCESS", "Who can export? Options: (a) everyone (b) admins. Recommended: a. Critical: NO"),
                 ("DATA", "Idle for a year? Options: (a) remove inactive users (b) hide them. Recommended: a. Critical: NO"),
+                # a reason that says what the options not taken would do
+                (None, "A file it cannot read? Options: (a) raise and leave it (b) skip the lines (c) return {}. Recommended: a, because with (b) or (c) "
+                       "the next save overwrites the file without the data. Critical: NO"),
+                ("DATA", "Old file? Options: (a) convert (b) keep. Recommended: a, because with (b) it is slow, and the old rows are deleted. Critical: NO"),
+                ("DATA", "Old file? Options: (a) delete the old rows (b) keep. Recommended: a, because with (b) the table grows. Critical: NO"),
                 (None, "Unused control? Options: (a) remove the users filter (b) keep it. Recommended: a. Critical: NO"),
                 ("SCOPE", "Old branch? Options: (a) delete the remote branch (b) leave it. Recommended: a. Critical: NO")):
             spec.write_text(f"# Spec\n\n## 1 Assumptions and open decisions\n- D-1: {line}\n")
