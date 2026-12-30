@@ -5785,7 +5785,9 @@ class MachineHold(Base):
     def test_a_campaign_s_worker_is_not_held_again_and_the_mark_stays_out_of_its_session(self):
         self.signals(load_per_cpu=9)
         self.env["TEMPO_FLEET_ADMITTED"] = "1"
-        with mock.patch.dict(os.environ, {"TEMPO_FLEET_ADMITTED": "1"}):
+        # main() in this process leaves the mark in the module: restored for the tests that come after
+        with mock.patch.dict(os.environ, {"TEMPO_FLEET_ADMITTED": "1"}), \
+                mock.patch.object(tempo_fleet, "ADMITTED", False):
             self.fleet("start", "K-1", "--repo", self.repo, "--backend", "headless", "--", "add x")
         self.until("K-1", {"DONE"})
         self.assertIsNone(tempo_fleet.load("K-1")["machine"])
@@ -5850,6 +5852,15 @@ class MachineHold(Base):
         self.assertTrue(launched)
         self.assertNotIn("held", rec)
         self.assertIn("held too long: started anyway", tempo_fleet.log_path("K-1").read_text())
+
+    def test_held_too_long_with_no_free_slot_it_is_not_said_to_start(self):
+        self.signals(load_per_cpu=9)
+        self.record(key="P-1", status="PAUSED")  # runs nothing, and keeps its slot
+        launched, rec = self.step(self.held(31 * 60, cap=1))
+        self.assertFalse(launched)
+        self.assertIn("slot: 1 of 1", rec["reason"])
+        self.assertIsNone(rec.get("held"))
+        self.assertNotIn("started anyway", tempo_fleet.log_path("K-1").read_text())
 
     def test_the_clock_of_a_held_worker_runs_only_while_no_other_worker_has_a_session(self):
         self.signals(load_per_cpu=9)

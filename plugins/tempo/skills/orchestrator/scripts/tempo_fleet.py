@@ -162,7 +162,7 @@ free: then its answer is kept and sent when one is. One you resume runs at once,
 CI watcher wakes its session without the fleet, so its CI round runs even over the cap.
 
 A new worker also waits while the machine is saturated (tempo_machine.py, the `campaign.*` hold keys; `machine: ...` in its
-reason), unless a campaign starts it (TEMPO_FLEET_ADMITTED=1). After `hold_max_minutes` with no other worker's session live,
+reason), unless a campaign starts it (TEMPO_FLEET_ADMITTED=1). After `hold_max_minutes` with no other worker in a running slot,
 one starts anyway. $TEMPO_CAMPAIGN_MACHINE (tests) replaces the machine readings.
 """
 import argparse
@@ -2045,18 +2045,18 @@ def has_session(r):
 
 
 def others_run(rec):
-    """Whether another fleet worker, of any repo, has a live session; a PAUSED one runs nothing. A record that cannot
-    be read is not known to have none."""
+    """Whether another fleet worker, of any repo, holds a running slot (has_session); a PAUSED one runs nothing. A
+    record that cannot be read is not known to hold none."""
     unread = []
     found = any(r["key"] != rec["key"] and r.get("status") != "PAUSED" and has_session(r) for r in records(unread))
     return found or any(k != rec["key"] for k, _ in unread)
 
 
-def held_by_machine(rec, m):
+def held_by_machine(rec, m, slot=None):
     """(why the machine `m` holds this new worker, else None; the record's `swap` samples and `held` clock to keep).
     Call it under the lease fleet-slots. The rules are a campaign's (tempo_machine.machine_hold), with the settings
-    `start` stored in the record. A hold that lasted hold_max_minutes while no other worker had a live session lets
-    one start: the next one sees it running."""
+    `start` stored in the record. A hold that lasted hold_max_minutes while no other worker held a running slot lets
+    one start: the next one sees it running. While `slot` says why no slot is free, the hold's clock does not run."""
     s, t = rec["machine"], now()
     was = rec.get("held") or {}
     fresh = bool(was) and t - was.get("seen", 0) <= max(HELD_GAP_S, 3 * poll_seconds(rec))
@@ -2065,7 +2065,7 @@ def held_by_machine(rec, m):
     if m.get("swap_mb") is not None:
         samples.append([t, m["swap_mb"]])
     held, most = None, int(s.get("hold_max_minutes") or 0) * 60
-    if why and not others_run(rec):
+    if why and not slot and not others_run(rec):
         since = was["since"] if fresh else t
         held = {"since": since, "seen": t}
         if most and t - since >= most:
@@ -2121,9 +2121,7 @@ def queue_step(rec):
     with tempo_state.lease("fleet-slots"):
         why, seen = slot_wait(rec), {}
         if new:
-            held, seen = held_by_machine(rec, m)  # sampled while a place is awaited too: swap growth needs 5 minutes
-            if why:
-                seen["held"] = None  # the slot holds it, not the machine
+            held, seen = held_by_machine(rec, m, why)  # sampled while a slot is awaited too: swap growth needs 5 minutes
             why = why or held
         if why:
             return _queued(rec, why, **seen)
