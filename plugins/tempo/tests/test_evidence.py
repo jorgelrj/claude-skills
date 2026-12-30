@@ -85,6 +85,21 @@ if a[0] == "api" and "/issues/comments/1" in " ".join(a):
         assert a[a.index("--input") + 1] == "-"
         (d / "comment.json").write_text(sys.stdin.read())
     print((d / "comment.json").read_text()); sys.exit(0)
+if a[:2] == ["api", "graphql"]:
+    if (d / "graphql.err").exists():
+        sys.stderr.write("gh: Resource not accessible (HTTP 403)\n"); sys.exit(1)
+    assert "minimizeComment" in a[-1] and "classifier:OUTDATED" in a[-1]
+    with open(d / "hidden.txt", "a") as f:
+        f.write(next(x[3:] for x in a if x.startswith("id=")) + "\n")
+    print("{}"); sys.exit(0)
+if a[0] == "api" and "/issues/" in " ".join(a) and "@json" in a[-1]:
+    if (d / "series.err").exists():
+        sys.stderr.write("gh: Server Error (HTTP 502)\n"); sys.exit(1)
+    p = d / "comments.json"
+    for c in json.loads(p.read_text()) if p.exists() else []:
+        n = int(c["html_url"].partition("issuecomment-")[2] or 0)
+        print(json.dumps([n, f"IC_{n}", c["body"][:120]]))
+    sys.exit(0)
 if a[0] == "api" and "/issues/" in " ".join(a):
     if (d / "comments.err").exists():
         sys.stderr.write("gh: Not Found (HTTP 404)\n"); sys.exit(1)
@@ -725,6 +740,73 @@ class Post(Base):
         self.assertIn("LEAK:", out)
         self.assertFalse((self.stub / "post.json").exists())
 
+    def earlier(self, *bodies):
+        """The PR's comments before this post, numbered 0, then -1, -2 ... (all older than comment 1, the new one)."""
+        (self.stub / "comments.json").write_text(json.dumps(
+            [{"body": b, "html_url": f"https://github.com/o/r/pull/7#issuecomment-{i - len(bodies) + 1}"}
+             for i, b in enumerate(bodies)]))
+
+    def hidden(self):
+        p = self.stub / "hidden.txt"
+        return p.read_text().split() if p.exists() else []
+
+    def rounds(self, *extra, report="qa-r2.md"):
+        self.render(*extra, report=report)
+        return self.out.read_text()
+
+    def test_earlier_rounds_of_the_task_are_hidden(self):
+        (self.task / "qa-r1.md").write_text(REPORT.replace("T-004 / R2", "T-004 / R1"))
+        first = self.rounds(report="qa-r1.md")
+        now = self.rounds()
+        self.assertEqual(now.splitlines()[1], first.splitlines()[1])   # one series
+        self.assertNotEqual(now.splitlines()[0], first.splitlines()[0])   # two rounds
+        series = first.splitlines()[1]
+        others = ["a person's comment", "> " + first, "<!-- agent-reply -->\n" + series,
+                  first.replace(series, "<!-- qa-series 0000000000000000 -->"),
+                  first.replace(series + "\n", "")]   # posted before the series line existed
+        self.earlier(*others, first.replace("\n", "\r\n"), first)
+        code, out = self.post()
+        self.assertEqual(code, 0, out)
+        self.assertIn("HIDDEN: 2 earlier QA comment(s)", out)
+        self.assertEqual(self.hidden(), ["IC_-1", "IC_0"])
+
+    def test_a_resume_hides_what_the_lost_session_did_not_and_nothing_newer(self):
+        now = self.rounds()
+        series = now.splitlines()[1]
+        old = f"<!-- qa-evidence 00 -->\n{series}\nold"
+        (self.stub / "comments.json").write_text(json.dumps(
+            [{"body": old, "html_url": "https://github.com/o/r/pull/7#issuecomment-3"},
+             {"body": now, "html_url": "https://github.com/o/r/pull/7#issuecomment-1"},
+             {"body": old, "html_url": "https://github.com/o/r/pull/7#issuecomment-0"}]))
+        (self.stub / "comment.json").write_text(json.dumps({"body": "x"}))
+        code, out = self.post()
+        self.assertEqual(code, 0, out)
+        self.assertIn("POSTED: already", out)
+        self.assertEqual(self.hidden(), ["IC_0"])
+
+    def test_a_hide_that_fails_is_a_warning(self):
+        now = self.rounds()
+        self.earlier(f"<!-- qa-evidence 00 -->\n{now.splitlines()[1]}\nold")
+        for flag, why in (("graphql.err", "HTTP 403"), ("series.err", "HTTP 502")):
+            (self.stub / flag).write_text("1")
+            code, out = self.post()
+            self.assertEqual(code, 0, out)
+            self.assertIn("POSTED:", out)
+            self.assertRegex(out, f"WARN: .*not hidden: .*{why}")
+            self.assertNotIn("HIDDEN", out)
+            (self.stub / flag).unlink()
+
+    def test_a_standalone_report_hides_nothing(self):
+        owned = self.rounds()
+        body = self.rounds("--standalone")
+        self.assertNotIn("qa-series", body)
+        (self.stub / "comments.json").write_text(json.dumps(
+            [{"body": owned, "html_url": "https://github.com/o/r/pull/7#issuecomment-0"}]))
+        code, out = self.post()
+        self.assertEqual(code, 0, out)
+        self.assertEqual(self.hidden(), [])
+        self.assertNotIn("graphql", (self.stub / "calls.txt").read_text())
+
     def test_comments_unreadable_posts_nothing(self):
         self.render()
         (self.stub / "comments.err").write_text("1")
@@ -735,6 +817,12 @@ class Post(Base):
 
 
 class Units(unittest.TestCase):
+    def test_a_series_is_one_task_branch_and_kind(self):
+        s = tempo_evidence.series
+        self.assertEqual(s("T-004", "feat/a", False), s("T-004", "feat/a", False))
+        self.assertEqual(len({s("T-004", "feat/a", False), s("T-005", "feat/a", False), s("T-004", "feat/b", False),
+                              s("T-004", "feat/a", True)}), 4)
+
     def test_marker_keys_a_standalone_report_by_its_qa_id(self):
         rep = {"round": 1, "head": "abc1234def"}
         m = tempo_evidence.marker

@@ -135,7 +135,7 @@ A FAIL is `MISMATCH: 6`. You choose: (a) a FULL review round, or (b) accept it f
 
 ### Evidence on the PR
 
-The QA report a push rests on goes into the PR as one comment (`pr.qa_comment`, on by default): per criterion the steps, what was seen, screenshots inline, and redacted excerpts of responses, logs and test output. Screenshots and short videos are uploaded as comment attachments with `gh pr comment --attach`, never committed. Auth headers, tokens, keys, passwords and your home path are redacted, and `post` refuses a body that still leaks. One comment per round and pushed head; a FAIL round is never posted.
+The QA report a push rests on goes into the PR as one comment (`pr.qa_comment`, on by default): per criterion the steps, what was seen, screenshots inline, and redacted excerpts of responses, logs and test output. Screenshots and short videos are uploaded as comment attachments with `gh pr comment --attach`, never committed. Auth headers, tokens, keys, passwords and your home path are redacted, and `post` refuses a body that still leaks. One comment per round and pushed head; a FAIL round is never posted. When a new one is posted, the task's earlier ones on that PR are hidden as outdated: the timeline shows the current report, and each earlier one stays one click away. The joint report of a workspace task hides only earlier joint reports, and a `/tempo:qa --post` report is left as it is.
 
 ## What runs at Integrate
 

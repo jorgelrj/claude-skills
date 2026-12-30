@@ -57,6 +57,10 @@ Usage: tempo_evidence.py <command> --repo DIR ...
                     with a LEAK line (exit 3). Prints
                       POSTED: <url>  ATTACHED: <n>  |  POSTED: already <url>  |  LEAK: <line>  |  ERROR: <why> (exit 2)
                       FIXED: <n> screenshots ...   after POSTED, when it had to move uploads back to their references
+                    Then the task's earlier QA comments on the PR (the same `qa-series` line: task, branch, and task
+                    or joint report) are minimized as outdated, also on `already`, so a resume finishes it. A
+                    --standalone body has no such line. Never fails the post. Prints
+                      HIDDEN: <n> earlier QA comment(s) ...   |  WARN: ... not hidden: <why>
 
 Prose (criterion, steps, observed) is posted with `@name` and `#12` broken by a zero-width space, so the comment
 notifies no one and links no issue.
@@ -508,7 +512,8 @@ def render(args):
             prepared[rel] = {"kind": "text", "excerpt": excerpt(redact(text, paths))}
     # a /tempo:qa report is its own comment: its QA id joins the marker (QA-AV-12 and QA-AV-12-2 at one head differ)
     standalone = Path(args.task).absolute().name if getattr(args, "standalone", False) else False
-    ctx = (rep, crit, evid, prepared, tbranch, joint, paths, pushed, standalone)
+    ctx = (rep, crit, evid, prepared, tbranch, joint, paths, pushed, standalone,
+           "" if standalone else series(Path(args.task).absolute().name, tbranch, joint))
     footer = f"\n---\n\n{footer}\n" if footer else ""   # after the cut too: it says what QA did not see
     body = compose(*ctx, labels=labels)
     if len(body) + len(footer) > BODY_LIMIT:
@@ -533,6 +538,13 @@ def marker(rep, tbranch, joint, standalone=None):
     kind = f"qa:{standalone}" if standalone else ("joint" if joint else "task")
     key = f"{tbranch}|{kind}|r{rep['round']}|{rep['head']}"
     return f"<!-- qa-evidence {hashlib.sha1(key.encode()).hexdigest()[:16]} -->"
+
+
+def series(task, tbranch, joint):
+    """The line every round of one task's QA comment shares, so post can hide the earlier rounds. The joint report's
+    comments are a series of their own. A /tempo:qa report has none: it hides nothing and is never hidden."""
+    key = f"{task}|{tbranch}|{'joint' if joint else 'task'}"
+    return f"<!-- qa-series {hashlib.sha1(key.encode()).hexdigest()[:16]} -->"
 
 
 def load_labels(path):
@@ -562,7 +574,8 @@ def load_labels(path):
     return labels
 
 
-def compose(rep, crit, evid, prepared, tbranch, joint, paths, pushed, standalone=False, excerpts=True, labels=None):
+def compose(rep, crit, evid, prepared, tbranch, joint, paths, pushed, standalone=False, shared="", excerpts=True,
+            labels=None):
     L = labels or LABELS_EN
 
     def prose(t):
@@ -575,7 +588,7 @@ def compose(rep, crit, evid, prepared, tbranch, joint, paths, pushed, standalone
     title = L["joint_qa"] if joint else L["qa"]
     heading = (L["standalone_heading"].format(title=title, result=rep["result"], passed=passed, total=total, round=rep["round"])
                if standalone else L["heading"].format(title=title, passed=passed, total=total, round=rep["round"]))
-    out = [marker(rep, tbranch, joint, standalone or None),
+    out = [marker(rep, tbranch, joint, standalone or None)] + ([shared] if shared else []) + [
            "## " + heading,
            ""] + ([L["standalone_note"], ""] if standalone else []) + [
            L["checked"].format(head=head, of_branch=L["of_branch"].format(branch=f"`{tbranch}`") if tbranch else ""),
@@ -698,6 +711,43 @@ def unattached(body):
     return sub_refs(body, name)
 
 
+MINIMIZE = ("mutation($id:ID!){minimizeComment(input:{subjectId:$id,classifier:OUTDATED})"
+            "{minimizedComment{isMinimized}}}")
+SERIES = re.compile(r"<!-- qa-evidence [0-9a-f]+ -->\r?\n(<!-- qa-series [0-9a-f]+ -->)\r?(?:\n|$)")
+
+
+def hide_older(repo, pr, url, body):
+    """Minimize, as outdated, the PR's comments of this body's series that are older than the one at url: they stay
+    one click away, each the record of the head it checked. Never fails the post: what goes wrong is a WARN."""
+    ours, new = SERIES.match(body), re.match(r"https?://([^/]+)/.*#issuecomment-(\d+)$", url)
+    if not ours or not new:
+        return
+    host = [] if new[1] == "github.com" else ["--hostname", new[1]]
+    try:
+        code, out, err = gh(repo, "api", "--paginate", f"repos/{{owner}}/{{repo}}/issues/{pr}/comments",
+                            "--jq", '.[] | [.id, .node_id, (.body // "")[0:120]] | @json')
+        if code != 0:
+            raise Fail(err.strip()[:200])
+        hidden, failed = 0, ""
+        for line in out.splitlines():
+            number, node, start = json.loads(line)
+            older = SERIES.match(start)
+            if not older or older[1] != ours[1] or number >= int(new[2]):
+                continue
+            code, _, err = gh(repo, "api", "graphql", *host, "-f", f"id={node}", "-f", f"query={MINIMIZE}")
+            if code != 0:
+                failed = err.strip()[:200]
+            else:
+                hidden += 1
+    except (Fail, ValueError, TypeError) as e:
+        print(f"WARN: the earlier QA comments were not hidden: {e}")
+        return
+    if hidden:
+        print(f"HIDDEN: {hidden} earlier QA comment(s) of this task, as outdated")
+    if failed:
+        print(f"WARN: an earlier QA comment was not hidden: {failed}")
+
+
 def post(args):
     body_path = Path(args.body).absolute()   # gh runs in the body's folder, so a relative path would point elsewhere
     base = body_path.parent
@@ -720,6 +770,7 @@ def post(args):
             print(f"POSTED: already {url}")
             if fixed:
                 print(f"FIXED: {fixed} screenshots gh had left as local references now show inline")
+            hide_older(args.repo, args.pr, url, body)
             return 0
     if missing:
         raise Fail(f"the body references {', '.join(missing)}, which is not there (QA moved its round?): render again")
@@ -749,6 +800,7 @@ def post(args):
     print(f"POSTED: {url}  ATTACHED: {len(files)}")
     if fixed:
         print(f"FIXED: {fixed} screenshots gh had left as local references now show inline")
+    hide_older(args.repo, args.pr, url, body)
     return 0
 
 
