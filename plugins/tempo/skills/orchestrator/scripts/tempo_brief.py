@@ -47,7 +47,7 @@ SECTIONS = (
     ("Decisions", "one bullet each, starting [USER] (they said or confirmed it) or [ASSUMED] (the session chose it)"),
     ("Facts", "one bullet each, checked in this session, ending `Evidence:` a path:line, a command and its output, or a file in evidence/"),
     ("Inferences", "what follows from facts but was not checked, or NIL"),
-    ("Open questions", "one bullet each with `Ask:` who can answer and `Default:` what to do meanwhile, or NIL"),
+    ("Open questions", "only what stays undecided, never a choice already under Decisions: one bullet each with `Ask:` who can answer and `Default:` what to do meanwhile, or NIL"),
     ("Limits", "what must not be called, changed or published, and what is allowed, or NIL"),
     ("Deliverables", "what is wanted besides the PR (docs, ticket comments, QA notes), or NIL"),
     ("Done when", "one bullet for each thing that must be true at the end"),
