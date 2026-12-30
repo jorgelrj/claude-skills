@@ -112,6 +112,16 @@ test_flow_plan.FastLane.not_reproduced_or_a_behaviour_change_leaves_the_lane: 3.
 test_flow_plan.Triage.a_slice_goes_to_build_by_any_of_its_three_names_and_is_never_triaged: 3.1 Slice
 test_flow_plan.Triage.a_workspace_child_is_placed_by_the_parent_plan_and_triaged_only_when_large_or_open: 3.1 Child lane
 test_flow_plan.Triage.a_child_keeps_the_lane_the_plan_gave_it: 3.1 Child size
+test_flow_plan.Flow.a_card_of_the_other_type_corrects_the_flow_first: 3.1 Flow
+test_flow_plan.Children.a_child_sent_straight_to_handoff_gets_no_spec: 3.6 Child route
+test_flow_plan.Answers.a_return_rewrites_the_explanation_and_turns_it_off: 3.6.1 Rewrite
+test_flow_build.Scope.fix_is_owed_until_a_builder_run_after_the_judgement_ends: 3.8.6 Again
+test_flow_build.Integrate.an_older_report_of_the_same_head_is_not_the_result_of_the_new_run: 3.9 Report age
+test_flow_build.Integrate.a_judgement_of_an_earlier_round_on_the_same_head_is_void: 3.9 Judgement void
+test_flow_build.Chain.each_condition_alone_stops_it: 3.8.8.1 Chain only
+test_flow_build.Removed.unmerged_commits_keep_their_branch: 3.8.9 Keep branch
+test_flow_build.PlanChecks.an_amend_is_checked_before_the_builder_starts: 3.7 Build checks
+test_flow_build.Wave.the_low_notes_of_the_precheck_reach_each_builder: 3.6 LOW notes
 test_state.TicketSync.a_planned_task_syncs_before_build: 3.7 Entering BUILD
 test_flow_build.Build.a_parallel_wave_starts_in_one_step_with_one_line_per_order: 3.8.4
 test_flow_build.Build.build_done_moves_to_integrate: 3.8.5 Log BUILD
@@ -284,7 +294,7 @@ class Ledger(unittest.TestCase):
     def test_every_rule_a_step_cites_is_in_its_file(self):
         """The stage rules name a file and rules of it: `ref(facts, 'x.md', '3.6 Gate')`, `t.read("x.md", "3.8 step 6")`."""
         cited_in, seen = [], 0
-        for module in ("tempo_flow_plan.py", "tempo_flow_build.py"):
+        for module in ("tempo_flow_plan.py", "tempo_flow_build.py", "tempo_say.py"):
             source = (ORCH / "scripts" / module).read_text(encoding="utf-8")
             cited_in += re.findall(r"""(?:ref\(facts, |t\.read\()["']([\w-]+\.md)["'], ["']([^"']+)["']""", source)
         for name, rule in cited_in:
@@ -306,7 +316,7 @@ class Ledger(unittest.TestCase):
     def test_every_file_and_rule_a_step_names_in_its_text_is_there(self):
         """Also the places a step writes without `ref` or `read`: `SKILL.md §4.2 step 1.1.3`, `split-tasks.md 9.3`."""
         named = []
-        for module in ("tempo_flow_plan.py", "tempo_flow_build.py"):
+        for module in ("tempo_flow_plan.py", "tempo_flow_build.py", "tempo_say.py"):
             lines = (ORCH / "scripts" / module).read_text(encoding="utf-8").split("# ---------- the ledger ----------")[0]
             for name, number, step in re.findall(
                     r"(SKILL\.md|[a-z-]+\.md)`?,? \(?§?(\d+(?:\.\d+)+)(?: steps? (\d+(?:\.\d+)*))?", lines):

@@ -279,9 +279,13 @@ def _running(state, facts, stage):
     dir = facts["dir"]
     agents = agent_lines(state, dir, facts["scripts"])
     if stage in STAGES and state.get("flow") not in FLOW_SECTIONS:
-        if agents:
-            return _in_flight(state, facts, stage, agents)
-        return STAGES[stage](state, facts)
+        answer = _in_flight(state, facts, stage, agents) if agents else STAGES[stage](state, facts)
+        action, do, then, why = answer
+        if action.startswith(("READ", "WAIT agents")):
+            return answer
+        rules_of_every_step = (f"read {facts['skill']}/references/after-stage.md once in this session: its rules hold "
+                               "for every step")
+        return action, [*do, rules_of_every_step], then, why
     reading = _reading(state, facts, sections(state))
     step = one(state.get("next") or "")
     stored = f"the stored Next action: \"{step}\""

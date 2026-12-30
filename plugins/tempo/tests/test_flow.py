@@ -384,6 +384,41 @@ class Unknown(unittest.TestCase):
             self.assertNotEqual(a["action"], "READ unplaced", stage)
 
 
+class AfterStage(unittest.TestCase):
+    """Each step of a Moved stage ends with the file whose rules hold for every step."""
+    LINE = "references/after-stage.md once in this session"
+
+    def answers(self, agents=None):
+        for state, f in [*plan_steps(), *build_steps()]:
+            yield state, tempo_flow.next_action({**state, **({"agents": agents} if agents else {})}, f)
+
+    def test_one_step_of_each_stage_names_it_last(self):
+        named = set()
+        for state, a in self.answers():
+            if a["action"].startswith(("READ", "WAIT agents")):
+                self.assertNotIn(self.LINE, "\n".join(a["do"]), a["action"])
+                continue
+            self.assertIn(self.LINE, a["do"][-1], (state["stage"], a["action"]))
+            named.add(state["stage"])
+        self.assertEqual(named, set(tempo_flow.STAGES))
+
+    def test_a_slice_whose_first_step_is_at_build_is_told_too(self):
+        state, f = next(build_steps())
+        a = tempo_flow.next_action({**state, "parent": "/repo/.tempo/T-000", "task": "T-000-s1"}, f)
+        self.assertIn(self.LINE, a["do"][-1])
+
+    def test_beside_agents_too_but_not_on_a_wait(self):
+        state, f = next(build_steps())
+        running = {"a": {"label": "builder-01", "output": f"{f['dir']}/report-01.md", "prompt": ""}}
+        a = tempo_flow.next_action({**state, "agents": running}, f)
+        self.assertTrue(a["action"].startswith("AGENT"), a)
+        self.assertIn(self.LINE, a["do"][-1])
+        waits = [a for _, a in self.answers(running) if a["action"] == "WAIT agents"]
+        self.assertTrue(waits)
+        for a in waits:
+            self.assertNotIn(self.LINE, "\n".join(a["do"]))
+
+
 class Hostile(unittest.TestCase):
     BAD = "a'b \"c $(touch PWNED) `touch PWNED` ; touch PWNED\nACTION: x"
 
