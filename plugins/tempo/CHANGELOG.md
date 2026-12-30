@@ -7,6 +7,9 @@ The entries from 0.6.0 to 0.43.1 were moved here word for word from the README, 
 <!-- Every change adds its lines under Unreleased and leaves plugin.json alone. Promoting develop to main (scripts/promote.py) bumps the version and renames the heading. -->
 ## Unreleased
 
+- **Typecheck, lint and build queue (#374).** Sessions running them side by side ran a Mac out of memory. Builds now take a heavy slot; typecheck, lint and analyze take one of `limits.check_slots` (0 = CPUs / 4 or one per 12 GB, the lower, at least 1; env `TEMPO_CHECK_SLOTS`). Chains and shell scripts are read, with or without a config, and a `tempo_branches.py fold --check` queues too. `npm run ci` and other wrappers the script cannot read need `--heavy` or a config entry. The load and memory waits cover checks as well; the memory wait is still off until `limits.heavy_min_free_mb` is set.
+- **A run waiting for load holds no slot (#393).** It waits first, one waiter at a time. A run started under a slot takes no second one.
+
 ## A lighter flow with one planning step, only the affected tests, stacked pull requests, landing after the merge, and an opt-in fast lane (0.55.0)
 
 - **Gaps the last review of this release found are closed (#361, #364, #365, #367).** Each could stop a task for nothing or let one through.

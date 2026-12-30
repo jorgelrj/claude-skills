@@ -4197,13 +4197,13 @@ def _record_path(kind, key):
 
 # ---------- leases ----------
 
-_LEASE = re.compile(r"(heavy|run|hold|claims|ledger|fleet-watch|campaign-watch|campaign-stop):.+|fleet-slots|landing")
+_LEASE = re.compile(r"(heavy|check|run|hold|claims|ledger|fleet-watch|campaign-watch|campaign-stop):.+|admit|fleet-slots|landing")
 
 
 def _lease_backend(name):
     if not _LEASE.fullmatch(name):
         raise ValueError(f"no lease name {name!r}")
-    return _backend(leases=name.split(":", 1)[0] in ("heavy", "run"))  # the run leases have a place of their own
+    return _backend(leases=name.split(":", 1)[0] in ("heavy", "check", "admit", "run"))  # the run leases have a place of their own
 
 
 def _start_table(pid):

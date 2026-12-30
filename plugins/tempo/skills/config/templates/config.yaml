@@ -114,10 +114,11 @@ limits:                         # the machine keys (max_parallel_*, heavy_*) bel
   ci_rounds: 3                  # after SHIP: watch the PR until it is green and quiet, at most this many fix rounds (0 = no watch)
   repro_hypotheses: 3
   repro_minutes: 30
-  heavy_max_load: 1.5           # heavy runs wait while load per CPU is above this (0 = off); per machine in config.local.yaml
+  heavy_max_load: 1.5           # heavy runs and checks wait while load per CPU is above this (0 = off); per machine in config.local.yaml
   heavy_min_free_mb: 0          # ...or while free memory is under this many MB (0 = off)
-  heavy_load_wait_minutes: 20   # past this a heavy run starts anyway
+  heavy_load_wait_minutes: 20   # past this the run starts anyway
   # heavy_slots: 0              # heavy runs at once on this machine (0 = CPUs / 4)
+  # check_slots: 0              # typechecks and lints at once (0 = CPUs / 4 or one per 12 GB, the lower)
 
 distill:
   suggest_after: 10             # finished sessions under .tempo/ before TEMPO suggests /tempo:distill once (0 = never)

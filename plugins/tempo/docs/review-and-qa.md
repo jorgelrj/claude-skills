@@ -157,7 +157,7 @@ The build runs too when there is no typecheck command, or when a lockfile, toolc
 - **On a newer base.** A script rebases the task and hands only a conflict to the integrator. Then only the files both the task and the base changed are tested again, whether git merged them cleanly or not. Code resolved by hand also gets a short review. A change in the base that breaks the task without touching one of its files is left to the PR's CI.
 - **What the pull request names:** a changed file with no known test, a file more than 20 tests import (those tests are skipped and counted), a test that cannot run here, and everything refused.
 
-Every test, build and lint command runs through `tempo_run.py`: in the foreground, one summary with exit, time, failure lines and the tail, a heavy-run slot machine-wide for builds and platform targets, and a wait while the machine is loaded.
+Every test, build and lint command runs through `tempo_run.py`: in the foreground, one summary with exit, time, failure lines and the tail, machine-wide slots (heavy: suites, platform targets and builds; check: typecheck and lint), and a wait while the machine is loaded. Free memory is only checked when `limits.heavy_min_free_mb` is set (`/tempo:init machine` suggests it). A wrapper the script cannot read (`npm run ci`) needs `--heavy` or a config entry.
 
 ## CI-WAIT
 
