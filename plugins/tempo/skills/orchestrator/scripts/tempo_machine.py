@@ -11,7 +11,8 @@ import tempo_os
 import tempo_procs
 
 # the `campaign.*` keys a hold reads, with defaults.yaml's values: a campaign's settings and a fleet's record
-DEFAULTS = {"min_free_pct": 10, "swap_growth_mb": 512, "max_swap_pct": 60, "max_load": 1.5, "hold_max_minutes": 30}
+DEFAULTS = {"min_free_pct": 10, "swap_growth_mb": 512, "max_swap_pct": 60, "critical_swap_pct": 100,
+            "max_load": 1.5, "hold_max_minutes": 30}
 
 EMULATOR_RE = re.compile(r"qemu-system|emulator\s+-avd|/emulator(\s|$)|Simulator\.app|xcrun\s+simctl\s+boot")
 

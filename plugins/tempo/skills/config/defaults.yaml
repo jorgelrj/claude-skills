@@ -120,10 +120,10 @@ campaign:                 # tempo_campaign.py and /tempo:campaign: a planned bat
   max_hours: null         # campaign cap in wall-clock hours since start
   poll_seconds: 60        # how often the campaign's supervisor looks at its nodes
   pr_poll_seconds: 120    # how often one node's PRs are read through the fleet
-  min_free_pct: 10        # hold new starts while free memory is under this percent (0 = off); a fleet reads this, swap_growth_mb, max_swap_pct, max_load and hold_max_minutes for its new workers too
+  min_free_pct: 10        # hold new starts while free memory is under this percent (0 = off); a fleet reads this, swap_growth_mb, max_swap_pct, critical_swap_pct, max_load and hold_max_minutes for its new workers too
   swap_growth_mb: 512     # hold new starts while used swap grew this much in 5 minutes (0 = off)
   max_swap_pct: 60        # hold new starts while used swap is at or above this percent of installed memory (0 = off)
-  critical_swap_pct: 100  # at this used swap also pause heavy and QA nodes until it eases (0 = off)
+  critical_swap_pct: 100  # at this used swap also pause heavy and QA nodes until it eases; no start is forced there, a fleet's either (0 = off)
   max_load: 1.5           # hold new starts while the 1-minute load per CPU is above this (0 = off)
   max_emulators: 1        # hold heavy nodes while this many emulators or simulators run (0 = off)
   hold_max_minutes: 30    # held this long with nothing of the campaign running (a fleet: no other worker in a running slot): start one anyway (also ends an unknown usage's one at a time)

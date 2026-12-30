@@ -537,7 +537,7 @@
     "campaign": {
       "type": "object",
       "additionalProperties": false,
-      "description": "How tempo_campaign.py runs a campaign (/tempo:campaign, orchestrator 0.23). Read from the campaign's repo at start and stored in the campaign; the fleet also reads min_free_pct, swap_growth_mb, max_swap_pct, max_load and hold_max_minutes from each worker's repo at its start and stores them in the worker's record; most belong in config.local.yaml, since they describe this machine. The fleet's limits.max_parallel_tasks still caps workers underneath.",
+      "description": "How tempo_campaign.py runs a campaign (/tempo:campaign, orchestrator 0.23). Read from the campaign's repo at start and stored in the campaign; the fleet also reads min_free_pct, swap_growth_mb, max_swap_pct, critical_swap_pct, max_load and hold_max_minutes from each worker's repo at its start and stores them in the worker's record; most belong in config.local.yaml, since they describe this machine. The fleet's limits.max_parallel_tasks still caps workers underneath.",
       "properties": {
         "delivery": {
           "type": "string",
@@ -613,7 +613,7 @@
         "critical_swap_pct": {
           "type": "integer",
           "minimum": 0,
-          "description": "At this used swap, as a percent of installed memory, the campaign also pauses its heavy and QA nodes (their services stop) until swap is back under max_swap_pct (or has stayed under critical for hold_max_minutes). 0 turns it off."
+          "description": "At this used swap, as a percent of installed memory, the campaign also pauses its heavy and QA nodes (their services stop) until swap is back under max_swap_pct (or has stayed under critical for hold_max_minutes). 0 turns it off. A fleet forces no start of a held new worker at this much used swap either."
         },
         "max_load": {
           "type": "number",

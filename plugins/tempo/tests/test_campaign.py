@@ -998,6 +998,15 @@ class Requests(Base):
         self.assertEqual(self.st("A"), "RUNNING")
 
 
+class FleetCalls(Base):
+    def test_a_campaign_s_fleet_calls_say_its_workers_are_admitted(self):  # #392: else the fleet holds them again
+        seen = self.tmp / "seen.py"
+        seen.write_text("import os\nprint(os.environ.get('TEMPO_FLEET_ADMITTED'))\n")
+        with mock.patch.dict(os.environ, {"TEMPO_CAMPAIGN_FLEET": str(seen)}):
+            os.environ.pop("TEMPO_FLEET_ADMITTED", None)
+            self.assertEqual(tc.fleet("status").stdout.strip(), "1")
+
+
 class SlotLimits(Base):
     """#309: the repo cap counts this repo's workers; the optional machine-wide cap counts every holder."""
 

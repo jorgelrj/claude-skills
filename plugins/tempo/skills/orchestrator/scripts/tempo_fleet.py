@@ -163,7 +163,7 @@ CI watcher wakes its session without the fleet, so its CI round runs even over t
 
 A new worker also waits while the machine is saturated (tempo_machine.py, the `campaign.*` hold keys; `machine: ...` in its
 reason), unless a campaign starts it (TEMPO_FLEET_ADMITTED=1). After `hold_max_minutes` with no other worker in a running slot,
-one starts anyway. $TEMPO_CAMPAIGN_MACHINE (tests) replaces the machine readings.
+one starts anyway, never at critical swap. $TEMPO_CAMPAIGN_MACHINE (tests) replaces the machine readings.
 """
 import argparse
 import datetime as dt
@@ -2045,19 +2045,26 @@ def has_session(r):
 
 
 def others_run(rec):
-    """[(key, status)] of the other fleet workers, of any repo, that hold a running slot (has_session); a PAUSED one
-    runs nothing. A record that cannot be read is not known to hold none: its status is None."""
+    """[(key, todo)] of the other fleet workers, of any repo, that hold a running slot (has_session); a PAUSED one runs
+    nothing. A record that cannot be read is not known to hold none. `todo` is what you do about one that does not end by
+    itself (an unconfirmed launch, a dead supervisor, an unreadable record), else None."""
+    def todo(r):
+        if r.get("status") == "STALLED":
+            return "resume or stop it"
+        return "run repair, or stop it" if orphaned(r) else None
+
     unread = []
-    found = [(r["key"], r.get("status")) for r in records(unread)
+    found = [(r["key"], todo(r)) for r in records(unread)
              if r["key"] != rec["key"] and r.get("status") != "PAUSED" and has_session(r)]
-    return found + [(k, None) for k, _ in unread if k != rec["key"]]
+    return found + [(k, "its record cannot be read, see status") for k, _ in unread if k != rec["key"]]
 
 
 def held_by_machine(rec, m, slot=None):
     """(why the machine `m` holds this new worker, else None; the record's `swap` samples and `held` clock to keep).
     Call it under the lease fleet-slots. The rules are a campaign's (tempo_machine.machine_hold), with the settings
     `start` stored in the record. A hold that lasted hold_max_minutes while no other worker held a running slot lets
-    one start: the next one sees it running. While `slot` says why no slot is free, the hold's clock does not run."""
+    one start: the next one sees it running. At critical swap none is started so, as in a campaign. While `slot` says why
+    no slot is free, the hold's clock does not run."""
     s, t = rec["machine"], now()
     was = rec.get("held") or {}
     fresh = bool(was) and t - was.get("seen", 0) <= max(HELD_GAP_S, 3 * poll_seconds(rec))
@@ -2067,16 +2074,22 @@ def held_by_machine(rec, m, slot=None):
         samples.append([t, m["swap_mb"]])
     held, most, note = None, int(s.get("hold_max_minutes") or 0) * 60, ""
     if why and not slot:
+        critical = tempo_machine.swap_over(m, s, "critical_swap_pct")
+        if critical and most:
+            note = f"; not started anyway at critical swap ({tempo_machine.swap_pct(m)}% of memory)"
         others = others_run(rec)
         if not others:
             since = was["since"] if fresh else t
             held = {"since": since, "seen": t}
-            if most and t - since >= most:
+            if most and t - since >= most and not critical:
                 log(rec["key"], f"machine: {why}: held too long: started anyway")
                 why = held = None
-        elif most and all(status == "STALLED" for _, status in others):  # an unconfirmed launch: only you can tell
-            keys = ", ".join(k for k, _ in others)
-            note = f"; not started anyway while {keys} may still run: resume or stop it"
+        elif most and all(todo for _, todo in others):  # none of them ends by itself: only you can clear them
+            blocked = {}
+            for k, todo in others:
+                blocked.setdefault(todo, []).append(k)
+            note += "; not started anyway while " + " and ".join(
+                f"{', '.join(keys)} may still run: {todo}" for todo, keys in blocked.items())
     return why and f"machine: {why}{note}", {"swap": samples, "held": held}
 
 

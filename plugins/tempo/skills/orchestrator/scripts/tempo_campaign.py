@@ -296,7 +296,7 @@ SOURCE_KINDS = ("jira-jql", "jira-epic", "jira-sprint", "jira-board", "github-is
 BACKENDS = ("auto", "hc", "tmux", "headless")
 DEFAULTS = {"max_weight": 6, "lane_weight": {"S": 1, "M": 2, "L": 3}, "heavy_weight": 1,
             "lane_hours": {"S": 0.75, "M": 2, "L": 4}, "retries": 1, "max_usd": None, "max_hours": None,
-            "poll_seconds": 60, "pr_poll_seconds": 120, **tempo_machine.DEFAULTS, "critical_swap_pct": 100,
+            "poll_seconds": 60, "pr_poll_seconds": 120, **tempo_machine.DEFAULTS,
             "max_emulators": 1, "usage_max_pct": {"five_hour": 95, "seven_day": 95},
             "usage_stale_minutes": 15, "limit_max_waits": 3, "limit_pause_running": True,
             "delivery": "stack"}

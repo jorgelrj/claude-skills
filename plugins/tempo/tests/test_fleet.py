@@ -5745,7 +5745,8 @@ class MachineCap(Base):
 class MachineHold(Base):
     """A fleet holds new workers while the machine is saturated, as a campaign does (#392)."""
 
-    HOLD = {"min_free_pct": 10, "swap_growth_mb": 512, "max_swap_pct": 60, "max_load": 1.5, "hold_max_minutes": 30}
+    HOLD = {"min_free_pct": 10, "swap_growth_mb": 512, "max_swap_pct": 60, "critical_swap_pct": 100, "max_load": 1.5,
+            "hold_max_minutes": 30}
 
     def setUp(self):
         super().setUp()
@@ -5884,6 +5885,36 @@ class MachineHold(Base):
         self.assertFalse(launched)
         self.assertEqual(rec["reason"], "machine: load: 9 per CPU (max 1.5); not started anyway while S-1 may still "
                                         "run: resume or stop it")
+
+    def test_an_orphaned_record_counts_and_the_line_names_it(self):
+        self.signals(load_per_cpu=9)
+        self.record(key="R-1", status="RELAUNCH", supervisor_pid=4242, repo_id="another")
+        self.record(key="S-1", status="STALLED", launching={"step": "run"})
+        with mock.patch.object(tempo_fleet, "sup_alive", lambda r: r["key"] == "S-1"):
+            tempo_fleet.queue_step(self.held(31 * 60))
+        self.assertEqual(tempo_fleet.load("K-1")["reason"],
+                         "machine: load: 9 per CPU (max 1.5); not started anyway while R-1 may still run: run repair, "
+                         "or stop it and S-1 may still run: resume or stop it")
+
+    def test_a_worker_that_ends_by_itself_is_waited_for_without_a_note(self):
+        self.signals(load_per_cpu=9)
+        self.record(key="S-1", status="STALLED", launching={"step": "run"})
+        self.record(key="B-0", status="RUNNING")
+        _, rec = self.step(self.held(31 * 60))
+        self.assertEqual(rec["reason"], "machine: load: 9 per CPU (max 1.5)")
+
+    def test_at_critical_swap_none_is_started_anyway(self):
+        self.signals(swap_mb=1000, ram_mb=1000)
+        launched, rec = self.step(self.held(31 * 60))
+        self.assertFalse(launched)
+        self.assertEqual(rec["reason"], "machine: swap: 1000 MB used, 100% of memory (max 60); not started anyway at "
+                                        "critical swap (100% of memory)")
+        self.signals(swap_mb=900, ram_mb=1000)  # under critical, still held: the clock ran on
+        self.assertTrue(self.step(rec)[0])
+
+    def test_critical_swap_pct_0_starts_one_anyway(self):
+        self.signals(swap_mb=2000, ram_mb=1000)
+        self.assertTrue(self.step(self.held(31 * 60, machine={**self.HOLD, "critical_swap_pct": 0}))[0])
 
     def test_a_pause_restarts_the_clock(self):
         self.signals(load_per_cpu=9)
