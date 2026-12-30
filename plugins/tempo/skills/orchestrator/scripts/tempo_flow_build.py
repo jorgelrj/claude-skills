@@ -127,6 +127,9 @@ class Task:
     def labelled(self, start):
         return any(str(a.get("label") or "").startswith(start) for a in self.agents.values())
 
+    def integrating(self):
+        return any(_integrator(a) for a in self.agents.values())
+
     def runs(self, *names):
         return [r for r in self.facts["runs"] if _leaf(r.get("output")) in names]
 
@@ -325,7 +328,7 @@ def amend_findings(t):
     if not keys or t.architect_after(fix["position"]) or t.labelled("architect"):
         return None
     what = [f"{k}: {one(x)}" for k in keys for x in orders[k]["what"]]
-    do = [*what, t.architect([one(fix["file"])], keys), t.read("build.md", "3.10.5.3")]
+    do = [*what, t.architect([one(fix["file"])], keys), f"read {t.facts['skill']}/SKILL.md §3.10 step 5.3"]
     return ("AGENT amend-findings", do, f"start it, then {t.started('architect')}",
             f"the {fix['source']} failure of {', '.join(keys)} is not a small fix")
 
@@ -707,17 +710,29 @@ def _options(t):
             f"(`{t.cfg} names`), --extra per command of a standing decision; first the dupes check (1.7.0)")
 
 
+def _integrator(agent):
+    """An agent or run of the integrator: by its label, or by the report it writes, since the session picks the label."""
+    return str(agent.get("label") or "").startswith("integrator") \
+        or bool(re.fullmatch(r"integration(-docs-\d+)?\.md", _leaf(agent.get("output"))))
+
+
 def _asked(t):
-    """The head whose integrate asked for the integrator, when it has not run for it yet; "" otherwise."""
+    """The head whose integrate asked for the integrator, when it has not run for it yet; "" otherwise. It ran under
+    the printed label, or an integrator ended after this integrate's run (with no run, after the last build)."""
     head = _overlap(t)[:7] or _subject(t)
-    ran = any(r.get("label") == f"integrator-{head}" for r in t.facts["runs"])
-    return head if t.judged(f"integrate:{head}") == "agent" and not ran else ""
+    if t.judged(f"integrate:{head}") != "agent":
+        return ""
+    run, runs = t.facts["integrate_run"], t.facts["runs"]
+    since = run["position"] if run else max((t.built_at(k) for k in _taken(t)), default=-1)
+    ran = any(r.get("label") == f"integrator-{head}"
+              or _integrator(r) and r["end"] is not None and r["end"] > since for r in runs)
+    return "" if ran else head
 
 
 def _may_be_new(t, report):
     """Whether the report can be what this integrate wrote: an earlier round's stays on disk under the same name, on the
     same head when the newer run stopped before it merged."""
-    if t.facts["integrate_run"].get("status") in ("running", "dead") or t.labelled("integrator") or _asked(t):
+    if t.facts["integrate_run"].get("status") in ("running", "dead") or t.integrating() or _asked(t):
         return False
     returned = {x.split()[0].rstrip(":") for x in report.get("returned") or [] if x.split()}
     for k in _taken(t):
@@ -725,7 +740,7 @@ def _may_be_new(t, report):
             continue
         # not merged: only the integrator returns such an order, after the order's last build
         if report["result"] != "FAIL" or k not in returned or not any(
-                str(r.get("label") or "").startswith("integrator") and r["position"] > t.built_at(k)
+                _integrator(r) and r["position"] > t.built_at(k)
                 and r["end"] is not None for r in t.facts["runs"]):
             return False
     return True
@@ -831,7 +846,7 @@ def _wait(t, run):
 
 def integrate_wait(t):
     run = t.facts["integrate_run"]
-    if run.get("status") != "running" or t.labelled("integrator"):
+    if run.get("status") != "running" or t.integrating():
         return None
     head = _overlap(t)[:7]
     then = f"read the INTEGRATE: line it ends with, then ask again. On INTEGRATE: AGENT, " \
@@ -885,7 +900,7 @@ def repro_guard(t):
 def integrator(t):
     head = _asked(t)
     label = f"integrator-{head}"
-    if not head or t.labelled("integrator"):
+    if not head or t.integrating():
         return None
     fields = [("reason", "<the INTEGRATE: AGENT reason>"), ("integrate call", "<the integrate call it ended>"),
               ("task branch", t.branch_name), ("base", t.base()), ("integration worktree", t.int_tree())]
@@ -896,7 +911,7 @@ def integrator(t):
 
 
 def start_integrate(t):
-    if t.labelled("integrator") or t.facts["integrate_run"].get("status") == "running":
+    if t.integrating() or t.facts["integrate_run"].get("status") == "running":
         return None
     overlap = _overlap(t)
     head = overlap[:7] or _subject(t)

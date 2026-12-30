@@ -430,6 +430,8 @@ class Build(unittest.TestCase):
             a = build(s, f)
             self.assertEqual(a[0], "AGENT amend-findings", source)
             self.assertIn("--mode AMEND", text(a))
+            self.assertIn(f"read {SKILL}/SKILL.md §3.10 step 5.3", text(a))
+            self.assertNotIn("build.md", text(a))
             f["runs"].append({"label": "architect", "output": f"{DIR}/spec.md", "position": 11, "end": 12})
             self.assertEqual(build(s, f)[0], "AGENT fix", source)
 
@@ -509,6 +511,37 @@ class Integrate(unittest.TestCase):
 
     def merged(self, **over):
         return self.facts(git={"WO-01": built("WO-01", in_task=True)}, **over)
+
+    def test_an_integrator_under_another_label_is_known_by_its_output(self):
+        self.drifted()
+        self.s["overlap"] = {"head": TASK}
+        self.judge(f"integrate:{TASK[:7]}", "agent")
+        for output in ("integration.md", "integration-docs-1.md"):
+            self.s["agents"] = {"ag": agent("integrator", output)}
+            flying = self.merged(integration=self.result("PASS"), integrate_run=self.run_("ended"))
+            answer = integrate(self.s, flying)
+            self.assertNotIn(answer and answer[0], ("AGENT integrator", "RUN integrate", "RUN integrate-pass"), output)
+        self.s["agents"] = {}
+        for label, output in (("integrator", "integration.md"), ("merge", "integration-docs-2.md"),
+                              ("integrator-merge", "other.md")):
+            ran = {"label": label, "output": f"{DIR}/{output}", "position": 9, "end": 10}
+            done = self.merged(integration=self.result("PASS"), integrate_run=self.run_("ended"),
+                               runs=[builder("WO-01", 1), ran])
+            self.assertEqual(integrate(self.s, done)[0], "RUN integrate-pass", label)
+
+    def test_with_no_integrate_run_an_integrator_after_the_last_build_counts(self):
+        self.drifted()
+        self.judge(f"integrate:{SEVEN['WO-01']}", "agent")
+        ran = {"label": "integrator", "output": f"{DIR}/integration.md", "position": 4, "end": 5}
+        a = integrate(self.s, self.facts(runs=[builder("WO-01", 1), ran]))
+        self.assertEqual(a[0], "RUN merge")
+
+    def test_an_integrator_that_ended_before_the_integrate_run_leaves_the_step_owed(self):
+        self.drifted()
+        self.judge(f"integrate:{SEVEN['WO-01']}", "agent")
+        ran = {"label": "integrator", "output": f"{DIR}/integration.md", "position": 4, "end": 5}
+        a = integrate(self.s, self.facts(integrate_run=self.run_("ended"), runs=[builder("WO-01", 1), ran]))
+        self.assertEqual(a[0], "AGENT integrator")
 
     def test_an_old_report_is_not_the_result_of_a_run_that_merged_nothing(self):
         self.drifted()
