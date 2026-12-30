@@ -64,7 +64,7 @@ Count production files only. Test files, fixtures, docs, locale resources (`*.ar
 3.5.1 An S lane has no plan call. The orchestrator raises it to M after HANDOFF when the Work Orders' IN lists more than 3 production files, or a schema, design or dependency change (orchestrator 3.7). It never lowers a lane there.
 3.6 Lane override. IF Jorge's request carries `--lane S|M|L` or `--quick`, THEN that lane wins over 3.1 to 3.5. `--quick` is lane S. Record the override in §3.3.
 3.7 A workspace task is not sized by its repo count. Each slice is sized on its own repo's change. "Work across several repos" is never by itself a reason for L.
-3.7.1 A large single-repo task is split at Handoff into stacked slices of 1 to 3 Work Orders when it passes `limits.split_orders` orders or `limits.split_criteria` criteria (orchestrator §9). Size it L as usual; do not shrink a task to avoid the split.
+3.7.1 A large single-repo task is split at Handoff into stacked slices of 1 to 3 Work Orders when it passes `limits.split_orders` orders or `limits.split_criteria` criteria (orchestrator `references/split-tasks.md` §9). Size it L as usual; do not shrink a task to avoid the split.
 3.8 Time estimate. Record in §3.3 the expected wall-clock time of the chosen lane to a green and quiet PR, as a range: S 0.5 to 1 h, M 1.5 to 3 h, L 4 to 7 h. A campaign takes its ranges from the tasks that finished before (`tempo_campaign.py check`).
 3.9 Pattern task. An M feature that copies a sibling feature already in the code, with no schema, design or dependency change, is a pattern task. The orchestrator sets it after the plan, from the architect's `SIBLING:` line. It reviews at QUICK depth, and QA checks each criterion at its 3.11 depth, as for any task. It keeps M's spec, because the spec is what says which sibling to copy.
 3.10 Critical. Triage decides it, from the project's critical rules: a change is critical when the request or ticket says so, or it touches authentication, money, data migration or a toolchain pin, or the standing decisions or the repo's ADRs and docs define it as critical. Record YES or NO with the reason in the Task Card §3. A critical change also runs the critical targets, scoped, and its review adds the security lens at QUICK and STANDARD too (review-rules 2.2). Critical never makes a task run a whole suite. A later stage that thinks a NO task is critical asks Jorge, naming what it would add, and never turns it on itself.
@@ -108,7 +108,7 @@ An input, a failure or a branch that none of these covers gets no test now. It g
 | WORKSPACE (request spans repos) | Explore (one CROSS-REPO scout per repo), Plan, Plan gate, one child task per repo (children whose dependencies allow it run in parallel), Joint QA, Ship |
 | CHILD of a workspace task, slice S or M | Handoff (Work Orders from the plan slice and the parent Context Map), Build, Integrate, Review, QA, Ship |
 | CHILD of a workspace task, slice L or with an open decision | the FEATURE or BUG route for its size |
-| SLICE of a split task (orchestrator §9) | Build, Integrate, Review; the parent runs one Integrate, QA and Ship after the last slice |
+| SLICE of a split task (orchestrator `references/split-tasks.md` §9) | Build, Integrate, Review; the parent runs one Integrate, QA and Ship after the last slice |
 
 4.1 Plan-only mode (`/tempo:plan`) runs a route up to and including Handoff (single repo) or the Plan gate (workspace), then stops. The bug route keeps Reproduce and Root cause in plan-only mode: they commit only a test, on the repro branch.
 
