@@ -98,6 +98,8 @@ def references(s, secs, held):
         out.append("fast-lane.md")
     if s.get("below"):
         out.append("stacked.md")
+    if s.get("brief"):
+        out.append("brief.md")
     if len(s.get("prs") or []) > 1:
         out.append("several-prs.md")
     return [x for x in dict.fromkeys(out) if x]

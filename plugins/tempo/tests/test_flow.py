@@ -71,10 +71,13 @@ class Read(unittest.TestCase):
         self.assertIn("REVIEW", a["why"])
 
     def test_the_references_files_the_task_calls_for(self):
-        a = answer(task("SPEC", explain=True, fast=True, below=[{"branch": "x"}]))
-        for name in ("explain.md", "fast-lane.md", "stacked.md"):
+        a = answer(task("SPEC", explain=True, fast=True, below=[{"branch": "x"}], brief="/repo/brief.md"))
+        for name in ("explain.md", "fast-lane.md", "stacked.md", "brief.md"):
             self.assertIn(f"{SKILL}/references/{name}", a["do"][0])
         self.assertIn("§3.6, §3.7, §3.6.1", a["do"][0])
+
+    def test_a_task_with_no_brief_names_no_brief_file(self):
+        self.assertNotIn("brief.md", text(answer(task("SPEC", explain=True))))
 
     def test_with_no_next_action_the_newest_log_entry_is_the_finished_step(self):
         a = answer(task(log=[["2026-01-01 10:00", "2026-01-01 10:05", "BUILD", "report-01.md", "PASS"],
