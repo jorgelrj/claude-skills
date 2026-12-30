@@ -1,0 +1,384 @@
+# TEMPO engine design
+
+The design of the TEMPO engine (the plan's part 4: N22, N23, N24, N25, and #397, called `brief-source` here), and what a main session costs before it. Nothing here is built yet. `docs/tempo-v2-plan.md` is older input on the same idea and is not followed.
+
+## 1 Goal and limits
+
+- Goal: `tempo_next.py <task-dir>` reads the stored state of a task and prints the one next action, so the main session no longer has to remember and follow the orchestrator skill (214,026 characters in `plugins/tempo/skills/orchestrator/SKILL.md`). The rules it applies are in a second new module, `tempo_flow.py`. Both go in `plugins/tempo/skills/orchestrator/scripts/`.
+- The model keeps the judgement: rulings on findings, wording, scope and talking to the user.
+- Target: the skill that is always loaded is under 20,000 characters, so it survives a compaction.
+- Expected gains: fewer skipped or misordered steps, the same next step after a resume or a compaction, and a smaller prompt. None of them is measured. No gain in time, money or tokens is claimed.
+- The measurement in section 2 is a baseline. It does not gate the later pieces.
+- Not in scope of this document's task: any script, any change to the plugin, a version bump or a release.
+
+## 2 What a main session costs today
+
+The main session's share is the main session's tokens over the main session's plus its subagents' tokens, for one task. Tokens are input, output, cache read and cache write summed. "Today" is what the records on one machine show before 2026-12-30 00:00 UTC.
+
+"Median (middle half)" is the median of the per-task shares, with the first and third quartile. "Pooled" is the sum over all tasks of the set.
+
+| Lane | Set | Tasks | Main share, median (middle half) | Pooled, all tokens | Pooled, input | Pooled, output | Pooled, cache read | Pooled, cache write |
+|---|---|---|---|---|---|---|---|---|
+| S | reached SHIP | 171 | 73.8% (64.5% to 77.8%) | 67.5% | 41.0% | 31.8% | 69.3% | 26.6% |
+| S | all | 177 | 73.9% (64.6% to 79.5%) | 67.6% | 41.2% | 31.9% | 69.4% | 27.1% |
+| S | reached SHIP on 0.55.0 or later | 0 | no data | no data | no data | no data | no data | no data |
+| M | reached SHIP | 140 | 58.4% (51.8% to 68.0%) | 53.9% | 32.7% | 20.8% | 55.8% | 15.4% |
+| M | all | 145 | 58.2% (51.0% to 67.8%) | 52.9% | 32.6% | 20.4% | 54.8% | 15.1% |
+| M | reached SHIP on 0.55.0 or later | 0 | no data | no data | no data | no data | no data | no data |
+| L | reached SHIP | 183 | 51.9% (45.1% to 59.4%) | 48.4% | 27.7% | 17.0% | 50.0% | 12.4% |
+| L | all | 191 | 52.0% (45.0% to 59.5%) | 48.4% | 27.7% | 17.0% | 49.9% | 12.4% |
+| L | reached SHIP on 0.55.0 or later | 0 | no data | no data | no data | no data | no data | no data |
+| no lane | reached SHIP | 56 | 62.9% (51.6% to 78.4%) | 58.6% | 38.6% | 22.5% | 60.7% | 16.1% |
+| no lane | all | 83 | 72.3% (53.2% to 95.4%) | 57.8% | 37.5% | 22.9% | 59.7% | 18.2% |
+| no lane | reached SHIP on 0.55.0 or later | 0 | no data | no data | no data | no data | no data | no data |
+
+| Records | Value |
+|---|---|
+| Sessions found | 1150 |
+| Sessions counted for a task | 644 |
+| Sessions left out: more than one task | 6 |
+| Sessions left out: no state script command | 405 |
+| Sessions left out: nothing before the cut-off | 13 |
+| Sessions left out: state script commands, but no task folder read from them | 82 |
+| State calls read | 40595 |
+| State calls not read: the folder was in a variable | 134 |
+| Tasks counted | 596 |
+| Tasks left out: named only in sessions that are left out | 11 |
+| Tasks left out: no tokens of their own | 0 |
+| Counted tasks with no lane | 83 |
+| Counted tasks with no TEMPO version read | 29 |
+| Counted tasks wholly on 0.55.0 or later | 0 |
+| Date range of counted messages | 2026-11-26 to 2026-12-29 |
+| TEMPO versions seen | 0.28.0, 0.30.0, 0.32.0, 0.36.0, 0.36.15, 0.36.18, 0.36.19, 0.36.20, 0.37.0, 0.38.0, 0.39.0, 0.39.1, 0.40.0, 0.41.0, 0.42.0, 0.42.1, 0.42.2, 0.43.1, 0.44.0, 0.45.0, 0.46.1, 0.46.3, 0.47.0, 0.48.0, 0.49.0, 0.50.0, 0.51.0, 0.52.0, 0.53.0, 0.53.1 |
+
+### Method
+
+- Records: the session transcripts in an archive of 2026-12-23 and under the Claude Code config folders, the longer copy where one relative path is in both, and a copy of the TEMPO store.
+- Each message id counts once over all files, the earliest session first, because a resumed session repeats its history. Where one message has several lines, the largest value of each token field counts.
+- Subagent tokens are the lines of `subagents/**/agent-*.jsonl` (workflow and compaction agents too) and the sidechain lines of a main transcript.
+- A session's task is the task folder given to a `tempo_state.py` `init`, `set`, `log`, `bump`, `agent`, `wait` or `wo` call in its own shell commands, with a slice suffix removed. The folder, and the script, may be given through a variable or a shell function that the same command defines. A session counts only when it has exactly one task. A task is one folder id in one project folder.
+- Lane: the last `--lane` of the task's state calls, else the lane of its agent runs in the store, else `no lane`.
+- Reached SHIP: a state call records a PR, logs SHIP, or moves the task to SHIP, CI-WAIT or DONE. A work order marked DONE does not count.
+- TEMPO version: read from the plugin paths of the scripts and skill files the main session ran. "On 0.55.0 or later" means that every version read for the task is at least 0.55.0.
+
+### Limits
+
+- A session that only read a task is missed.
+- A folder in a variable is read only when the same command assigns it. One set by an earlier command, a loop, a function argument or a command's output is missed (the two "State calls" rows).
+- Without reading variables (a second run with `--no-fill`, not part of the tables), about half of the state calls are missed. The pooled share of all tokens for the tasks that reached SHIP is then 66.2% (S), 54.5% (M) and 49.0% (L), against 67.5%, 53.9% and 48.4% above; those sets hold 68, 64 and 75 tasks against 171, 140 and 183; and 284 tasks have no lane against 83.
+- Talk before the first state call counts as main session.
+- Subagents of a left-out session are left out with it.
+- Most of the summed tokens are cache reads, so the share of all tokens is close to the share of cache reads. The main session's share of output and cache write tokens is much smaller. A token share is not a cost share.
+- No counted task ran wholly on TEMPO 0.55.0 or later, so these figures say nothing about that flow.
+- One machine's records. A store lane exists only for a task the store still holds.
+
+## 3 What tempo_next.py prints
+
+`tempo_next.py <task-dir> [--json]` is read-only: it changes no state and writes no event. It does not register the session, import old files or refresh anything. So a second run, or a run after a killed session, prints the same, as long as nothing else changed.
+
+Output, one line each:
+
+- `TASK:` the task id and folder.
+- `STAGE:` the stored stage.
+- `ACTION:` the kind, then a short code. Exactly one per run.
+- `DO:` the full command, or the section of the skill to read. One `AGENT` action may list a whole parallel wave, one `DO:` line per agent.
+- `THEN:` the state command that records the result.
+- `WHY:` the rule and the facts that led here.
+
+`--json` prints the same fields as keys. In the examples `<orch>` is the orchestrator skill's folder and `<dir>` the task folder; the script prints absolute paths.
+
+| Kind | The main session does |
+|---|---|
+| RUN | runs the command in `DO:` |
+| AGENT | starts the agent or agents in `DO:` |
+| ASK | puts the stored question to the user and ends the turn |
+| WAIT | starts nothing; waits for what `DO:` names |
+| JUDGE | picks one of the named choices and records it |
+| READ | reads the named sections and follows them (a stage not yet moved) |
+| DONE | says how the task ended and stops |
+
+| Exit | Meaning |
+|---|---|
+| 0 | an action was printed |
+| 1 | no task in the folder |
+| 2 | the state cannot be read (the store is busy or broken, or old files wait for import); the line says which |
+
+One example per kind. `AGENT` and `JUDGE` are what a moved stage prints (N23 and N24); before that the same stage answers `READ`.
+
+```
+TASK: <id>  <dir>
+STAGE: NIL
+ACTION: RUN init
+DO: python3 <orch>/scripts/tempo_state.py init <dir> --task <id> --flow <FEATURE|BUG> --title "<request>" --base-branch <base> --base-commit <head>
+THEN: the command records itself
+WHY: the folder is claimed and holds no state. Take the flags from the request.
+```
+
+```
+TASK: <id>  <dir>
+STAGE: REVIEW
+ACTION: AGENT review-round
+DO: python3 <orch>/scripts/tempo_prompt.py make <dir> --role reviewer ... then start it (correctness)
+DO: python3 <orch>/scripts/tempo_prompt.py make <dir> --role reviewer ... then start it (spec)
+THEN: python3 <orch>/scripts/tempo_state.py agent <dir> start <label>=<agent id> <label>=<agent id>
+WHY: round 1 is counted and no reviewer has started; lane M owes correctness and spec.
+```
+
+```
+TASK: <id>  <dir>
+STAGE: SPEC
+ACTION: ASK waiting
+DO: python3 <orch>/scripts/tempo_state.py wait <dir>   (prints the TEMPO WAITING line), then send the question of <dir>/esc-1.md
+THEN: record the answer in esc-1.md §6, then python3 <orch>/scripts/tempo_state.py wait <dir> --clear
+WHY: the task waits on the user.
+```
+
+```
+TASK: <id>  <dir>
+STAGE: BUILD
+ACTION: WAIT agents
+DO: wait for the replies of the agents listed. After a session restart, message each by its id, or start it again from its prompt file.
+THEN: python3 <orch>/scripts/tempo_state.py wo <dir> <order> --status DONE, for each report
+WHY: two agents are in flight.
+```
+
+```
+TASK: <id>  <dir>
+STAGE: REVIEW
+ACTION: JUDGE set-aside
+DO: rule on the SET ASIDE line quoted below. Choices: keep, undo
+THEN: python3 <orch>/scripts/tempo_state.py judge <dir> set-aside:<finding> <keep|undo> --why "<reason>"
+WHY: every SET ASIDE line is ruled before QA starts.
+```
+
+```
+TASK: <id>  <dir>
+STAGE: BUILD
+ACTION: READ section
+DO: read <orch>/SKILL.md §3.8, §2 and §4, then go on from the stored Next action: "Build wave 2"
+THEN: as the section says (python3 <orch>/scripts/tempo_state.py log ... --to <stage> --next "<step>")
+WHY: the engine has no rule for this stage yet.
+```
+
+```
+TASK: <id>  <dir>
+STAGE: DONE
+ACTION: DONE done
+DO: nothing. A later change is a new session: /tempo:feature --onto <id> <change>
+THEN: NIL
+WHY: the status is DONE.
+```
+
+## 4 How tempo_flow.py decides
+
+- `tempo_flow.py` holds `next_action(state, facts)`. It does no input or output, so each rule has a unit test with a made-up state.
+- `tempo_next.py` gathers the facts, all read-only: the state (`tempo_state.read_stored`, and `read_by_marker` for a moved folder), whether the folder is claimed, the artifacts in the task folder, and git refs (`rev-parse`, `diff-tree`, `merge-base`, with optional locks off). It writes nothing.
+
+Order of precedence. The first that holds answers:
+
+1. The status is ended (DONE, FAILED, ABORTED, DROPPED): `DONE`, with the status in lower case as the code. A FAILED or ABORTED task names `/tempo:resume` as the way back.
+2. Paused: `WAIT paused`.
+3. Waiting on the user (status WAITING-ON-JORGE): `ASK`, with the stored file. One exception, as `commands/resume.md` step 4.2 makes it: a CI-WAIT task that TEMPO 0.54.0 or older left waiting on `pr.md` has no question open. The engine clears nothing itself; it answers `RUN wait-clear`, with `tempo_state.py wait <dir> --clear` as the command and watching the PR as the next step.
+4. Agents in flight: the stage rule is asked first for any step the skill allows beside a running agent, whatever its kind, and that step is the answer. `WAIT agents` is the answer only when there is none. Known cases: the next order of a serial chain beside an order check (3.8 step 8); the preflights of later waves as places free up, and a blocked preflight while a wave builds (3.8 steps 4, 4.1 and 7); the integrator on `INTEGRATE: AGENT` while the reviewers run (3.9.1 step 3); QA while an integrator still runs (3.9.1 step 4); the set-aside rulings and the stop of a void QA (3.9.1 step 5).
+5. A pending explanation that is due: the stored `explain` is on and the task is about to leave the last stage before anything is built.
+6. The stage rule.
+
+A judgement. Where the rules need the model, the answer is `JUDGE` with named choices and the state command that records each. The command is an existing one where it records the result (`set --critical on`, `set --lane M --fast off`). Where today the ruling lives only in the conversation or in an artifact line, `tempo_state.py judge <dir> <code> <choice>` is added, stored in a new optional field. Either way no decision lives only in memory.
+
+An unmoved stage answers `READ`. Its sections are the map `SECTIONS` (and `FLOW_SECTIONS` for the report-only flows) that is in `hooks/reorient.py` today, with the same additions (review and QA beside an integrate, a pending explanation, plan-only, autopilot) and the same `references/` files. The map moves into `tempo_flow.py` and the hook imports it, so the two cannot differ. The answer quotes the stored Next action as it is.
+
+A moved stage never parses that free text. It rebuilds the step from the stage, the counters, the orders, the agents, the stored fields and the artifacts. Where `commands/resume.md` reads a prefix of the Next action today, the engine reads facts:
+
+| Resume reads today | A moved stage reads |
+|---|---|
+| `CI round <N>:` | the CI counter, `ci/round-<N>.md`, `findings-ci-<N>.md` and their state |
+| `AUDIT answered ->` | the AUDIT escalation with its answer, and the stored review audit |
+| `CI-WAIT: post QA` | the newest QA report and the recorded QA comment (a new optional field) |
+| `Integrate <H> running` | the stored `overlap` |
+| `Workspace 6.8` | the task's parent, and whether the parent's 6.8 ran (a new optional field on the parent) |
+
+A task started on the released version resumes:
+
+- Every stored field the engine adds is optional, and a missing one reads as unknown, never as a default that skips a check.
+- A task started on 0.56.0 has no judgements recorded. A moved stage then asks the `JUDGE` again; it does not assume an answer.
+- A task keeps the checks it started with (the stored `flow_rules`).
+- Where the facts do not place the step, the answer is `READ` with the stored Next action, not a guess.
+
+A claimed folder with no state answers `RUN init`. This closes the gap where a compaction between the claim and `init` leaves no trace of the task. The request's flags live only in the conversation until `init`, so `DO:` says to take them from the request. The start steps before the claim have no task folder to ask about; they stay in the skill as a short block.
+
+## 5 How each moved rule is kept
+
+Each rule of a section that a piece removes gets exactly one kind:
+
+| Kind | The rule becomes |
+|---|---|
+| CHECK | a condition in `tempo_flow.py`, with a test |
+| REFUSE | a refusal of `tempo_state.py` |
+| PRINT | text in a `DO:` or `WHY:` line |
+| JUDGE | a short rule that stays in the skill |
+| AGENT | text moved to an agent file or a `references/` file |
+| DROP | gone, with the reason written down |
+
+- Many sentences mix a condition a script can check with a judgement. Such a sentence is split into two rules first.
+- A moved rule keeps its number as its id, in a `RULES` registry in `tempo_flow.py`: number, kind, where it now is. `plugins/tempo/tests/test_skill_refs.py` accepts a cited number that it finds there, so existing citations stay valid. Its floor on the number of citations in the skill (more than 700) is lowered as text leaves.
+- A piece deletes a section only with a ledger row for every rule in it: the rule's number, its words, its kind and the test or place that holds it. The inventory below lists the main rules per section; it is not that ledger.
+- N24 adds a `tempo_state.py` refusal of the move to SHIP without a passing QA, if a test first shows that nothing refuses it. Today the move to QA and SHIP is checked for the fast lane's limits, and only the move to QA for missing reviews (`tempo_state.py`, `_prepare`, near line 4990).
+
+Inventory per skill section:
+
+| Section | Main rules | Kinds |
+|---|---|---|
+| preamble | the main session calls agents; files are the only channel | JUDGE |
+| 0 | script paths and what each script does; no variables for scripts | PRINT, JUDGE, DROP (the engine prints full commands) |
+| 1 | flags; config; base sync; claim; branch names; `init`; ticket sync; docs line; sources; duplicates | CHECK, REFUSE, PRINT, JUDGE (sources, stand-ins) |
+| 2 | check the artifact; one return; `log` with `--to` and `--next`; progress lines; prompts and agents in flight; stall watcher; pause | CHECK, PRINT, JUDGE (what to tell the user) |
+| 3 | stages run in the route's order | CHECK |
+| 3.1 | call triage; clarify gate; a set-aside Done-when line; critical flag | CHECK, AGENT, JUDGE |
+| 3.1.1 | the fast lane and its fit | CHECK, JUDGE, AGENT |
+| 3.2 | search; scouts by lane; merge of their files | CHECK, PRINT, AGENT, JUDGE (external service) |
+| 3.3 | reproducer for reported bugs; reporter answers | CHECK, PRINT, AGENT |
+| 3.4 | repro test, repro guard, local ids, NO-REPRO | CHECK, REFUSE, JUDGE, AGENT |
+| 3.5 | root cause; behaviour change stop | CHECK |
+| 3.6 | one plan call; re-size; pre-check; gate | CHECK, PRINT, AGENT, JUDGE |
+| 3.6.1 | the explanation stop | CHECK, AGENT |
+| 3.7 | handoff; re-size; split; criteria and scopes; waves | CHECK, REFUSE, PRINT, AGENT |
+| 3.8 | worktrees; builders and preflight; scope check; deviations; order check; serial chain; late findings | CHECK, PRINT, AGENT, JUDGE (deviations, leaked ids) |
+| 3.9 | integrate kinds; base drift; repro after a rebase; failures and loop limit; docs; review and QA beside the integrate, on one head (the `####` part 3.9.1) | CHECK, REFUSE, PRINT, AGENT |
+| 3.10 | round count, kind, lenses; findings merge; set-aside rulings; fix routing; hard stop | CHECK, REFUSE, PRINT, JUDGE |
+| 3.10.7 | findings after the PR is open | AGENT |
+| 3.11 | reviewed head; QA and docs checks together; stop a void QA; not-PASS kinds; audit | CHECK, REFUSE, PRINT, AGENT, JUDGE |
+| 3.12 | card check; docs check; `pr.md`; outward text; fold; push; audit; PR; finish | CHECK, REFUSE, PRINT, JUDGE (card news, PR wording) |
+| 3.12.1 | watch; verdicts; CI rounds; lease push | CHECK, PRINT, AGENT, JUDGE |
+| 3.12.3 | several PRs | AGENT |
+| 3.12.2 | the QA comment and the card line | CHECK, PRINT |
+| 3.13 | plan-only stop | CHECK, AGENT |
+| 3.14 | resume from PLANNED | CHECK, AGENT |
+| 4 | gate and escalation kinds; how to raise, wait and record an answer | CHECK, PRINT, JUDGE (the options and the recommendation) |
+| 4.5 | autopilot: the critical list, accept and record | CHECK, REFUSE, JUDGE (a wrong NO) |
+| 5 | agent prompts carry facts; no code by the main session; never merge; saved rules and project decisions | JUDGE, REFUSE, DROP (what the prompt script and hooks already enforce) |
+| 6 | pointer: workspace tasks | DROP (the engine names `references/workspaces.md`) |
+| 7 | restart agents; after a compaction | CHECK, PRINT |
+| 8 | how agents use project docs | AGENT, JUDGE |
+| 9 | pointer: split tasks | DROP (the engine names `references/split-tasks.md`) |
+| 10 | teardown, abort, detached processes | REFUSE, CHECK, JUDGE |
+| 11 | end of a task: distill and docs lines | PRINT |
+| 12 | pointer: standalone QA | AGENT |
+| 13 | pointer: standalone investigation | AGENT |
+
+## 6 Replaying old task logs
+
+A replay tool, committed to the repo and built by N23, checks the engine against what past tasks did before a stage's text is deleted.
+
+- Input: a copy of a store, never the real one. For each task it reads the events in order. At each prefix it rebuilds the state, calls `next_action`, and compares the action's kind and the stage with what the next event shows was done.
+- Events, as `tempo_state.py` writes them (`ev`): `init`, `set` (`revive` when it reopens a dropped task), `log`, `bump`, `wo`, `agent` (with `action` `start` or `done`), `wait`, `overlap`, `decide`, `reviews`, `child`, `pause`, `pr`, `followup`, `synced`, `drop`. Each carries the command's arguments and `state` as `STAGE/STATUS` after it. `run` and `run-end` (from `tempo_run.py`), `land` and `notified` move nothing and are skipped as next steps.
+- How an event answers a kind: `AGENT` by `agent start`, `ASK` by `wait`, `WAIT` by `agent done`, `wo` or `log`, `RUN` by the command named in `THEN:`, `JUDGE` by `judge` or the `set` it names, `DONE` by no further state change.
+- Inputs that no event holds: the git state at that moment, artifacts since changed or deleted, what an escalation's answer said, the config, and judgements (never recorded by the released version). A fact like this reads as unknown, and a step that depends on it counts NOT-COMPARABLE.
+- Each mismatch is classed:
+  - REGRESSION: the engine would do a wrong or weaker thing than the rules say.
+  - OLD-FLOW: the task ran under rules that have changed since.
+  - MISSING-INPUT: the log lacks a fact the decision needs.
+- Output: totals only, by stage and class. No task name, path or text of a task. Committed test cases are synthetic. Replay data and logs stay outside the repo.
+
+What a piece must show before it deletes text:
+
+1. Zero REGRESSION on the replay of the stages it moves (from N23, which builds the tool). N22 comes before the tool and shows its own tests instead: the same answer after a kill at any stage, and the same answer twice.
+2. A ledger row for every rule of each section it deletes (section 5).
+3. A test for each CHECK and each REFUSE.
+4. The refusals that exist today still work, and the skill reference test passes.
+
+The NOT-COMPARABLE count is reported beside the result. A stage where most steps are NOT-COMPARABLE has not been shown by replay, and the piece says so.
+
+## 7 Which piece removes each section
+
+Every section of the orchestrator skill has one owner. Characters are counted at the base of this design; text under a `####` heading belongs to the section above it.
+
+| Section | Piece | Characters today | Rule kinds |
+|---|---|---|---|
+| preamble | N25 | 879 | JUDGE |
+| 0 | N25 | 21792 | PRINT, JUDGE, DROP |
+| 1 | N22 | 30736 | CHECK, REFUSE, PRINT, JUDGE |
+| 2 | N23 | 9075 | CHECK, PRINT, JUDGE |
+| 3 | N23 | 73 | CHECK |
+| 3.1 | N23 | 2296 | CHECK, AGENT, JUDGE |
+| 3.1.1 | N23 | 313 | CHECK, JUDGE, AGENT |
+| 3.2 | N23 | 1685 | CHECK, PRINT, AGENT, JUDGE |
+| 3.3 | N23 | 2030 | CHECK, PRINT, AGENT |
+| 3.4 | N23 | 4147 | CHECK, REFUSE, JUDGE, AGENT |
+| 3.5 | N23 | 262 | CHECK |
+| 3.6 | N23 | 3515 | CHECK, PRINT, AGENT, JUDGE |
+| 3.6.1 | N23 | 252 | CHECK, AGENT |
+| 3.7 | N23 | 6101 | CHECK, REFUSE, PRINT, AGENT |
+| 3.8 | N23 | 9451 | CHECK, PRINT, AGENT, JUDGE |
+| 3.9 | N23 | 14468 | CHECK, REFUSE, PRINT, AGENT |
+| 3.10 | N24 | 13497 | CHECK, REFUSE, PRINT, JUDGE |
+| 3.10.7 | N24 | 354 | AGENT |
+| 3.11 | N24 | 15416 | CHECK, REFUSE, PRINT, AGENT, JUDGE |
+| 3.12 | N24 | 21039 | CHECK, REFUSE, PRINT, JUDGE |
+| 3.12.1 | N24 | 6671 | CHECK, PRINT, AGENT, JUDGE |
+| 3.12.3 | N24 | 222 | AGENT |
+| 3.12.2 | N24 | 7614 | CHECK, PRINT |
+| 3.13 | N23 | 146 | CHECK, AGENT |
+| 3.14 | N23 | 128 | CHECK, AGENT |
+| 4 | N25 | 17894 | CHECK, PRINT, JUDGE |
+| 4.5 | N25 | 6978 | CHECK, REFUSE, JUDGE |
+| 5 | N25 | 5850 | JUDGE, REFUSE, DROP |
+| 6 | N25 | 242 | DROP |
+| 7 | N22 | 1503 | CHECK, PRINT |
+| 8 | N25 | 2820 | AGENT, JUDGE |
+| 9 | N23 | 210 | DROP |
+| 10 | N24 | 4802 | REFUSE, CHECK, JUDGE |
+| 11 | N24 | 1219 | PRINT |
+| 12 | N25 | 159 | AGENT |
+| 13 | N25 | 187 | AGENT |
+
+Sections 1 and 7, which N22 owns, hold 32,239 characters today, before the start block is written. About 18,400 characters of section 1 come before the claim: N22 keeps them as the start block, and N25 cuts that block to its cap.
+
+N25's budget for what stays, to keep the skill under 20,000 characters:
+
+| Part | Characters at most |
+|---|---|
+| the preamble | 800 |
+| section 0: the engine, state, run and process scripts only | 2,000 |
+| the start block: the steps before the claim (section 1, about 18,400 characters today) | 4,000 |
+| how to run the loop (ask `tempo_next.py`, do the action, record it) | 1,000 |
+| the judgement rules left by N22 to N24 | 3,500 |
+| section 4: how to raise a question and record its answer | 3,500 |
+| section 4.5 | 1,200 |
+| section 5 | 2,300 |
+| section 8 | 500 |
+| sections 6, 12 and 13, pointers | 600 |
+| Total | 19,400 |
+
+Files under `references/` are loaded on demand and are not counted in the 20,000. Text moved there is not saved for a task that needs it.
+
+## 8 A run from a brief
+
+A run starts from a brief with `--brief <path>`, stored by `init --brief`. It needs N22.
+
+Why not a wider `--from`: `--from` takes a task id of an investigation and checks its answers against the base commit. A brief is a file, written outside any task, that holds the user's decisions beside facts. Widening `--from` would mix two inputs with different checks and different authority under one name.
+
+Precedence, highest first:
+
+1. The user's words in this run.
+2. The brief's `[USER]` decisions.
+3. Saved rules and standing decisions.
+4. Project docs.
+5. The brief's `[ASSUMED]` choices.
+
+A conflict with a rules file or with a Done-when step is still asked, unless the brief marks it settled by the user. The triage agent and the triage rubric change to say so. A run asks nothing the brief marks as settled by the user.
+
+Staleness: the brief records the base commit it was read at. At the start, the paths that the brief's facts cite and that changed between that commit and the run's base are listed, and reported before the Spec uses them. A changed path does not make a fact false; it makes it one to read again. A brief whose base commit cannot be found has every fact read again.
+
+## 9 Pieces and what each must show
+
+Order: N22, then `brief-source` and N23 (both need N22), then N24 (needs N23), then N25 (needs N24 and `brief-source`). Each piece adds a line under `## Unreleased` in `plugins/tempo/CHANGELOG.md` and updates the docs that describe what it changes.
+
+| Piece | Scope | Files | Done when |
+|---|---|---|---|
+| N22 | start, resume and compaction: `tempo_next.py`; stages not yet moved answer with the skill section to follow; used by `/tempo:resume` and after a compaction | new `tempo_next.py` and `tempo_flow.py`, `tempo_state.py`, `hooks/reorient.py`, `commands/resume.md` | after a session is killed at any stage, `tempo_next.py` gives the same next action; running it twice changes nothing; a task started on the released version resumes |
+| `brief-source` | #397: a run starts from a brief | `tempo_state.py`, the commands that start a run, `agents/triage.md`, `skills/triage-rubric/SKILL.md` | a run started from a brief asks nothing the brief marks as settled by the user, and a code fact that changed since the brief's base commit is reported before the Spec uses it |
+| N23 | stages 3.1 to 3.9 and the fast lane move into the engine, and their text is deleted in the same PR; the replay tool | `tempo_flow.py`, the orchestrator skill, the replay tool and its tests | the plan, build and integrate stages have no text left in the skill, and one real task per lane passes through them |
+| N24 | stages 3.10 to 3.12 move into the engine, and their text is deleted in the same PR | `tempo_flow.py`, `tempo_state.py`, the orchestrator skill | the review, QA and ship stages have no text left in the skill, every refusal added by N2 (#342) and N19 (#361, #364) still works, and one real task per lane passes through them |
+| N25 | gates and autopilot move into the engine, final rewrite of the skill, agents load only the part for their mode, docs match | the orchestrator skill, `agents/`, `plugins/tempo/docs/`, the plugin README | the skill is under 20,000 characters; agents load only the part for their mode; one task per lane, one workspace task and one campaign finish on it; all docs match |
+
+A done-when line that needs a real task or PR which a worker cannot run in a scratch clone is named in that piece's PR as not verified, for the user to run.
