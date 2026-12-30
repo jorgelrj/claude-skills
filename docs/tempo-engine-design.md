@@ -297,17 +297,19 @@ On a copy of one machine's store (69 tasks), by stage, after the rows of `tempo_
 
 | Stage | AGREES | AGREES-ASSUMED | REGRESSION before rows | REGRESSION after rows | NOT-COMPARABLE |
 |---|---|---|---|---|---|
-| TRIAGE | 125 | 0 | 65 | 28 | 107 |
+| TRIAGE | 145 | 0 | 45 | 0 | 115 |
 | EXPLORE (NOT SHOWN) | 43 | 0 | 43 | 0 | 49 |
 | REPRODUCE | 45 | 0 | 4 | 0 | 23 |
 | ROOT-CAUSE (NOT SHOWN) | 23 | 0 | 0 | 0 | 66 |
 | SPEC (NOT SHOWN) | 89 | 0 | 22 | 0 | 125 |
 | HANDOFF | 76 | 0 | 4 | 0 | 71 |
-| BUILD (NOT SHOWN) | 583 | 0 | 237 | 0 | 1005 |
+| BUILD (NOT SHOWN) | 585 | 0 | 238 | 0 | 1007 |
 | INTEGRATE (NOT SHOWN) | 262 | 0 | 100 | 0 | 497 |
 
-- The 28 left in TRIAGE have one shape (`TRIAGE triage set`), and it holds a fault: for a slice of a split task that has not been moved to BUILD yet (`references/split-tasks.md` 9.3), the TRIAGE rule answers `AGENT triage`. It is open. The shape also holds 8 steps of runs that set the lane before the log that closed triage, which a row would explain; the shape gets no row because of the fault.
-- The replay did not check the stages marked NOT SHOWN. A log holds no git state and no document, so their rules answer `READ unplaced` or the log cannot show what they read. In BUILD and INTEGRATE the steps that agree are all `WAIT agents` beside a running agent: no rule that reads git was tried. What checks those two is `plugins/tempo/tests/test_flow_build.py`, the seeded walk of `plugins/tempo/tests/test_next.py` and the real runs of one task per lane that reached a passing integrate. EXPLORE, ROOT-CAUSE and SPEC are checked by `test_flow_plan.py` and, where the walk and the real runs pass through them, by those.
+- The replay did not check the stages marked NOT SHOWN. A log holds no git state and no document, so their rules answer `READ unplaced` or the log cannot show what they read.
+- In BUILD and INTEGRATE every step that agrees is `WAIT agents` beside a running agent, which shows only that the engine waits. No rule that reads git was tried. The rows turned 238 REGRESSION steps of BUILD and 100 of INTEGRATE into NOT-COMPARABLE: they are not checked either.
+- What checks BUILD and INTEGRATE is `plugins/tempo/tests/test_flow_build.py`, the seeded walk of `plugins/tempo/tests/test_next.py` and one real task per lane, S, M and L, that reached a passing integrate. EXPLORE, ROOT-CAUSE and SPEC are checked by `test_flow_plan.py` and, where the walk and the real runs pass through them, by those.
+- No real run held a split task or a workspace child, so their TRIAGE steps rest on `test_flow_plan.py`.
 
 ## 7 Which piece removes each section
 

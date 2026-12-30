@@ -30,6 +30,8 @@ EXPLAINED = {
     ("TRIAGE", "agents", "agent"): ("OLD-FLOW", "2.7", "a scout was started before the log that closes triage"),
     ("TRIAGE", "agents", "set"): ("OLD-FLOW", "3.1 Route", "the lane and Critical were set before the log that closes "
                                   "triage; one run was stopped by the person"),
+    ("TRIAGE", "triage", "set"): ("OLD-FLOW", "3.1 Route", "these runs set the lane before the log that closed triage; "
+                                  "in one the step only recorded the next action before calling triage"),
     ("TRIAGE", "ticket-sync", "set"): ("DEPARTED", "3.1 Ticket sync", "the lane was set before the start sync ran"),
     ("EXPLORE", "search", "agent"): ("MISSING-INPUT", "3.2 Search", "the search writes context.md with no event; in "
                                      "one log triage ran again after an answer, which no log holds"),
