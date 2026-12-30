@@ -3,10 +3,11 @@
 
 Compaction keeps a summary of the conversation, not the orchestrator skill's rules for the stage a task is in. A run
 that goes on from the summary alone can skip a check the stage owes. This hook adds one context note per open task:
-its stage and status, the orchestrator SKILL.md sections that stage runs under (plus §2, after every stage, and §4,
-gates and escalations), the files under references/ that hold the sections of a rare case, the command that shows its state,
-the tempo_next.py command that prints its one next action, and its next action. The sections and files are those of
-tempo_flow.py, the only place that holds the Sections map. A claimed folder with no state gets a line with the
+its stage and status, the orchestrator SKILL.md sections that stage runs under (plus §4, gates and escalations), the
+files under references/ (after-stage.md, and those that hold what its sections cite), the command that shows its state,
+the tempo_next.py command that prints its one next action, and its next action. A stage that tempo_next.py has a rule
+for names no section: the session is sent to that command. The sections and files are those of tempo_flow.py, the only
+place that holds the Sections map. A claimed folder with no state gets a line with the
 tempo_next.py command when this session registered it.
 
 Which tasks: the open ones this session registered (tempo_procs.py's session registry); when it has none, the open
@@ -110,14 +111,17 @@ def note(d, s, held):
     if s is None:
         return (f"- {d.name} ({d.as_posix()}): claimed, with no state yet. Run {command}: it prints the `init` that is "
                 "owed. The request is in this conversation.")
-    secs = tempo_flow.sections(s)
-    where = ", ".join(f"§{x}" for x in secs) + (" and " if secs else "")
-    files = "".join(f", {(REFERENCES / x).as_posix()}" for x in tempo_flow.references(s, secs, held))
+    moved = s.get("stage") in tempo_flow.STAGES and s.get("flow") not in tempo_flow.FLOW_SECTIONS
+    secs = [] if moved else tempo_flow.sections(s)
+    named = [f"§{x}" for x in secs if x not in tempo_flow.REMOVED]
+    where = [] if moved else [f"{', '.join(named)} and §4" if named else "§4"]
+    where += [(REFERENCES / x).as_posix() for x in tempo_flow.references(s, secs, held)]
     line = (f"- {s.get('task') or d.name} ({d.as_posix()}): stage {s.get('stage')}, status {s.get('status')}. "
-            f"Re-read {where}§2 and §4{files}, and run `python3 {(SCRIPTS / 'tempo_state.py').as_posix()} show {d.as_posix()}`, "
+            f"Re-read {', '.join(where)}, and run `python3 {(SCRIPTS / 'tempo_state.py').as_posix()} show {d.as_posix()}`, "
             f"before the next step. Then run {command} and do the one action it prints.")
     if s.get("status") == "WAITING-ON-JORGE" and s.get("waiting"):
-        line += f" It waits on Jorge: {(d / s['waiting']).as_posix()}; ask again only as §4.2 says."
+        line += f" It waits on Jorge: {(d / s['waiting']).as_posix()}; "
+        line += "that command says how to ask again." if moved else "ask again only as §4.2 says."
     elif s.get("next"):
         line += f" Next action: {s['next']}"
     return line
@@ -173,7 +177,7 @@ def main():
     except Exception:  # noqa: BLE001 - the notes on the tasks still go out
         block, notes = "", []
     text = ("TEMPO: the conversation was compacted while these TEMPO tasks are open. The summary does not carry the "
-            f"orchestrator's rules: re-read the named sections of {SKILL.as_posix()} (and §0 for the script paths) "
+            f"orchestrator's rules: re-read what each line names, the sections of {SKILL.as_posix()} among them (and §0 for the script paths), "
             "before you act on a task you are running here. Ignore a task another session runs. Agents in flight keep running: "
             "a compaction is not a restart, so send them no message for it.\n" + "\n".join(lines))
     text = "\n".join([*([text] if lines else []), *notes])

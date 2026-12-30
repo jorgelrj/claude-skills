@@ -23,6 +23,7 @@ if __name__ == "__main__":  # on a fixed Python, before anything else
     if not (tempo_python.helps() or tempo_python.switch(required=False)):
         print(tempo_python.refusal(), file=sys.stderr)
         sys.exit(2)
+import tempo_facts  # noqa: E402
 import tempo_flow  # noqa: E402
 import tempo_state  # noqa: E402
 
@@ -80,6 +81,7 @@ def answer(folder):
     if state and state.get("children"):
         state = {**state, "children": _children(state["children"])}
     return tempo_flow.next_action(state, {
+        **(tempo_facts.gather(state, d) if state else {}),
         "dir": d.as_posix(), "label": d.name, "claimed": claimed, "scripts": SCRIPTS.as_posix(),
         "skill": SKILL.as_posix(), "held": held(), "ready": _ready(state) if state else []})
 

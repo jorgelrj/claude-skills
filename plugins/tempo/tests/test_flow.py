@@ -2,19 +2,27 @@
 
 Run: python3 plugins/tempo/tests/run_tests.py test_flow
 """
+import os
+import re
+import subprocess
 import sys
+import tempfile
 import unittest
 from pathlib import Path
 
 PLUGIN = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(PLUGIN / "skills" / "orchestrator" / "scripts"))
 import tempo_flow  # noqa: E402
+import test_flow_build as built  # noqa: E402
+import test_flow_plan as planned  # noqa: E402
+
+MOVED = ("TRIAGE", "EXPLORE", "INVESTIGATE", "REPRODUCE", "ROOT-CAUSE", "SPEC", "HANDOFF", "BUILD", "INTEGRATE")
 
 SKILL = "/plug/skills/orchestrator"
 SCRIPTS = f"{SKILL}/scripts"
 DIR = "/repo/.tempo/T-001"
 HELD = {"3.6.1": "explain.md", "3.10.7": "pr-changes.md", "3.12.3": "several-prs.md", "12": "standalone-qa.md",
-        "6.5": "workspaces.md"}
+        "6.5": "workspaces.md", "3.13": "plan-only.md", "3.14": "plan-only.md", "9": "split-tasks.md"}
 
 
 def answer(state, **facts):
@@ -66,15 +74,41 @@ class Read(unittest.TestCase):
     def test_the_sections_and_the_stored_next_action(self):
         a = answer(task(next="REVIEW round 2"))
         self.assertEqual((a["action"], a["stage"]), ("READ section", "REVIEW"))
-        self.assertIn(f"{SKILL}/SKILL.md §3.10, §2 and §4", a["do"][0])
+        self.assertIn(f"{SKILL}/SKILL.md §3.10 and §4, {SKILL}/references/after-stage.md", a["do"][0])
+        self.assertNotRegex(a["do"][0], r"§2\b")
         self.assertIn('"REVIEW round 2"', a["do"][0])
         self.assertIn("REVIEW", a["why"])
 
     def test_the_references_files_the_task_calls_for(self):
-        a = answer(task("SPEC", explain=True, fast=True, below=[{"branch": "x"}], brief="/repo/brief.md"))
-        for name in ("explain.md", "fast-lane.md", "stacked.md", "brief.md"):
+        a = answer(task("REVIEW", explain=True, fast=True, below=[{"branch": "x"}], brief="/repo/brief.md"))
+        for name in ("after-stage.md", "build.md", "integrate.md", "fast-lane.md", "stacked.md", "brief.md"):
             self.assertIn(f"{SKILL}/references/{name}", a["do"][0])
-        self.assertIn("§3.6, §3.7, §3.6.1", a["do"][0])
+        state = task("SPEC", explain=True, fast=True, below=[{"branch": "x"}], brief="/repo/brief.md")
+        secs = tempo_flow.sections(state)
+        self.assertEqual(secs, ["3.6", "3.7", "3.6.1"])
+        names = tempo_flow.references(state, secs, HELD)
+        for name in ("after-stage.md", "explain.md", "fast-lane.md", "stacked.md", "brief.md"):
+            self.assertIn(name, names)
+
+    def test_the_stages_after_the_build_name_the_build_and_integrate_files(self):
+        for stage in ("REVIEW", "QA", "SHIP", "CI-WAIT"):
+            do = answer(task(stage))["do"][0]
+            for name in ("after-stage.md", "build.md", "integrate.md"):
+                self.assertIn(f"{SKILL}/references/{name}", do, stage)
+
+    def test_planned_and_slices_name_their_file_and_no_removed_section(self):
+        for stage, name, more in (("PLANNED", "plan-only.md", {"mode": "PLAN-ONLY"}), ("SLICES", "split-tasks.md", {})):
+            a = answer(task(stage, **more), held={})
+            self.assertEqual(a["action"], "READ section", stage)
+            self.assertIn(f"{SKILL}/references/{name}", a["do"][0])
+            self.assertNotRegex(a["do"][0], r"§(3\.1[34]|9)\b", stage)
+
+    def test_review_and_qa_of_the_fast_lane_name_its_steps(self):
+        for stage in ("REVIEW", "QA"):
+            do = text(answer(task(stage, lane="S", fast=True)))
+            self.assertIn(f"steps 5 and 6 of {SKILL}/references/fast-lane.md", do, stage)
+            self.assertIn("--lane M --fast off", do, stage)
+            self.assertNotIn("steps 5 and 6", text(answer(task(stage, lane="S"))))
 
     def test_a_task_with_no_brief_names_no_brief_file(self):
         self.assertNotIn("brief.md", text(answer(task("SPEC", explain=True))))
@@ -142,7 +176,7 @@ CHILDREN = {"api": {"folder": "/api/.tempo/T-001", "status": "RUNNING"},
 
 class Agents(unittest.TestCase):
     def test_each_agent_is_named_with_the_way_to_set_it_going(self):
-        a = answer(task("BUILD", agents=AGENTS, next="wave 1"))
+        a = answer(task("REVIEW", agents=AGENTS, next="wave 1"))
         self.assertEqual(a["action"], "WAIT agents")
         first, second, third, last = a["do"][:4]
         for words in ("scout-x", "agent-1", f"{DIR}/explore/x.md", "The session restarted.", f"{DIR}/prompts/scout-x.md",
@@ -155,8 +189,11 @@ class Agents(unittest.TestCase):
         self.assertIn("step 6.2.2 of commands/resume.md", third)
         self.assertNotIn("The session restarted.", third)
         self.assertIn("without asking", last)
-        self.assertIn("§3.8, §2 and §4", a["do"][4])
+        self.assertIn("§3.10 and §4", a["do"][4])
+        self.assertIn(f"{SKILL}/references/build.md", a["do"][4])
         self.assertIn('"wave 1"', a["do"][4])
+        built_stage = answer(task("BUILD", agents=AGENTS, next="wave 1"))
+        self.assertEqual((built_stage["action"], built_stage["do"]), ("WAIT agents", a["do"][:4]))
 
     def test_a_path_stored_from_the_checkout_is_not_joined_to_the_task_folder_again(self):
         agents = {"agent-1": {"label": "scout-x", "output": ".tempo/T-001/explore/x.md",
@@ -228,6 +265,209 @@ class Ended(unittest.TestCase):
         self.assertIn(f"{SKILL}/references/several-prs.md", do)
         self.assertIn(f"{SKILL}/references/pr-changes.md", do)
         self.assertEqual(answer({**state, "status": "ABORTED"}, ready=["F-1"])["action"], "DONE aborted")
+
+
+def moved(state, f, **more):
+    return tempo_flow.next_action({**state, **more}, f)
+
+
+def plan_steps():
+    for state, f in planned.each_step():
+        yield state, {**f, "held": HELD}
+
+
+def build_steps():
+    """One made-up (state, facts) for each Moved stage of the build module."""
+    yield built.state(), built.facts(built.TWO, task_head="")
+    yield (built.state("INTEGRATE", orders={"WO-01": built.stored("WO-01")}),
+           built.facts(git={"WO-01": built.built("WO-01")}, runs=[built.builder("WO-01", 1)]))
+
+
+class Wired(unittest.TestCase):
+    def test_every_moved_stage_is_answered_by_its_rule(self):
+        seen = set()
+        for state, f in [*plan_steps(), *build_steps()]:
+            a = moved(state, f)
+            self.assertNotEqual(a["action"].split()[0], "WAIT")
+            self.assertNotIn("SKILL.md §3.", "\n".join([*a["do"], a["then"]]).replace("§3.10", ""), a)
+            seen.add(a["stage"])
+        self.assertEqual(seen, set(MOVED))
+
+    def test_the_ledger_holds_the_rows_of_both_modules(self):
+        for rules in (tempo_flow.tempo_flow_plan.RULES, tempo_flow.tempo_flow_build.RULES):
+            for number, rule in rules.items():
+                self.assertEqual(tempo_flow.RULES[number], rule)
+        self.assertIn("7.3", tempo_flow.RULES)
+
+    def test_a_key_in_two_ledgers_is_an_error(self):
+        with self.assertRaisesRegex(ValueError, "2.1"):
+            tempo_flow._ledger({"2.1": 1}, {"2.1": 2})
+
+
+ONE_AGENT = {"a1": {"label": "scout-x", "output": "explore/x.md", "prompt": ""}}
+
+
+class Beside(unittest.TestCase):
+    def test_a_plan_stage_waits_whatever_is_owed(self):
+        for state, f in plan_steps():
+            a = moved(state, f, agents=ONE_AGENT)
+            self.assertEqual(a["action"], "WAIT agents", state["stage"])
+            self.assertIn("agent scout-x (a1)", a["do"][0])
+            self.assertIn("in flight", a["why"])
+
+    def test_build_starts_the_other_order_of_the_wave_and_names_the_agents(self):
+        state = built.state(orders={"WO-01": built.stored("WO-01", "ISSUED")},
+                            agents={"a1": built.agent("builder-01", "report-01.md")})
+        f = built.facts(built.TWO, task_head="", git={"WO-01": built.built("WO-01")},
+                        runs=[built.builder("WO-01", 1, end=None)])
+        a = moved(state, f)
+        self.assertEqual(a["action"], "AGENT wave", a)
+        self.assertIn("WO-02", a["do"][0])
+        self.assertIn("agent builder-01 (a1)", text(a))
+
+    def test_build_with_a_builder_for_each_order_waits(self):
+        agents = {"a1": built.agent("builder-01", "report-01.md"), "a2": built.agent("builder-02", "report-02.md")}
+        state = built.state(orders={k: built.stored(k, "ISSUED") for k in ("WO-01", "WO-02")}, agents=agents)
+        f = built.facts(built.TWO, task_head="", git={k: built.built(k) for k in ("WO-01", "WO-02")},
+                        runs=[built.builder(k, n, end=None) for n, k in enumerate(("WO-01", "WO-02"), 1)])
+        a = moved(state, f)
+        self.assertEqual(a["action"], "WAIT agents", a)
+        self.assertEqual(a, moved(state, f))
+
+    def test_integrate_starts_a_dead_run_again_beside_the_reviewers(self):
+        state = built.state("INTEGRATE", orders={"WO-01": built.stored("WO-01")},
+                            judged=[(f"drift:{built.SEVEN['WO-01']}", "none")],
+                            overlap={"head": built.TASK, "files": {}, "took": None},
+                            counters={"review": 1, "review_limit": 3},
+                            agents={"a1": built.agent("reviewer-correctness-r1", "review/correctness-r1.md")})
+        f = built.facts(git={"WO-01": built.built("WO-01", in_task=True)}, runs=[built.builder("WO-01", 1)])
+        a = moved(state, f)
+        self.assertEqual(a["action"], "RUN integrate", a)
+        self.assertIn("agent reviewer-correctness-r1 (a1)", text(a))
+
+
+class Unknown(unittest.TestCase):
+    NEEDS = {**tempo_flow.tempo_flow_plan.NEEDS, **tempo_flow.tempo_flow_build.NEEDS}
+
+    def test_each_needed_fact_of_each_moved_stage_is_unplaced(self):
+        self.assertEqual(set(self.NEEDS), set(MOVED))
+        seen = set()
+        for state, f in [*plan_steps(), *build_steps()]:
+            for name in self.NEEDS[state["stage"]]:
+                a = moved(state, {**f, name: None}, next="do the thing")
+                self.assertEqual(a["action"], "READ unplaced", (state["stage"], name))
+                self.assertIn(name, a["why"])
+                self.assertIn('"do the thing"', a["do"][0])
+                seen.add((state["stage"], name))
+        self.assertEqual(seen, {(s, n) for s, names in self.NEEDS.items() for n in names})
+
+    def test_an_unknown_order_check_counts_as_on(self):
+        state = built.state(lane="L", orders={"WO-01": built.stored("WO-01")}, judged=built.passed("WO-01"))
+        on, off = (built.facts(built.CHAIN, git={"WO-01": built.built("WO-01")},
+                               limits={"max_parallel_builders": 4, "order_check": check})
+                   for check in (None, False))
+        self.assertEqual(moved(state, on)["action"], "RUN order-check-owed")
+        self.assertNotIn(moved(state, off)["action"], ("RUN order-check-owed", "READ unplaced"))
+
+    def test_an_unknown_builder_limit_changes_only_the_text(self):
+        f = built.facts(built.CHAIN, task_head="", limits={"max_parallel_builders": None, "order_check": True})
+        a = moved(built.state(), f)
+        self.assertEqual(a["action"], "AGENT wave")
+        self.assertIn("limits.max_parallel_builders from the config", a["then"])
+
+    def test_an_absent_value_is_never_unplaced(self):
+        for stage in MOVED:
+            if stage in tempo_flow.tempo_flow_build.STAGES:
+                a = moved(built.state(stage), built.facts({}, task_head=""))
+            else:
+                a = moved(planned.task(stage), {**planned.facts(), "held": HELD})
+            self.assertNotEqual(a["action"], "READ unplaced", stage)
+
+
+class AfterStage(unittest.TestCase):
+    """Each step of a Moved stage ends with the file whose rules hold for every step."""
+    LINE = "references/after-stage.md once in this session"
+
+    def answers(self, agents=None):
+        for state, f in [*plan_steps(), *build_steps()]:
+            yield state, tempo_flow.next_action({**state, **({"agents": agents} if agents else {})}, f)
+
+    def test_one_step_of_each_stage_names_it_last(self):
+        named = set()
+        for state, a in self.answers():
+            if a["action"].startswith(("READ", "WAIT agents")):
+                self.assertNotIn(self.LINE, "\n".join(a["do"]), a["action"])
+                continue
+            self.assertIn(self.LINE, a["do"][-1], (state["stage"], a["action"]))
+            named.add(state["stage"])
+        self.assertEqual(named, set(tempo_flow.STAGES))
+
+    def test_a_slice_whose_first_step_is_at_build_is_told_too(self):
+        state, f = next(build_steps())
+        a = tempo_flow.next_action({**state, "parent": "/repo/.tempo/T-000", "task": "T-000-s1"}, f)
+        self.assertIn(self.LINE, a["do"][-1])
+
+    def test_beside_agents_too_but_not_on_a_wait(self):
+        state, f = next(build_steps())
+        running = {"a": {"label": "builder-01", "output": f"{f['dir']}/report-01.md", "prompt": ""}}
+        a = tempo_flow.next_action({**state, "agents": running}, f)
+        self.assertTrue(a["action"].startswith("AGENT"), a)
+        self.assertIn(self.LINE, a["do"][-1])
+        waits = [a for _, a in self.answers(running) if a["action"] == "WAIT agents"]
+        self.assertTrue(waits)
+        for a in waits:
+            self.assertNotIn(self.LINE, "\n".join(a["do"]))
+
+
+class Hostile(unittest.TestCase):
+    BAD = "a'b \"c $(touch PWNED) `touch PWNED` ; touch PWNED\nACTION: x"
+
+    def answers(self):
+        folder = "/re po/$(touch PWNED)/`touch PWNED`/.tempo/T-001"
+        path = self.BAD.replace("\n", " ")
+        for state, f in plan_steps():
+            state = {**state, "title": self.BAD, "next": self.BAD, "task_branch": self.BAD, "brief": self.BAD}
+            if state.get("parent"):
+                state["parent"] = self.BAD
+            f = {**f, "dir": folder, "names": {**f["names"], "repo": path, "task_branch": self.BAD}}
+            if f["card"] and f["card"]["questions"]:
+                f["card"] = {**f["card"], "questions": [f"Q-1: {self.BAD}"]}
+            if f["repro"]:
+                f["repro"] = {**f["repro"], "file": self.BAD, "name": self.BAD, "source": self.BAD, "blob": self.BAD}
+            yield tempo_flow.next_action(state, f)
+        for a in built.Hostile("test_no_command_runs_the_stored_text").answers():
+            yield {"do": a[1], "then": a[2], "why": a[3], "action": a[0]}
+        for state, f in build_steps():
+            state = {**state, "title": self.BAD, "next": self.BAD, "task_branch": self.BAD}
+            yield tempo_flow.next_action(state, {**f, "dir": folder})
+
+    def commands(self, a):
+        """What a session would run: a DO line that is a command, and each command between backticks."""
+        for line in [*a["do"], a["then"]]:
+            found = re.findall(r"`((?:python3|git|uv|cfg) [^`]*)`", line)
+            if found:
+                yield from found
+            elif line.startswith(("python3 ", "git ", "uv ", "cfg ")):
+                yield line
+
+    def test_no_printed_command_runs_stored_text(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            for name in ("python3", "git", "uv", "cfg"):
+                stub = Path(tmp) / name
+                stub.write_text("#!/bin/sh\n")
+                stub.chmod(0o755)
+            env = {**os.environ, "PATH": f"{tmp}{os.pathsep}{os.environ['PATH']}"}
+            ran = 0
+            for a in self.answers():
+                for line in [a["action"], *a["do"], a["then"], a["why"]]:
+                    if "tempo_flow" not in line:
+                        self.assertNotIn("\n", line, a["action"])
+                for command in self.commands(a):
+                    command = re.sub(r"<[\w .|/-]+>", "X", command)
+                    subprocess.run(["sh", "-c", command], cwd=tmp, env=env, capture_output=True, timeout=30)
+                    ran += 1
+                self.assertEqual([p.name for p in Path(tmp).glob("PWNED")], [], a)
+            self.assertGreater(ran, 60)
 
 
 if __name__ == "__main__":

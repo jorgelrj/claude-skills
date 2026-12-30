@@ -39,6 +39,7 @@ Usage: tempo_state.py <command> <task-dir> [args]
                                                   Under a tempo_fleet.py worker, $TEMPO_FLEET is kept as `fleet`:
                                                   the fleet finds the worker's task folder by it)
   set       <dir> [--lane L] [--stage S] [--status S] [--next TEXT] [--mode M] [--title T]
+            [--flow FEATURE|BUG]                 (only at TRIAGE, between these two: the Task Card's Type decides)
             [--task-branch B] [--base-commit H] [--pr URL] [--review-limit N] [--review-extensions N] [--ci-limit N]
             [--autopilot on|off] [--critical on|off [--gate ANSWER]] [--pattern on|off] [--review-hold off]
             [--draft on|off] [--from ID] [--fast on|off]
@@ -238,6 +239,9 @@ Usage: tempo_state.py <command> <task-dir> [args]
   agent     <dir> start ID --label L --output PATH [--prompt FILE]
                                                  (refuses a label or output with an unfilled placeholder)
   agent     <dir> done ID
+  judge     <dir> CODE CHOICE --why TEXT       (record a judgement the engine asked for, in `judgements`. CODE is
+                                                  <name> or <name>:<subject>; tempo_say.py JUDGES holds the names and
+                                                  their choices. Refused on an ended task, with nothing written)
   child     <dir> NAME --folder DIR            (register a child task: a repo of a workspace task, or a slice S-n)
   child     <dir> NAME --drop                  (mark a child dropped from the plan: CHILD-STOPPED (b), orchestrator
                                                 6.6.9. It stays listed as DROPPED; the parent's later steps skip it)
@@ -295,6 +299,7 @@ from tempo_db import shown  # noqa: E402,F401 - for the scripts that may not imp
 import tempo_os  # noqa: E402
 import tempo_procs  # noqa: E402
 import tempo_python  # noqa: E402
+import tempo_say  # noqa: E402
 import tempo_sensitive  # noqa: E402
 import tempo_ticket  # noqa: E402
 from tempo_fence import quoted, section  # noqa: E402,F401
@@ -3108,6 +3113,44 @@ def events(dir):
                 for r in db.all("SELECT value FROM events WHERE task_uid = ? ORDER BY position", (row["uid"],))]
 
 
+def stored_events(dir):
+    """`events` of the task `read_stored` finds: no `git`, and nothing is recorded. [] for no task there."""
+    _require_import()
+    holder, folder, p = _place(dir)
+    if not _there(p):
+        return []
+    with _backend().read() as db:
+        row = _row_at(db, holder, folder)
+        if not row or row["status"] == CLAIMED or not _holds(row, _read_marker(p)):
+            return []
+        return [_loads(r["value"])
+                for r in db.all("SELECT value FROM events WHERE task_uid = ? ORDER BY position", (row["uid"],))]
+
+
+def is_machine_store(folder):
+    """Whether the store in `folder` is this machine's: at the default place or at the one the machine file names,
+    whatever TEMPO_CACHE says. It looks at names alone and opens no store."""
+    named = tempo_db._read_machine_file().get("state_db")
+    mine = [tempo_db._default_location()]
+    if isinstance(named, dict) and named.get("location"):
+        mine.append(Path(named["location"]).expanduser())
+    return any(tempo_db._same(Path(folder) / "tempo.db", own) or tempo_db._same(folder, own.parent) for own in mine)
+
+
+def stored_tasks():
+    """[(folder, events)] of every task in the store that has events, one whose folder is gone too. It reads through a
+    read-only connection, so no schema is brought up to date and no row is written."""
+    store = _backend()
+    store._refuse_affected()
+    with tempo_db._judged(store._path), store._open_file() as con:
+        tasks = con.execute("SELECT t.uid, c.path, t.folder FROM tasks t JOIN checkouts c ON c.uid = t.checkout_uid "
+                            "ORDER BY t.uid").fetchall()
+        found = {}
+        for uid, value in con.execute("SELECT task_uid, value FROM events ORDER BY task_uid, position"):
+            found.setdefault(uid, []).append(_loads(value))
+    return [(Path(path) / folder, found[uid]) for uid, path, folder in tasks if uid in found]
+
+
 def add_event(dir, /, **fields):
     _require_import()
     _, row = _locate(dir)
@@ -5141,6 +5184,9 @@ def _edit(a, d, st, slow, out):
             st.setdefault("gates", []).append({"at": now(), "stage": st["stage"], "gate": f"critical {a.critical}", "answer": a.gate})
         if st["status"] in ENDED and a.stage and a.stage != "DONE" and a.status is None:  # a set on an ended task tears it down
             sys.exit(f"tempo_state: the task is {st['status']}; reopen it with --status RUNNING --stage {a.stage}")
+        if a.flow and (past or st.get("flow") not in ("FEATURE", "BUG")):
+            sys.exit(f"tempo_state: --flow is taken only at TRIAGE, of a FEATURE or a BUG task: this one is "
+                     f"{st.get('flow')} at {st['stage']}")
         miss = a.stage and _sync_miss(d, st, a.stage, a.mode or st.get("mode", "FULL"), slow)
         if miss:
             sys.exit(miss)
@@ -5173,7 +5219,7 @@ def _edit(a, d, st, slow, out):
                 st["counters"]["ci_base"] = st["counters"]["ci"]
             for e in st["prs"]:
                 e.pop("quiet", None)  # what the last watch saw is of the old change
-        for k in ("lane", "stage", "status", "next", "mode", "title", "pr"):
+        for k in ("flow", "lane", "stage", "status", "next", "mode", "title", "pr"):
             v = getattr(a, k)
             if v is not None:
                 st[k] = v
@@ -5528,6 +5574,20 @@ def _edit(a, d, st, slow, out):
                 st["agents"].pop(aid, None)
                 out.agents.append({"id": aid})
         remember_agents(st, [w.rpartition("=")[2] for w in a.id])
+    elif a.cmd == "judge":
+        name, colon, subject = a.code.partition(":")
+        choices = tempo_say.JUDGES.get(name)
+        allowed = (f"the choices of {name}: {', '.join(choices)}" if choices else
+                   "the codes and their choices: "
+                   + "; ".join(f"{k}: {', '.join(v)}" for k, v in tempo_say.JUDGES.items()))
+        refused = (f"no judgement '{name}'" if not choices else
+                   f"'{a.code}' is not <name> or <name>:<subject>" if colon and not re.fullmatch(r"[\w@.-]+", subject) else
+                   f"'{a.choice}' is no choice of it" if a.choice not in choices else
+                   "judge needs --why with the reason" if not (a.why or "").strip() else
+                   f"the task is {st['status']}" if st["status"] in ENDED or st["stage"] == "DONE" else None)
+        if refused:
+            sys.exit(f"tempo_state: {refused}; {allowed}")
+        st.setdefault("judgements", {})[a.code] = {"choice": a.choice, "why": a.why, "at": now()}
     elif a.cmd == "child":
         if a.drop:
             # a blocks-start dependent of a stopped child may never have been registered: list it as dropped
@@ -5757,6 +5817,7 @@ def _run(argv, importing):
     i.add_argument("--ci-limit", type=int, default=0, help="limits.ci_rounds: CI-WAIT fix rounds (0: the PR is not watched)")
     s_ = sp.add_parser("set"); s_.add_argument("dir")
     s_.add_argument("--lane", choices=["S", "M", "L", "TBD"]); s_.add_argument("--stage", choices=STAGES)
+    s_.add_argument("--flow", choices=["FEATURE", "BUG"], help="only at TRIAGE, when the Task Card's Type differs")
     s_.add_argument("--status", choices=STATUSES); s_.add_argument("--next"); s_.add_argument("--mode", choices=["FULL", "PLAN-ONLY"])
     s_.add_argument("--title"); s_.add_argument("--task-branch"); s_.add_argument("--base-commit"); s_.add_argument("--pr")
     s_.add_argument("--base-branch"); s_.add_argument("--pr-base"); s_.add_argument("--below", action="append", help="the SET: line of tempo_base.py below, as it is")
@@ -5809,6 +5870,7 @@ def _run(argv, importing):
     nt.add_argument("--channel", required=True); nt.add_argument("--result", required=True)
     ag = sp.add_parser("agent"); ag.add_argument("dir"); ag.add_argument("action", choices=["start", "done"]); ag.add_argument("id", nargs="+", help="agent ids; for start also <label>=<id>, for a prompt tempo_prompt.py wrote")
     ag.add_argument("--label"); ag.add_argument("--output"); ag.add_argument("--prompt")
+    jg = sp.add_parser("judge"); jg.add_argument("dir"); jg.add_argument("code"); jg.add_argument("choice"); jg.add_argument("--why")
     ch = sp.add_parser("child"); ch.add_argument("dir"); ch.add_argument("repo"); ch.add_argument("--folder")
     ch.add_argument("--drop", action="store_true", help="mark the child dropped from the plan")
     tr = sp.add_parser("tracker"); tr.add_argument("dir")

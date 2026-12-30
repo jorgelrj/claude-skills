@@ -1,17 +1,20 @@
 """TEMPO flow: what a task does next, decided from its stored state (docs/tempo-engine-design.md, section 4).
 
-It does no input or output and imports no TEMPO module, so each rule is tested with a made-up state. tempo_next.py
-gathers the facts and prints the answer.
+It does no input or output and imports only tempo_say and the two modules of stage rules, which do none either, so
+each rule is tested with a made-up state. tempo_next.py gathers the facts and prints the answer. A stage in their
+STAGES is answered by its rule; any other one is read from the sections it names.
 
 next_action(state, facts) -> {"task", "dir", "stage", "action", "do": [str], "then", "why"}. `state` is the stored
 state, None for a claimed folder; a key it lacks reads as unknown. `facts`: `dir` (absolute posix path), `label` (the
 folder's name), `claimed`, `scripts` and `skill` (absolute posix paths), `held` ({section: file under references/}),
-`ready` (ids of the follow-ups whose PRs have all merged).
+`ready` (ids of the follow-ups whose PRs have all merged); a stage rule also reads the facts of tempo_facts.gather.
 """
-import os
 import shlex
 from pathlib import PurePath
-from typing import NamedTuple
+
+import tempo_flow_build
+import tempo_flow_plan
+from tempo_say import Rule, flat, in_task, one, rules, state_cmd
 
 ENDED = {"DONE", "FAILED", "ABORTED", "DROPPED"}
 
@@ -22,23 +25,32 @@ SECTIONS = {
     "BUILD": ["3.8"], "INTEGRATE": ["3.9"], "REVIEW": ["3.10"], "QA": ["3.11"], "SHIP": ["3.12"],
     "CI-WAIT": ["3.12.1"], "REPOS": ["6.6"], "JOINT-QA": ["6.7"],
 }
+# The sections that left SKILL.md: a file under references/ holds what is left of each, so no answer names them in it.
+REMOVED = {"3.1", "3.1.1", "3.2", "3.3", "3.4", "3.5", "3.6", "3.6.1", "3.7", "3.8", "3.9", "3.13", "3.14", "9"}
+# Stages whose answer also names a file the sections of their stage cite.
+FILES = {**{stage: ("build.md", "integrate.md") for stage in ("REVIEW", "QA", "SHIP", "CI-WAIT")},
+         "PLANNED": ("plan-only.md",), "SLICES": ("split-tasks.md",)}
 # Report-only flows run under their own sections, whatever the stage name (/tempo:qa, /tempo:investigate).
 FLOW_SECTIONS = {"QA": ["12"], "INV": ["13"]}
 
 
-class Rule(NamedTuple):
-    kind: str  # CHECK, REFUSE, PRINT, JUDGE, AGENT or DROP (design section 5)
-    where: str  # what holds the rule now
-    words: str  # the rule in short
+def _ledger(*ledgers):
+    """The ledgers as one; ValueError on a number that two of them hold."""
+    out = {}
+    for ledger in ledgers:
+        twice = sorted(out.keys() & ledger.keys())
+        if twice:
+            raise ValueError(f"a rule is in two ledgers: {', '.join(twice)}")
+        out.update(ledger)
+    return out
 
 
-def _rules(kind, where, words):
-    return {number: Rule(kind, where, text) for number, text in words}
-
+STAGES = _ledger(tempo_flow_plan.STAGES, tempo_flow_build.STAGES)
+BESIDE = _ledger(tempo_flow_plan.BESIDE, tempo_flow_build.BESIDE)
 
 # The ledger of the rules that left SKILL.md: a cited number that is found here is still a rule.
-RULES = {
-    **_rules("AGENT", "references/start.md", (
+RULES = _ledger(tempo_flow_plan.RULES, tempo_flow_build.RULES,
+    rules("AGENT", "references/start.md", (
         ("1.6.2", "pick a slug for the task"),
         ("1.6.3", "pick the change's Conventional Commits type"),
         ("1.7", "take the branch names from `names`, never invent one"),
@@ -63,17 +75,16 @@ RULES = {
         ("1.10.2.2", "with a ledger, the `pr` move follows the cards"),
         ("1.10.3", "show what the sync printed"),
     )),
-    **_rules("PRINT", "tempo_flow.agent_lines", (
+    rules("PRINT", "tempo_flow.agent_lines", (
         ("7", "after a restart, set the agents in flight going again"),
         ("7.1", "read the agents of the task and of every child that has not ended"),
         ("7.2", "message each agent by its id"),
         ("7.3", "start an agent that cannot be reached from its prompt file"),
         ("7.4", "restart without asking, and say which agents were restarted"),
     )),
-    **_rules("PRINT", "hooks/reorient.py", (
+    rules("PRINT", "hooks/reorient.py", (
         ("7.5", "after a compaction, read the sections and the state again"),
-    )),
-}
+    )))
 
 
 def sections(s):
@@ -90,8 +101,11 @@ def sections(s):
 
 
 def references(s, secs, held):
-    """The files under references/ this task goes on with: its sections' own, and those its state calls for."""
-    out = [held.get(x, "") for x in secs]
+    """The files under references/ this task goes on with: what every stage is followed by, its sections' own, those
+    its stage cites, and those its state calls for."""
+    out = ["after-stage.md", *(held.get(x, "") for x in secs)]
+    if s.get("flow") not in FLOW_SECTIONS:
+        out += FILES.get(s.get("stage"), ())
     if s.get("stage") == "CI-WAIT" and not (s.get("next") or "").startswith("CI-WAIT: watch"):
         out.append("ci-rounds.md")
     if s.get("fast"):
@@ -105,32 +119,10 @@ def references(s, secs, held):
     return [x for x in dict.fromkeys(out) if x]
 
 
-def one(value):
-    """Stored text on one line, so that none of it can pass for a line of the answer."""
-    return " ".join(str(value).split())
-
-
-def _flat(value):
-    return " ".join(value.splitlines())
-
-
-def _state_cmd(facts, *words):
-    return " ".join(["python3", shlex.quote(f"{facts['scripts']}/tempo_state.py"), *words])
-
-
-def _in_task(path, dir):
-    """A stored path as an absolute one: it is relative to the task folder, or, from `.tempo/` on, to the checkout."""
-    path = one(path)
-    if os.path.isabs(path):
-        return PurePath(path).as_posix()
-    checkout, found, _ = dir.rpartition("/.tempo/")
-    path = PurePath(path).as_posix()
-    return f"{checkout}/{path}" if found and path.startswith(".tempo/") else f"{dir}/{path}"
-
-
 def _reading(state, facts, secs):
-    """`<SKILL.md> §a, §2 and §4[, <file>]`: what to read for the sections `secs`."""
-    named = ", ".join([*(f"§{x}" for x in secs), "§2"]) + " and §4"
+    """`<SKILL.md> §a and §4[, <file>]`: what to read for the sections `secs`."""
+    named = [f"§{x}" for x in secs if x not in REMOVED]
+    named = f"{', '.join(named)} and §4" if named else "§4"
     files = "".join(f", {facts['skill']}/references/{x}" for x in references(state, secs, facts["held"]))
     return f"{facts['skill']}/SKILL.md {named}{files}"
 
@@ -141,21 +133,21 @@ def agent_lines(state, dir, scripts):
     for aid, rec in (state.get("agents") or {}).items():
         label = one(rec.get("label") or aid)
         head = f"agent {label} ({one(aid)})"
-        output = _in_task(rec["output"], dir) if rec.get("output") else None
+        output = in_task(rec["output"], dir) if rec.get("output") else None
         head += f", output {output}" if output else ", no output file stored"
         if label.startswith("verifier"):
             out.append(f"{head}: follow step 6.2.2 of commands/resume.md")
             continue
-        start = _state_cmd({"scripts": scripts}, "agent", shlex.quote(dir), "start")
+        start = state_cmd({"scripts": scripts}, "agent", shlex.quote(dir), "start")
         prompt = one(rec.get("prompt") or "")
         if not prompt:
             new = "start a new agent with a prompt written for it (none is stored)"
         elif PurePath(prompt).name != f"{label}.md" and PurePath(prompt).name.startswith(f"{label}-"):
-            new = (f"start a new agent with {dir}/prompts/{label}.md and then {_in_task(prompt, dir)}, plus the line "
+            new = (f"start a new agent with {dir}/prompts/{label}.md and then {in_task(prompt, dir)}, plus the line "
                    "\"An earlier agent began this. Read `git log <start>..HEAD` and `git status` in your worktree and "
                    "go on from what is there.\"")
         else:
-            new = f"start a new agent with its prompt file {_in_task(prompt, dir)}"
+            new = f"start a new agent with its prompt file {in_task(prompt, dir)}"
         write = f" Write {output}." if output else ""
         out.append(f"{head}: in the session that started it, also after a compaction, wait for its reply. After a "
                    "session restart send it \"The session restarted. Continue from where you stopped and finish with "
@@ -178,7 +170,7 @@ def _child_line(state, facts):
 
 def _claimed(facts):
     quoted = shlex.quote(facts["dir"])
-    init = _state_cmd(facts, "init", quoted, "--task", shlex.quote(facts["label"]),
+    init = state_cmd(facts, "init", quoted, "--task", shlex.quote(facts["label"]),
                       '--flow <FEATURE|BUG> --mode <FULL|PLAN-ONLY> --title \'<request, one line>\' '
                       "--base-branch <base branch> --base-commit <the HEAD line of the base sync> "
                       "--task-branch <task branch> --review-limit <limits.review_rounds> "
@@ -207,7 +199,7 @@ def _followups(state, facts, ready):
           for f in state.get("followups") or [] if f.get("id") in ready]
     do.append(f"read {file('3.12.3')} (3.12.3) and {file('3.10.7')} (3.10.7): do each as 3.12.3 step 4 says, after "
               "3.10.7 step 0")
-    then = f"{_state_cmd(facts, 'followup', quoted, 'done')} <F-n>"
+    then = f"{state_cmd(facts, 'followup', quoted, 'done')} <F-n>"
     return "READ followup", do, then, "the task is DONE and a follow-up it owes is ready"
 
 
@@ -237,7 +229,7 @@ def _paused(state, facts):
 def _waiting(state, facts):
     dir, skill = facts["dir"], facts["skill"]
     quoted = shlex.quote(dir)
-    clear = _state_cmd(facts, "wait", quoted, "--clear")
+    clear = state_cmd(facts, "wait", quoted, "--clear")
     name = one(state.get("waiting") or "")
     agents = agent_lines(state, dir, facts["scripts"])
     if state.get("stage") == "CI-WAIT" and name == "pr.md":
@@ -245,8 +237,8 @@ def _waiting(state, facts):
               *agents]
         return ("RUN wait-clear", do, "watch the PR (SKILL.md §3.12.1, step 1)",
                 "stage CI-WAIT waits on pr.md, left by an older TEMPO: no question is open")
-    file = _in_task(name, dir) if name else None
-    do = [_state_cmd(facts, "wait", quoted),
+    file = in_task(name, dir) if name else None
+    do = [state_cmd(facts, "wait", quoted),
           f"send the question of {file} as SKILL.md §4.2 says" if file else "send the question as SKILL.md §4.2 says"]
     if state.get("explain"):
         where = facts["held"].get("3.6.1")
@@ -267,18 +259,43 @@ def _waiting(state, facts):
     return "ASK waiting", [*do, *agents], f"{record}, then {clear}", why
 
 
+def _in_flight(state, facts, stage, agents):
+    """A moved stage with agents in flight: what its rule allows beside them, else wait."""
+    workspace = state.get("flow") == "WORKSPACE"  # its stage rules only name its file
+    beside = BESIDE[stage](state, facts) if stage in BESIDE and not workspace else None
+    children = _child_line(state, facts)
+    if beside:
+        action, do, then, why = beside
+        return action, [*do, *agents, *children], then, why
+    do = [*agents, *children]
+    if workspace:
+        do += STAGES[stage](state, facts)[1]
+    log = state_cmd(facts, "log", shlex.quote(facts["dir"]), "<STAGE> <artifact> <PASS|FAIL|BLOCKED>")
+    then = f"record each reply ({log}, `wo` or `agent done`), then ask again"
+    return "WAIT agents", do, then, f"{len(state['agents'])} agent(s) in flight, and no step goes on beside them"
+
+
 def _running(state, facts, stage):
     dir = facts["dir"]
+    agents = agent_lines(state, dir, facts["scripts"])
+    if stage in STAGES and state.get("flow") not in FLOW_SECTIONS:
+        answer = _in_flight(state, facts, stage, agents) if agents else STAGES[stage](state, facts)
+        action, do, then, why = answer
+        if action.startswith(("READ", "WAIT agents")):
+            return answer
+        rules_of_every_step = (f"read {facts['skill']}/references/after-stage.md once in this session: its rules hold "
+                               "for every step")
+        return action, [*do, rules_of_every_step], then, why
     reading = _reading(state, facts, sections(state))
     step = one(state.get("next") or "")
     stored = f"the stored Next action: \"{step}\""
     rule = f"the engine has no rule for stage {stage} yet"
-    log = _state_cmd(facts, "log", shlex.quote(dir), "<STAGE> <artifact> <PASS|FAIL|BLOCKED>")
-    agents = agent_lines(state, dir, facts["scripts"])
+    log = state_cmd(facts, "log", shlex.quote(dir), "<STAGE> <artifact> <PASS|FAIL|BLOCKED>")
+    fast = tempo_flow_plan.fast_steps(state, facts) if stage in ("REVIEW", "QA") else []
     if agents:
         beside = f"read {reading}: a step they allow beside a running agent goes on now; " + \
                  (stored if step else "no Next action is stored")
-        do = [*agents, beside, *_child_line(state, facts)]
+        do = [*agents, beside, *fast, *_child_line(state, facts)]
         then = f"record each reply as the section says ({log}, `wo` or `agent done`)"
         return "WAIT agents", do, then, f"{len(state['agents'])} agent(s) in flight; {rule}"
     if step:
@@ -289,7 +306,7 @@ def _running(state, facts, stage):
               f"{newest}. Go on to what the section names for that result, and do not run that stage again")
     else:
         go = "no Next action and no log entry are stored: start the stage from its section"
-    do = [f"read {reading}, then {go}", *_child_line(state, facts)]
+    do = [f"read {reading}, then {go}", *fast, *_child_line(state, facts)]
     return "READ section", do, f"as the section says ({log} --to <next stage> --next \"<step>\")", rule
 
 
@@ -311,5 +328,5 @@ def next_action(state, facts):
         else:
             kind = _running(state, facts, stage)
     action, do, then, why = kind
-    return {"task": _flat(task), "dir": _flat(facts["dir"]), "stage": stage, "action": action,
-            "do": [_flat(x) for x in do], "then": _flat(then), "why": _flat(why)}
+    return {"task": flat(task), "dir": flat(facts["dir"]), "stage": stage, "action": action,
+            "do": [flat(x) for x in do], "then": flat(then), "why": flat(why)}

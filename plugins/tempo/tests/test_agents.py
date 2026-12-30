@@ -9,6 +9,9 @@ import unittest
 from pathlib import Path
 
 import _skill
+import test_flow_build
+import test_flow_plan
+import tempo_flow  # test_flow_build put the scripts on the path
 
 PLUGIN = Path(__file__).resolve().parents[1]
 AGENTS = PLUGIN / "agents"
@@ -127,15 +130,23 @@ class PlanStep(unittest.TestCase):
 
     def test_lane_m_calls_triage_and_one_architect_before_the_first_builder(self):
         skill = _skill.orchestrator()
-        part = lambda a, b: skill.split(a)[1].split(b)[0]
-        explore, spec, handoff = (part("### 3.2 EXPLORE", "### 3.3 "), part("### 3.6 SPEC", "### 3.6.1 "),
-                                  part("### 3.7 HANDOFF", "### 3.8 "))
-        self.assertIn("- Call `triage` with", part("### 3.1 TRIAGE", "### 3.2 "))
-        self.assertIn("- M lane: call no scout.", explore)
-        self.assertIn("Call `architect` once, in mode SPEC+HANDOFF", spec)
-        self.assertIn("with no HANDOFF call after it", spec)
-        self.assertIn("M lane only IF spec §8 STATE MODEL is not NIL", spec)
-        self.assertIn("For a feature in M or L, the plan call has written the orders", handoff)
+        self.assertIn("- Inputs. Call `triage` with", skill.split("### 3.1 TRIAGE")[1].split("### 3.2 ")[0])
+        for number, step in (("3.1 Call", "triage_agent"), ("3.2 M lane", "scouts"), ("3.6 One plan", "architect_plan"),
+                             ("3.6 Pre-check", "precheck"), ("3.7 Written", "handoff_done")):
+            rule = tempo_flow.RULES[number]
+            self.assertEqual((rule.kind, rule.where), ("CHECK", f"tempo_flow_plan.{step}"), number)
+        ask = test_flow_plan.ask
+        task, facts = test_flow_plan.task, test_flow_plan.facts
+        self.assertEqual(ask(task("TRIAGE", lane="M"), facts())[0], "AGENT triage")
+        found = task("EXPLORE", lane="M", judgements=test_flow_plan.judged(search="found", external="no"))
+        self.assertEqual(ask(found, facts("context.md"))[0], "RUN explore-done")  # lane M: no scout
+        plan_call = ask(task("SPEC", lane="M"), facts("task.md", "context.md"))
+        self.assertEqual(plan_call[0], "AGENT architect")
+        self.assertIn("--mode SPEC+HANDOFF", "\n".join(plan_call[1]))
+        # a lane M feature whose plan call wrote the orders gets no call of its own at HANDOFF, and no pre-check
+        # without a state model
+        plan_at = test_flow_plan.Plan("test_the_plan_call")
+        self.assertNotIn(ask(*plan_at.checked("M"))[0], ("AGENT architect", "AGENT precheck"))
         self.assertRegex((AGENTS / "architect.md").read_text(encoding="utf-8"), r"(?m)^## Mode SPEC\+HANDOFF ")
 
     def test_an_older_plan_has_a_way_on(self):
@@ -147,44 +158,84 @@ class PlanStep(unittest.TestCase):
 
 
 class Overlap(unittest.TestCase):
-    """The rules for review and QA beside a running integrate (orchestrator 3.9.1)."""
+    """The rules for review and QA beside a running integrate (orchestrator 3.9.1): the steps of tempo_next.py, and
+    what references/integrate.md still says."""
 
     def setUp(self):
         root = Path(__file__).resolve().parents[1]
-        self.skill = _skill.orchestrator()
-        self.rules = self.skill.split("#### 3.9.1 ")[1].split("### 3.10 ")[0]
+        self.rules = _skill.orchestrator().split("#### 3.9.1 ")[1].split("## The limits of the fast lane")[0]
         self.reviewer = (root / "agents" / "reviewer.md").read_text(encoding="utf-8")
+        f = test_flow_build
+        self.at = f.Integrate("test_a_dead_run_is_started_again")
+        self.at.setUp()
+        self.head = {"head": f.TASK, "files": {}, "took": None}
 
-    def step(self, start):
-        return next(x for x in self.rules.splitlines() if x.startswith(start))
+    def rule(self, start):
+        return next(x for x in self.rules.splitlines() if x.lstrip("- ").startswith(start))
+
+    def step(self, **over):
+        a = test_flow_build.integrate(self.at.s, over.pop("facts", None) or self.at.facts(**over))
+        return a[0], "\n".join([*a[1], a[2]])
+
+    def rows(self, **numbers):
+        for number, step in numbers.items():
+            number = number.replace("n", "").replace("_", ".")
+            self.assertEqual(tempo_flow.RULES[number].where, f"tempo_flow_build.{step}", number)
 
     def test_another_head_stops_the_old_agents_and_logs_the_pass(self):
-        six = self.step("6. ")
-        self.assertLess(six.index("stop what runs on H"), six.index("overlap <dir> --head <that head>"))
-        self.assertIn("log the PASS", six)
+        self.assertEqual(tempo_flow.RULES["3.9.1.6 Another head"].where, "tempo_flow_build.overlap_moved")
+        self.at.s["overlap"] = {**self.head, "head": "d" * 40, "took": "new"}
+        action, said = self.step(facts=self.at.merged(integration=self.at.result(), integrate_run=self.at.run_("ended")))
+        self.assertEqual(action, "RUN overlap")
+        self.assertIn("stop what runs on ddddddd", said)
+        self.assertIn(f"overlap {test_flow_build.DIR} --head {test_flow_build.TASK}", said)
+        self.at.s["overlap"] = {**self.head, "took": "new"}
+        action, said = self.step(facts=self.at.merged(integration=self.at.result(), integrate_run=self.at.run_("ended")))
+        self.assertEqual(action, "RUN integrate-pass")
+        self.assertIn("log ", said)
 
     def test_a_red_integrate_stops_runs_and_says_what_comes_next(self):
-        seven = self.step("7. ")
-        for words in ("<run> stop <ID>", "agent <dir> done <agent id>", "teardown --worktree", "--next"):
-            self.assertIn(words, seven)
+        self.rows(n3_9_1_7="integrate_fail")
+        self.at.s["overlap"] = {**self.head, "took": "new"}
+        self.at.s["agents"] = {"ag1": test_flow_build.agent("reviewer-spec", "review/spec-r1.md")}
+        action, said = self.step(facts=self.at.merged(integration=self.at.result("FAIL"),
+                                                      integrate_run=self.at.run_("ended")))
+        self.assertEqual(action, "RUN integrate-fail")
+        for words in ("tempo_run.py --task", "stop <ID>", f"agent {test_flow_build.DIR} done ag1", "teardown --worktree", "--next"):
+            self.assertIn(words, said)
 
     def test_a_resume_waits_on_the_run_it_may_still_have(self):
-        resume = self.step("A resume with")
-        for words in ("<run> --task <dir> status", "never start a second integrate", "-qa"):
-            self.assertIn(words, resume)
+        self.assertEqual(tempo_flow.RULES["3.9.1 Resume"].where, "tempo_flow_build.start_integrate")
+        self.at.s["overlap"] = {**self.head, "took": "new"}
+        action, said = self.step(integrate_run=self.at.run_("running"))  # never a second integrate beside it
+        self.assertEqual(action, "RUN integrate-wait")
+        self.assertIn("wait r7", said)
+        action, said = self.step(integrate_run=self.at.run_("dead"))
+        self.assertEqual(action, "RUN integrate")
+        self.assertIn("record the ID it printed", said)
+        self.assertIn("-qa", self.rule("3.9.1.4"))
         self.assertNotIn("dies with its session", self.rules)
-        self.assertIn("run <ID>", self.step("3. "))
 
     def test_the_script_rule_names_the_second_call(self):
-        self.assertIn("An integrate a REVIEW follows takes two calls (3.9.1)", self.skill)
-        self.assertIn("INTEGRATE: AGENT", self.step("3. "))
+        self.rows(n3_9_1_1="start_integrate")
+        self.at.drifted()
+        action, said = self.step()
+        self.assertEqual(action, "RUN merge")
+        self.assertIn("--merge-only", said)
+        self.at.s["overlap"] = self.head
+        action, said = self.step(integrate_run=self.at.run_("ended", 3))
+        self.assertEqual(action, "AGENT review-beside")
+        self.assertIn("the rest of the integrate", said)
+        self.assertNotIn("--merge-only", said)
 
     def test_a_reviewer_is_told_the_integrate_shares_its_tree(self):
-        self.assertIn('integrate=RUNNING on <H>', self.step("3. "))
+        self.at.s["overlap"] = self.head
+        action, said = self.step(integrate_run=self.at.run_("ended", 3))
+        self.assertIn(f"integrate=RUNNING on {test_flow_build.TASK[:7]}", said)
         self.assertIn("integrate=RUNNING", self.reviewer)
 
     def test_the_stop_of_a_void_qa_does_not_wait_for_the_integrate(self):
-        self.assertIn("Stop a void QA", self.step("5. "))
+        self.assertIn("Stop a void QA", self.rule("3.9.1.5"))
 
 
 class QaStart(unittest.TestCase):
@@ -275,14 +326,11 @@ class ReproTestLocalIds(unittest.TestCase):
     def test_the_orchestrator_checks_the_test_and_each_order(self):
         skill = _skill.orchestrator()
         repro = skill.split("### 3.4 REPRODUCE")[1].split("### 3.5 ")[0]
-        self.assertLess(repro.index("- Local ids in the test."), repro.index("- Repro guard."))
-        scope = next(x for x in skill.splitlines() if x.startswith("6. Scope check, for every order"))
+        self.assertLess(repro.index("- Local ids rename."), repro.index("- Repro guard."))
+        scope = next(x for x in skill.splitlines() if x.startswith("3.8.6 Judging."))
         self.assertIn("names this task's `T-NNN` id", scope)
-
-
-if __name__ == "__main__":
-    unittest.main()
-
+        for number, step in (("3.4 Local ids", "tempo_flow_plan.local_ids"), ("3.8.6", "tempo_flow_build.scope")):
+            self.assertEqual(tempo_flow.RULES[number].where, step, number)
 
 class RunInTest(unittest.TestCase):
     def test_every_agent_that_runs_code_passes_in(self):
@@ -423,7 +471,7 @@ class ReviewDisciplineTest(unittest.TestCase):
         self.assertIn("1.0.2 S lane or bug flow, costly ambiguity.", arch)
         self.assertIn("S lane or bug flow with a COSTLY question (1.0.2)", arch)
         orch = _skill.orchestrator()
-        self.assertIn("- S lane or bug flow, costly ambiguity.", orch)
+        self.assertIn("- COSTLY. S lane or bug flow, costly ambiguity.", orch)
         self.assertIn("(S lane and bug flow, which have no SPEC: at HANDOFF 3.7;", orch)
         self.assertIn("S lane and bug flow: HANDOFF 1.0.2", self.read("skills/triage-rubric/SKILL.md"))
 

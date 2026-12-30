@@ -76,7 +76,10 @@ class Reorient(unittest.TestCase):
         self.assertIn("- T-001 (", text)
         self.assertIn("stage REVIEW", text)
         self.assertIn("§3.10", text)
-        self.assertIn("§2 and §4", text)
+        self.assertIn("§3.10 and §4", text)
+        self.assertNotRegex(text, r"§2\b")
+        for name in ("after-stage.md", "build.md", "integrate.md"):
+            self.assertIn(f"skills/orchestrator/references/{name}", text)
         self.assertIn(f"tempo_state.py show {d.as_posix()}", text)
         self.assertNotIn("state.md", text)
         self.assertIn("Next action: REVIEW round 2", text)
@@ -113,11 +116,13 @@ class Reorient(unittest.TestCase):
         self.task("INV-AV-2", "INVESTIGATE", flow="INV")
         self.task("T-003", "QA", flow="FEATURE")
         lines = {l.split(" ")[1]: l for l in self.context(self.run_hook()).splitlines() if l.startswith("- ")}
-        self.assertIn("§12 and §2", lines["QA-AV-1"])
+        self.assertIn("§12 and §4", lines["QA-AV-1"])
         self.assertNotIn("§3.11", lines["QA-AV-1"])
-        self.assertIn("§13 and §2", lines["INV-AV-2"])
+        self.assertIn("§13 and §4", lines["INV-AV-2"])
         self.assertNotIn("§3.3", lines["INV-AV-2"])
-        self.assertIn("§3.11 and §2", lines["T-003"])
+        self.assertIn("§3.11 and §4", lines["T-003"])
+        for line in lines.values():
+            self.assertIn("references/after-stage.md", line)
 
     def test_ended_tasks_get_no_note(self):
         self.task("T-001", "DONE", "DONE")
@@ -130,11 +135,24 @@ class Reorient(unittest.TestCase):
         self.assertEqual(self.run_hook(), "")
 
     def test_waiting_task_names_its_question(self):
-        self.task("T-001", "SPEC", "WAITING-ON-JORGE", waiting="esc-1.md", explain=True, autopilot=True)
+        self.task("T-001", "REVIEW", "WAITING-ON-JORGE", waiting="esc-1.md", autopilot=True)
         text = self.context(self.run_hook())
-        self.assertIn("§3.6, §3.7, §3.6.1, §4.5", text)
+        self.assertIn("§3.10, §4.5 and §4", text)
+        self.assertIn("ask again only as §4.2 says", text)
         self.assertIn("waits on Jorge", text)
         self.assertIn("esc-1.md", text)
+
+    def test_a_stage_the_next_script_has_a_rule_for_names_no_section(self):
+        self.task("T-001", "SPEC", "WAITING-ON-JORGE", waiting="esc-1.md", explain=True, autopilot=True)
+        self.task("T-002", "BUILD")
+        lines = [x for x in self.context(self.run_hook()).splitlines() if x.startswith("- ")]
+        self.assertEqual(len(lines), 2)
+        for line in lines:
+            self.assertNotIn("§", line)
+            self.assertIn("tempo_next.py", line)
+            self.assertIn("references/after-stage.md", line)
+        self.assertIn("waits on Jorge", lines[0])
+        self.assertIn("esc-1.md", lines[0])
 
     def test_a_fast_task_is_sent_to_the_fast_lane_file(self):
         self.task("T-001", "BUILD", fast=True)
@@ -164,13 +182,15 @@ class Reorient(unittest.TestCase):
         self.task("W-1", "REPOS", root=self.tmp)
         lines = {l.split(" ")[1]: l for l in self.context(self.run_hook()).splitlines() if l.startswith("- ")}
         found = {t: re.findall(r"/references/([\w-]+\.md)", l) for t, l in lines.items()}
-        self.assertEqual(found, {"QA-AV-1": ["standalone-qa.md"], "T-002": [], "T-003": ["ci-rounds.md"], "T-004": ["stacked.md"],
-                                 "W-1": ["workspaces.md"]})
+        ci = ["build.md", "integrate.md"]
+        self.assertEqual(found, {t: ["after-stage.md", *more] for t, more in {
+            "QA-AV-1": ["standalone-qa.md"], "T-002": ci, "T-003": [*ci, "ci-rounds.md"], "T-004": ["stacked.md"],
+            "W-1": ["workspaces.md"]}.items()})
 
     def test_only_on_compact(self):
         self.task("T-001", "BUILD")
         self.assertEqual(self.run_hook(source="startup"), "")
-        self.assertIn("§3.8", self.context(self.run_hook(source="compact")))
+        self.assertIn("stage BUILD", self.context(self.run_hook(source="compact")))
 
     def test_session_registry_wins_over_the_checkout(self):
         owner = tempo_procs.find_owner()

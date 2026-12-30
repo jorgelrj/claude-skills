@@ -19,6 +19,7 @@ import state_seed  # noqa: E402
 import tempo_state  # noqa: E402
 import tempo_audit  # noqa: E402
 import tempo_criteria  # noqa: E402
+import tempo_flow  # noqa: E402
 import tempo_lane  # noqa: E402
 
 PLUGIN = Path(__file__).resolve().parents[1]
@@ -45,8 +46,20 @@ class Routes(unittest.TestCase):
         self.assertRegex(rows["Feature"][3], r"`qa`.*screen")
         agents = {p.stem for p in (PLUGIN / "agents").glob("*.md")}
         named = set(re.findall(r"`(\w+)`", text.split("### 3.1.1 ")[1])) & agents
-        self.assertEqual(named, {"triage", "architect", "reproducer", "builder", "reviewer", "qa"})
+        self.assertEqual(named, {"architect", "reproducer", "builder", "reviewer", "qa"})
         self.assertIn("Call no `architect`", text)
+        # a request that does not fit is triage's: the fit step turns the fast lane off, and tempo_next.py calls it
+        self.assertEqual(tempo_flow.RULES["3.1.1 Fit"].where, "tempo_flow_plan.fit")
+        state = {"task": "T-001", "flow": "FEATURE", "mode": "FULL", "stage": "TRIAGE", "status": "RUNNING",
+                 "fast": True, "base_commit": "abc1234"}
+        facts = {"dir": "/r/.tempo/T-001", "label": "T-001", "claimed": False, "scripts": "/s", "skill": "/k",
+                 "held": {}, "ready": [], "files": frozenset(), "card": {}, "sync_due": False,
+                 "names": {"repo": "/r", "cfg": "cfg"}}
+        a = tempo_flow.next_action(state, facts)
+        self.assertEqual(a["action"], "JUDGE fit")
+        self.assertIn("--fast off", a["then"])
+        a = tempo_flow.next_action({**state, "fast": False}, facts)
+        self.assertEqual(a["action"], "AGENT triage")
 
 
 class Task(unittest.TestCase):

@@ -2,6 +2,8 @@
 
 Run: python3 -m unittest discover -s <plugin>/tests -v
 """
+import ast
+import importlib
 import re
 import sys
 import tempfile
@@ -15,11 +17,176 @@ ORCH = _skill.ORCH
 REFERENCES = ORCH / "references"
 sys.path.insert(0, str(ORCH / "scripts"))
 import tempo_flow  # noqa: E402
+import tempo_say  # noqa: E402
 # A number after one of these is another document's: `docs skill §7.8`, `triage-rubric 3.11.6`, `resume step 4.2`, `qa 1.4.1`.
 OTHERS = re.compile(r"(?:rubric|review-rules|document-standard|skill|config|qa|resume|architect|builder|integrator|reviewer|"
                     r"triage|campaign|fleet|HANDOFF|SPEC|AMEND|PLAN|MERGE|before|TEMPO|older than)(?: step)?s?,? *§? *$")
 NUMBER = re.compile(r"(?<![\w.#/-])(\d+(?:\.\d+)+)(?![\w%])")
-LIMIT = 206_000
+LIMIT = 153_000
+FLOOR = 888  # 20 below the citations counted after the sections left the skill
+
+# Every rule of each section that left SKILL.md (§2, §3, 3.1 to 3.9.1, 3.13, 3.14, §9) and of the four files under
+# references/ that were trimmed with them: a numbered rule by its number, a bullet by its section and first words, a
+# sentence that mixed a condition and a judgement by two entries. Written from the text as it was before the removal,
+# not from the ledger, so that a rule the ledger lacks is found.
+MOVED_RULES = """
+2.1; 2.2; 2.3; 2.4; 2.5; 2.5.1; 2.6; 2.6.0; 2.6.0.1; 2.6.1; 2.6.2; 2.7; 2.7.0; 2.7.0.1; 2.7.1
+3 Stages
+3.1 Route; 3.1 Ticket sync; 3.1 Fast lane; 3.1 Call; 3.1 Inputs; 3.1 Clarify; 3.1 Amend; 3.1 Autopilot; 3.1 Done-when
+3.1 Critical; 3.1 Critical later
+3.2 S lane; 3.2 Search; 3.2 External; 3.2 M lane; 3.2 L lane; 3.2 Consumed behaviour; 3.2 Inputs; 3.2 Retry
+3.2 Missing lens; 3.2 Merge
+3.3 One call; 3.3 Parts; 3.3 Reporter questions; 3.3 Reporter answer; 3.3 Log
+3.4 Call; 3.4 Inputs; 3.4 Local ids; 3.4 Local ids rename; 3.4 Repro guard; 3.4 Guard check; 3.4 Old repro tests
+3.4 Not reproduced
+3.5 Sections; 3.5 Behaviour; 3.5 Behaviour answer; 3.5 Explain
+3.6 One plan; 3.6 Explain order; 3.6 Recommended NIL; 3.6 Inputs; 3.6 Log; 3.6 Check orders; 3.6 Pattern task
+3.6 Re-size; 3.6 Pre-check; 3.6 Pre-check AMEND; 3.6 AMEND; 3.6 LOW only; 3.6 Return; 3.6 No orders; 3.6 Gate
+3.6 Gate message; 3.6 Gate answer; 3.6 SPLIT
+3.6.1 PLAN-ONLY; 3.6.1 When; 3.6.1 Scout; 3.6.1 Write; 3.6.1 Already in the app; 3.6.1 GATE-SPEC
+3.6.1 GATE-EXPLAIN; 3.6.1 Answer; 3.6.1 Done; 4.4.1
+3.7 Written; 3.7 Call; 3.7 Inputs; 3.7 Child; 3.7 QA limits; 3.7 Output; 3.7 Re-size after; 3.7 Entering BUILD
+3.7 S raised; 3.7 SPLIT; 3.7 COSTLY; 3.7 Bug order; 3.7 Criteria and scopes; 3.7 Verification; 3.7 Waves
+3.8.1; 3.8.2; 3.8.2 A failed setup line; 3.8.3; 3.8.3 Order header; 3.8.4; 3.8.4.1; 3.8.5; 3.8.5 Log BUILD
+3.8.6; 3.8.6 Judging; 3.8.6.1; 3.8.6.1 Acting; 3.8.6.2; 3.8.6.2 Fix; 3.8.6.2 LOW; 3.8.6.2 Not a wait; 3.8.7
+3.8.7 Amending; 3.8.8; 3.8.8.1; 3.8.8.1 Rebasing; 3.8.9; 3.8.9 Fields; 3.8.9 Int tree
+3.9 Task paths; 3.9 Base drift; 3.9 Rebasing; 3.9 Repro test after a rebase; 3.9 A failed repro guard
+3.9 What runs; 3.9 NONE; 3.9 The PR names; 3.9 Integration worktree; 3.9 Run it; 3.9 WAVE; 3.9 Options
+3.9 Its answer; 3.9 RESULT PASS; 3.9 IF FAIL; 3.9 CI round; 3.9 Count the FAIL; 3.9 LOOP-LIMIT; 3.9 Docs
+3.9 Order checks first; 3.9 After the last wave
+3.9.1; 3.9.1 Invariant; 3.9.1.1; 3.9.1.2; 3.9.1.3; 3.9.1.4; 3.9.1.5; 3.9.1.6; 3.9.1.6 Another head
+3.9.1.6 Refused; 3.9.1.7; 3.9.1 Resume
+3.13 Route; 3.13 Bug; 3.13 plan.md; 3.13 Split; 3.13 Stop
+3.14 Start; 3.14 Base; 3.14 Ticket; 3.14 Not planned; 3.14 Continue; 3.14 Older plan
+9.1; 9.2; 9.2.1; 9.3; 9.4; 9.4.1; 9.4.2; 9.5; 9.6
+3.1.1 Agents; 3.1.1 Fit; 3.1.1 Fit conditions; 3.1.1 Brief; 3.1.1 Criteria lines; 3.1.1 Build; 3.1.1 Limits
+3.1.1.4; 3.1.1.4 LANE: S; 3.1.1.4 LANE: M; 3.1.1 Review; 3.1.1 Criteria; 3.1.1 Move to M; 3.1.1 Move at repro
+3.1.1 Move at review
+"""
+MOVED_RULES = [x.strip() for line in MOVED_RULES.strip().splitlines() for x in line.split(";")]
+
+# Each CHECK and REFUSE rule of the stage rules, and the test that exercises it: `<file>.<class>.<test without test_>`.
+TESTED = {}
+for test in """
+test_flow_plan.Triage.triage_done_moves_to_the_next_stage_of_the_route: 3 Stages; 3.1 Route
+test_flow_plan.Triage.ticket_sync_comes_first: 3.1 Ticket sync
+test_flow_plan.FastLane.fit_then_write_order_then_build: 3.1 Fast lane; 3.1.1 Fit; 3.1.1 Brief
+test_flow_plan.Triage.no_task_card_calls_triage_in_every_lane_and_flow: 3.1 Call
+test_flow_plan.Triage.an_answer_later_than_the_triage_run_calls_it_again: 3.1 Amend
+test_flow_plan.Triage.without_autopilot_a_question_is_asked: 3.1 Clarify
+test_flow_plan.Triage.autopilot_accepts_the_other_questions_first: 3.1 Autopilot
+test_flow_plan.Triage.a_critical_card_sets_the_state: 3.1 Critical
+test_flow_plan.Explore.lane_s_skips_explore: 3.2 S lane
+test_flow_plan.Explore.search_first_and_its_result_is_judged: 3.2 Search
+test_flow_plan.Explore.lane_m_calls_a_scout_only_on_thin_or_external: 3.2 M lane; 3.2 Consumed behaviour
+test_flow_plan.Explore.lane_l_calls_two_scouts: 3.2 L lane
+test_flow_plan.Explore.a_scout_is_started_at_most_twice_and_a_missing_lens_is_named: 3.2 Retry; 3.2 Missing lens
+test_flow_plan.Bug.the_reproducer_writes_the_missing_document: 3.3 One call; 3.4 Call
+test_flow_plan.Bug.hypotheses_done: 3.3 Log
+test_flow_plan.Bug.after_the_answer_the_investigator_then_the_reproducer: 3.3 Parts
+test_flow_plan.Bug.repro_done_runs_the_guard: 3.4 Guard check
+test_flow_plan.Bug.no_repro_comes_before_anything_of_the_root_cause: 3.4 Not reproduced
+test_flow_plan.Bug.root_cause_agent_when_the_sections_are_nil: 3.5 Sections
+test_flow_plan.Bug.behaviour_change_is_asked_before_handoff: 3.5 Behaviour
+test_flow_plan.Bug.the_explanation_comes_before_handoff: 3.5 Explain
+test_flow_plan.Plan.the_plan_call: 3.6 One plan
+test_flow_plan.Plan.the_explanation_is_written_before_the_gate: 3.6 Explain order
+test_flow_plan.Handoff.no_order_calls_the_architect_in_handoff_mode: 3.7 Call
+test_flow_plan.Plan.a_spec_with_no_orders_gets_them_after_the_gate: 3.6 No orders
+test_flow_plan.Plan.the_gate: 3.6 Log; 3.6 Gate
+test_flow_plan.Plan.the_plan_checks_once_orders_exist: 3.6 Check orders; 3.7 Criteria and scopes
+test_flow_plan.Plan.return_amends: 3.6 Return
+test_flow_plan.Plan.precheck_for_features_in_lane_l_or_m_with_a_state_model: 3.6 Pre-check
+test_flow_plan.Plan.a_blocking_precheck_amends_then_checks_again: 3.6 Pre-check AMEND
+test_flow_plan.Plan.the_sibling_rule_sets_pattern: 3.6 Pattern task
+test_flow_plan.Handoff.the_move_to_build: 3.7 Written
+test_flow_plan.Handoff.a_split_plan_moves_to_slices: 3.7 SPLIT
+test_flow_plan.Handoff.lane_l_rise_owes_the_precheck_and_the_gate: 3.7 Re-size after
+test_flow_plan.Handoff.costly_in_lane_s_or_a_bug: 3.7 COSTLY
+test_flow_plan.Handoff.plan_only: 3.6.1 PLAN-ONLY; 3.13 plan.md; 3.13 Stop
+test_flow_plan.Handoff.lane_s_feature_explains_before_the_plan_call: 3.6.1 When; 3.6.1 Scout
+test_flow_plan.Plan.jorge_at_the_gate_settles_both: 3.6.1 GATE-SPEC
+test_flow_plan.Plan.autopilot_at_the_gate_still_asks_the_explanation: 3.6.1 GATE-EXPLAIN
+test_flow_plan.OrderCheck.a_changed_explanation_is_raised_again: 3.6.1 Done
+test_flow_plan.FastLane.not_reproduced_or_a_behaviour_change_leaves_the_lane: 3.1.1 Move at repro
+test_flow_plan.Triage.a_slice_goes_to_build_by_any_of_its_three_names_and_is_never_triaged: 3.1 Slice
+test_flow_plan.Triage.a_workspace_child_is_placed_by_the_parent_plan_and_triaged_only_when_large_or_open: 3.1 Child lane
+test_flow_plan.Triage.a_child_keeps_the_lane_the_plan_gave_it: 3.1 Child size
+test_flow_plan.Flow.a_card_of_the_other_type_corrects_the_flow_first: 3.1 Flow
+test_flow_plan.Children.a_child_sent_straight_to_handoff_gets_no_spec: 3.6 Child route
+test_flow_plan.Answers.a_return_rewrites_the_explanation_and_turns_it_off: 3.6.1 Rewrite
+test_flow_build.Scope.fix_is_owed_until_a_builder_run_after_the_judgement_ends: 3.8.6 Again
+test_flow_build.Integrate.an_older_report_of_the_same_head_is_not_the_result_of_the_new_run: 3.9 Report age
+test_flow_build.Integrate.a_judgement_of_an_earlier_round_on_the_same_head_is_void: 3.9 Judgement void
+test_flow_build.Chain.each_condition_alone_stops_it: 3.8.8.1 Chain only
+test_flow_build.Removed.unmerged_commits_keep_their_branch: 3.8.9 Keep branch
+test_flow_build.PlanChecks.an_amend_is_checked_before_the_builder_starts: 3.7 Build checks
+test_flow_build.OpenPlan.no_builder_step_while_the_plan_is_open: 3.7 Open plan
+test_flow_build.Wave.the_low_notes_of_the_precheck_reach_each_builder: 3.6 LOW notes
+test_state.TicketSync.a_planned_task_syncs_before_build: 3.7 Entering BUILD
+test_flow_build.Build.a_parallel_wave_starts_in_one_step_with_one_line_per_order: 3.8.4
+test_flow_build.Build.build_done_moves_to_integrate: 3.8.5 Log BUILD
+test_flow_build.Build.the_scope_check_lists_what_it_found: 3.8.6
+test_flow_build.Build.a_deviation_and_a_stale_doc_are_judged: 3.8.6.1
+test_flow_build.Build.an_order_check_is_marked_then_run_then_fixed: 3.8.6.2; 3.8.6.2 Fix
+test_flow_build.Build.a_chain_is_forwarded_and_the_check_does_not_hold_it_back: 3.8.6.2 Not a wait; 3.8.8
+test_flow_build.Build.a_blocked_report_goes_to_the_architect_then_is_rebuilt: 3.8.7
+test_flow_build.Build.a_late_finding_is_fixed_before_the_chain_is_rebased: 3.8.8.1
+test_flow_build.Build.an_integrate_fail_is_counted_then_fixed: 3.9 Count the FAIL
+test_flow_build.Build.a_count_past_the_limit_asks_jorge: 3.9 LOOP-LIMIT
+test_flow_build.Integrate.base_drift_comes_first: 3.9 Base drift
+test_flow_build.Integrate.a_rebased_bug_runs_the_repro_guard: 3.9 Repro test after a rebase
+test_flow_build.Integrate.a_wave_pass_goes_back_to_build: 3.9 WAVE
+test_flow_build.Integrate.a_judged_agent_gets_the_integrator_once: 3.9 Its answer
+test_flow_build.Integrate.a_pass_of_the_overlap_head_is_logged: 3.9 RESULT PASS; 3.9.1.6
+test_flow_build.Integrate.a_fail_stops_what_runs_then_logs: 3.9 IF FAIL
+test_flow_build.Integrate.the_review_runs_beside_an_overlap_with_no_round: 3.9.1
+test_flow_build.Integrate.the_last_integrate_merges_first: 3.9.1.1
+test_flow_build.Integrate.a_pass_on_another_head_moves_the_overlap_first: 3.9.1.6 Another head
+test_flow_build.Integrate.a_run_that_goes_on_is_waited_for: 3.9.1 Resume
+test_state.Overlap.only_a_report_of_the_open_head_passes_it: 3.9.1.6 Refused
+test_flow_build.FastLane.a_passed_integrate_runs_the_limits_first: 3.1.1.4
+""".strip().splitlines():
+    name, _, listed = test.partition(": ")
+    TESTED.update({x.strip(): name for x in listed.split(";")})
+
+# Sections that SKILL.md no longer holds, heading or text.
+GONE = ("2", "3", "3.1", "3.1.1", "3.2", "3.3", "3.4", "3.5", "3.6", "3.6.1", "3.7", "3.8", "3.9", "3.9.1", "3.13",
+        "3.14", "9")
+
+
+def holds(text, key):
+    """Whether a file holds the rule `key`: a line that starts with its number, or, for `<number> <words>`, a line of
+    that section that starts with the words, which the number may come before."""
+    number, _, words = key.partition(" ")
+    text = text.replace("`", "")
+    if not words:
+        return bool(re.search(rf"(?m)^(?:#{{2,4}} | *- |){re.escape(number)}[ .:,]", text))
+    lead = r"(?:#{2,4} | *(?:- |\d+\. )?)"
+    if re.search(rf"(?m)^{lead}{re.escape(number)} {re.escape(words)}[ .:,]", text):
+        return True
+    start = re.search(rf"(?m)^#{{2,4}} {re.escape(number)}[ ,].*$", text)
+    if not start:
+        return False
+    section = re.split(r"(?m)^#{2,4} ", text[start.end():])[0]
+    return bool(re.search(rf"(?m)^{lead}{re.escape(words)}[ .:,]", section))
+
+
+def step_held(text, number, step):
+    """Whether step `step` is under rule `number`: a line with its whole number, or its parts as a nested list."""
+    start = re.search(rf"(?m)^(?:#{{2,4}} )?{re.escape(number)}[ .]", text)
+    if not start:
+        return False
+    major = number.partition(".")[0]
+    block = re.split(rf"(?m)^(?:#{{2,4}} |{major}\.\d+ )", text[start.end():])[0]
+    if re.search(rf"(?m)^ *(?:- )?{re.escape(step)}[ .]", block):
+        return True
+    for part in step.split("."):
+        found = re.search(rf"(?m)^( *)(?:- )?(?:{re.escape(step)}|{part})\.? ", block)
+        if not found:
+            return False
+        block = re.split(rf"(?m)^{found[1]}\d+\. ", block[found.end():])[0]
+    return True
 
 
 def cited(text):
@@ -54,7 +221,7 @@ class SkillReferences(unittest.TestCase):
                 step = re.search(r"(\d+(?:\.\d+)+) steps? (?:[\d.]+(?:,| and| to) )*$", before)
                 if n not in self.numbers and not (step and f"{step[1]}.{n}" in self.numbers) and "docs skill" not in before[-40:]:
                     missing.append(f"{p.name}: {before[-50:]}{n}")
-        self.assertGreater(seen, 700)
+        self.assertGreater(seen, FLOOR)
         self.assertEqual(missing, [])
 
     def test_every_rule_that_other_files_cite_exists(self):
@@ -74,7 +241,8 @@ class SkillReferences(unittest.TestCase):
         self.assertNotIn("7.99", self.numbers)
 
     def test_every_pointer_leads_to_the_rule(self):
-        """A line of the skill that names a file under references/ stands for the rule of its own number, which that file holds."""
+        """A line of the skill that names a file under references/ stands for the rule of its own number, which that file holds.
+        A file the skill never names holds rules of the ledger: a step of tempo_next.py sends the session to it."""
         named, head = set(), ""
         for line in (ORCH / "SKILL.md").read_text(encoding="utf-8").splitlines():
             m = re.match(r"(?:#{2,4} | *- |)(\d+(?:\.\d+)*) ", line)
@@ -85,7 +253,9 @@ class SkillReferences(unittest.TestCase):
                 text = (REFERENCES / f).read_text(encoding="utf-8")
                 n = m[1] if m else head
                 self.assertRegex(text, rf"(?m)^(?:#{{2,4}} | *- |){re.escape(n)} ", f"{f} does not hold {n}")
-        self.assertEqual(named, {p.name for p in REFERENCES.glob("*.md")}, "a file the skill never names is never read")
+        named |= {r.where.partition("/")[2] for r in tempo_flow.RULES.values() if r.where.startswith("references/")}
+        self.assertEqual(named, {p.name for p in REFERENCES.glob("*.md")},
+                         "a file that neither the skill nor the ledger names is never read")
 
     def test_the_skill_stays_small(self):
         self.assertLessEqual(len((ORCH / "SKILL.md").read_bytes()), LIMIT)
@@ -97,22 +267,124 @@ class Ledger(unittest.TestCase):
     """`RULES` holds each rule that left the skill: its number, kind, place and words."""
 
     def test_every_row_has_a_kind_words_and_a_place_that_is_there(self):
+        modules = ("tempo_flow", "tempo_flow_plan", "tempo_flow_build", "tempo_say", "tempo_state")
         for n, rule in tempo_flow.RULES.items():
-            self.assertIn(rule.kind, ("CHECK", "REFUSE", "PRINT", "JUDGE", "AGENT", "DROP"), n)
-            self.assertTrue(rule.words.strip(), n)
-            if rule.where.startswith("references/"):
-                self.assertRegex((ORCH / rule.where).read_text(encoding="utf-8"), rf"(?m)^(?:#{{2,4}} | *- |){re.escape(n)} ", n)
-            elif rule.where.startswith("tempo_flow."):
-                self.assertTrue(hasattr(tempo_flow, rule.where.split(".", 1)[1]), n)
+            with self.subTest(n):
+                self.assertIn(rule.kind, ("CHECK", "REFUSE", "PRINT", "JUDGE", "AGENT", "DROP"))
+                self.assertTrue(rule.words.strip())
+                module, _, name = rule.where.partition(".")
+                if rule.where.startswith("references/"):
+                    self.assertEqual(rule.kind, "AGENT")
+                    self.assertTrue(holds((ORCH / rule.where).read_text(encoding="utf-8"), n), rule.where)
+                elif rule.where.startswith("agents/"):
+                    self.assertTrue(holds((PLUGIN / rule.where).read_text(encoding="utf-8"), n), rule.where)
+                elif rule.where.startswith("hooks/"):
+                    self.assertTrue((PLUGIN / rule.where).is_file(), rule.where)
+                elif rule.where == "NIL":
+                    self.assertEqual(rule.kind, "DROP")
+                else:
+                    self.assertIn(module, modules, rule.where)
+                    self.assertTrue(callable(getattr(importlib.import_module(module), name, None)), rule.where)
+                    if rule.kind == "REFUSE":
+                        self.assertEqual(module, "tempo_state")
+
+    def test_every_rule_of_the_removed_sections_has_a_row(self):
+        self.assertEqual(len(MOVED_RULES), len(set(MOVED_RULES)))
+        self.assertEqual([n for n in MOVED_RULES if n not in tempo_flow.RULES], [])
+
+    def test_every_rule_a_step_cites_is_in_its_file(self):
+        """The stage rules name a file and rules of it: `ref(facts, 'x.md', '3.6 Gate')`, `t.read("x.md", "3.8 step 6")`."""
+        cited_in, seen = [], 0
+        for module in ("tempo_flow_plan.py", "tempo_flow_build.py", "tempo_say.py"):
+            source = (ORCH / "scripts" / module).read_text(encoding="utf-8")
+            cited_in += re.findall(r"""(?:ref\(facts, |t\.read\()["']([\w-]+\.md)["'], ["']([^"']+)["']""", source)
+        for name, rule in cited_in:
+            text = (REFERENCES / name).read_text(encoding="utf-8")
+            number, _, rest = re.sub(r" \(.*\)$", "", rule).partition(" ")
+            if re.match(r"steps? ", rest):
+                keys = [f"{number}.{n}" if number != "3.1.1" else number for n in re.findall(r"\d+(?:\.\d+)*", rest)]
+            elif rest:
+                keys = [f"{number} {x}" for x in rest.split(" and ")]
             else:
-                self.assertTrue(rule.where.startswith("hooks/") and (PLUGIN / rule.where).is_file(), f"{n}: {rule.where}")
+                keys = [number]
+            for key in keys:
+                seen += 1
+                with self.subTest(f"{name} {key}"):
+                    head = key.partition(" ")[0]
+                    self.assertTrue(holds(text, key) or head == key and re.search(rf"(?m)^#{{2,4}} {re.escape(head)} ", text))
+        self.assertGreater(seen, 30)
+
+    def test_every_file_and_rule_a_step_names_in_its_text_is_there(self):
+        """Also the places a step writes without `ref` or `read`: `SKILL.md §4.2 step 1.1.3`, `split-tasks.md 9.3`."""
+        named = []
+        for module in ("tempo_flow_plan.py", "tempo_flow_build.py", "tempo_say.py"):
+            lines = (ORCH / "scripts" / module).read_text(encoding="utf-8").split("# ---------- the ledger ----------")[0]
+            for name, number, step in re.findall(
+                    r"(SKILL\.md|[a-z-]+\.md)`?,? \(?§?(\d+(?:\.\d+)+)(?: steps? (\d+(?:\.\d+)*))?", lines):
+                named.append((name, number, step))
+        self.assertGreater(len(named), 5)
+        for name, number, step in named:
+            with self.subTest(f"{name} {number} {step}"):
+                path = ORCH / name if name == "SKILL.md" else REFERENCES / name
+                text = path.read_text(encoding="utf-8")
+                self.assertTrue(step_held(text, number, step) if step else holds(text, number)
+                                or re.search(rf"(?m)^#{{2,4}} {re.escape(number)} ", text))
+
+    def test_each_check_and_refusal_names_its_test(self):
+        rules = {**tempo_flow.tempo_flow_plan.RULES, **tempo_flow.tempo_flow_build.RULES}
+        self.assertEqual(sorted(TESTED), sorted(n for n, r in rules.items() if r.kind in ("CHECK", "REFUSE")))
+        classes = {}
+        for n, name in TESTED.items():
+            module, cls, test = name.split(".")
+            if module not in classes:
+                source = (PLUGIN / "tests" / f"{module}.py").read_text(encoding="utf-8")
+                classes[module] = {c.name: {f.name for f in c.body if isinstance(f, ast.FunctionDef)}
+                                   for c in ast.parse(source).body if isinstance(c, ast.ClassDef)}
+            self.assertIn(f"test_{test}", classes[module].get(cls, ()), n)
 
     def test_the_skill_holds_no_removed_rule(self):
         lines = (ORCH / "SKILL.md").read_text(encoding="utf-8").splitlines()
         self.assertEqual([x for x in lines if x.startswith("## 7 ")], [])
-        dotted = [n for n in tempo_flow.RULES if "." in n]
-        starts = [x.lstrip("- ").split(" ")[0].rstrip(".") for x in lines]
-        self.assertEqual([n for n in starts if n in dotted], ["1.9"], "1.9 is the pointer to references/start.md")
+        dotted = [n for n in tempo_flow.RULES if "." in n and " " not in n]
+        # an indented line is a sub-step of a section that stays (3.12.1 step 2.1), not the rule of that number
+        starts = [x.removeprefix("- ").split(" ")[0].rstrip(".") for x in lines if not x.startswith(" ")]
+        self.assertEqual([n for n in starts if n in dotted], ["1.9", "4.4.1"],
+                         "the pointers to references/start.md and references/explain.md")
+
+    def test_the_moved_sections_are_gone(self):
+        lines = (ORCH / "SKILL.md").read_text(encoding="utf-8").splitlines()
+        headings = [m[1] for m in (re.match(r"#{2,4} (\d+(?:\.\d+)*) ", x) for x in lines) if m]
+        self.assertEqual([n for n in headings if n in GONE], [])
+        text = "\n".join(lines)
+        for words in ("Run the stages the Task Card's ROUTE lists", "- Lane S skips", "Run the checker on the artifact",
+                      "- Call `triage` with", "- Repro guard.", "4. Build: call `builder`", "Merge only. The `<int>` call",
+                      "Read `references/plan-only.md`", "Read `references/split-tasks.md`", "Read `references/explain.md`: it"):
+            self.assertNotIn(words, text)
+
+
+class Texts(unittest.TestCase):
+    """Two rules that the engine's steps and the session must read the same way."""
+
+    def rule(self, name, start):
+        return next(x for x in (REFERENCES / name).read_text(encoding="utf-8").splitlines() if x.startswith(start))
+
+    def test_a_gone_worktree_keeps_its_branch_only_when_no_integrate_took_the_order_in(self):
+        text = self.rule("build.md", "3.8.9 Int tree")
+        gone = text.split("IF it is there")[0]
+        self.assertRegex(gone, r"without `-B`[^.]*only when[^.]*no passed integrate took the order in since its last build")
+        self.assertIn("After SHIP, a fold, a rebase or an update", gone)
+
+    def test_a_change_at_the_spec_gate_raises_no_new_stop(self):
+        text = self.rule("explain.md", "- Answer.")
+        explain, _, spec = text.partition("A change at GATE-SPEC:")
+        self.assertIn("A change at GATE-EXPLAIN:", explain)
+        self.assertIn("raise that gate again", explain)
+        self.assertIn("raise no new stop", spec)
+        self.assertNotIn("raise the gate again", text)
+
+    def test_an_amend_lets_the_builder_go_on_only_after_the_plan_checks(self):
+        for start in ("3.8.6.1 Acting", "3.8.7 Amending"):
+            self.assertIn("`<next>` no longer asks for the plan checks", self.rule("build.md", start), start)
 
 
 class Start(unittest.TestCase):

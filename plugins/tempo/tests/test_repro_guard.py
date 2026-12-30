@@ -18,7 +18,7 @@ import unittest
 from pathlib import Path
 
 PLUGIN = Path(__file__).resolve().parents[1]
-ORCHESTRATOR = PLUGIN / "skills" / "orchestrator" / "SKILL.md"
+ORCHESTRATOR = PLUGIN / "skills" / "orchestrator" / "references" / "bug.md"
 AUDIT = PLUGIN / "skills" / "orchestrator" / "scripts" / "tempo_audit.py"
 REPRODUCER = PLUGIN / "agents" / "reproducer.md"
 TEMPLATE = PLUGIN / "skills" / "artifact-templates" / "templates" / "repro.md"
