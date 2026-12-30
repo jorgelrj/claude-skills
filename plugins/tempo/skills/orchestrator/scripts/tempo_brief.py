@@ -241,7 +241,7 @@ def text_of(path):
 
 # What names a secret without holding one: an environment variable, a file:symbol reference, a dotted name in code.
 # Each must be the whole value: `$DB-Passw0rd` or a user name before a password in a URL is left to the rules.
-END = r"(?=\.?(?:$|[\s,;'\"`)\]}]))"
+END = r"(?=[.)\]}`]*(?:$|[\s,;'\"]))"
 CODE = r"(?:py|[cm]?[jt]sx?|go|rs|kt|java|rb|sh|md|ya?ml|json|toml|dart|swift|cs|php|cc?|cpp|h)"
 HARMLESS = re.compile(
     r"(?m)([\"']?)\$\{?[A-Z_][A-Z0-9_]*\}?\1" + END
@@ -524,6 +524,8 @@ def cmd_check(a):
                 problems.append(f"the run would take {key or 'no ticket'} from the line, not {ticket}: check --ticket against the tracker's pattern")
         elif key and not listed:
             problems.append(f"the run would take {key} as its ticket: pass --ticket {key} if it is, else reword")
+        if listed and ticket_key(root, " ".join([line, *flags])) != key:
+            problems.append(f"the run would read a ticket out of {' '.join(flags)}: name the item's own ticket in its words")
         lines.append(" ".join([line, *flags]) if listed else line)
 
     if problems:

@@ -215,7 +215,7 @@ class Brief(unittest.TestCase):
         folder, _ = self.open()
         held = ("password=$DB-Passw0rd!", "password: $P$B1234567890abcdefgh", "password=$X.hunter2pass",
                 "curl -u john.doe:S3cretPass99 https://api.example.com", "postgres://john.doe:Xk9-qqqq@db.internal/app",
-                "spring.token:Abc123def456", "password: correct.horse.battery")
+                "spring.token:Abc123def456", "password: correct.horse.battery", "password=$PW)rest99")
         passed = ('token: $GITHUB_TOKEN.', 'password="$DB_PASSWORD"', "secret: tempo_brief.py:secret_lines",
                   "token = settings.api_token", 'token = os.environ["X"]')
         for n, line in enumerate(held + passed):
@@ -244,6 +244,15 @@ class Brief(unittest.TestCase):
         self.assertEqual(got.returncode, 0, got.stdout)
         self.assertIn("/tempo:campaign Add the API. Build only this piece", got.stdout)
         self.assertIn("brief.md --draft --base main; Add the screen. Build only this piece", got.stdout)
+
+    def test_a_branch_name_is_not_an_items_ticket(self):
+        folder, _ = self.open()
+        self.fill(folder)
+        self.git(self.repo, "branch", "epic/PROJ-100")
+        ask = ("--command", "fleet", "--base", "epic/PROJ-100", "--item")
+        self.assertIn("read a ticket out of --base", self.check(folder, *ask, "Add the export").stdout)
+        got = self.check(folder, *ask, "PROJ-12 add the export")
+        self.assertEqual(got.returncode, 0, got.stdout)
 
     def test_a_base_that_is_not_there_is_a_problem_and_a_good_one_is_recorded(self):
         folder, _ = self.open()
