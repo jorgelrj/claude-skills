@@ -1034,8 +1034,8 @@ def _integrate_beside(t):
 
 # ---------- the stages ----------
 
-# The answers that start or continue a builder. None is given while the plan is OPEN: its orders failed their checks or
-# have had none. `JUDGE deviation` is one, since its rule continues the builder (3.8.6.1).
+# The answers that start or continue a builder. BUILD gives none while the plan is OPEN: its orders failed their checks
+# or have had none. `JUDGE deviation` is one, since its rule continues the builder (3.8.6.1).
 BUILDER_STEPS = frozenset(("AGENT wave", "AGENT preflight", "AGENT fix", "AGENT order-fix", "RUN chain-rebase",
                            "JUDGE deviation"))
 
@@ -1043,7 +1043,7 @@ BUILDER_STEPS = frozenset(("AGENT wave", "AGENT preflight", "AGENT fix", "AGENT 
 def _first(t, steps):
     for step in steps:
         answer = step(t)
-        if answer and not (answer[0] in BUILDER_STEPS and _open_plan(t)):
+        if answer and not (answer[0] in BUILDER_STEPS and t.state.get("stage") == "BUILD" and _open_plan(t)):
             return answer
     return None
 

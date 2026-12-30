@@ -1136,6 +1136,13 @@ class OpenPlan(unittest.TestCase):
         a = at({"WO-01": stored("WO-01", check="owed")}, passed("WO-01"), "L", orders=CHAIN)
         self.assertEqual(a[0], "AGENT order-check")
 
+    def test_the_integrate_is_not_held_by_the_plan(self):
+        """INTEGRATE has no plan check, so a step held there would never be given."""
+        s = state(stage="INTEGRATE", judged=[("plan:1", "return")])
+        t = fb.Task(s, facts(runs=[architect(12)]))
+        answer = ("RUN chain-rebase", [], "", "")
+        self.assertEqual(fb._first(t, (lambda _: answer,)), answer)
+
     def test_from_a_block_to_the_next_wave(self):
         s = state(orders={"WO-01": stored("WO-01", "ISSUED")})
         f = facts(reports={"WO-01": report("BLOCKED")}, git={"WO-01": built("WO-01")}, runs=[builder("WO-01", 1)])
