@@ -12,7 +12,7 @@ import re
 import shlex
 from pathlib import PurePosixPath
 
-from tempo_say import in_task, one, rules, script, state_cmd, to_lane_m, unplaced
+from tempo_say import architect_runs, in_task, one, plan_checks, rules, script, state_cmd, to_lane_m, unplaced
 
 q = shlex.quote
 
@@ -163,6 +163,9 @@ def fit(state, facts):
           f"judge the fit by the conditions of {ref(facts, 'fast-lane.md', '3.1.1 step 1')}"]
     if state.get("brief"):
         do.insert(0, _by_the_brief(state, facts, "Task Card"))
+    if not fact(facts, "card"):
+        do.append(f"when the Type you write is not the stored flow ({one(state.get('flow'))}), run `set --flow` with it "
+                  "first, then ask again")
     if state.get("flow") == "FEATURE":
         repo = known(fact(facts, "names"), "repo", "names.repo")
         do.insert(len(do) - 2, f"{script(facts, 'tempo_search.py')} {q(facts['dir'])} --repo {q(repo)} --ref "
@@ -262,6 +265,10 @@ def triage_agent(state, facts):
                                ("sources", "<the FOUND and MISSING lines, or NIL>"),
                                ("ticket", "<the ticket body, or NIL>"),
                                ("autopilot", "ON" if state.get("autopilot") else "OFF")]
+    if state.get("parent"):  # 6.6.4.2: a child is triaged from its slice line, with what the parent wrote
+        parent = in_task(state["parent"], facts["dir"])
+        inputs += [f"{parent}/plan.md", f"{parent}/task.md"]
+        fields = [(name, "<the slice line>" if name == "request" else value) for name, value in fields]
     notes = [f"what triage is given, and the ticket ledger: {ref(facts, 'plan.md', '3.1')}"]
     if again:
         notes.append("pass it the answers: Jorge's, and each recommendation autopilot took; a COSTLY question left "
@@ -304,6 +311,20 @@ def critical_on(state, facts):
         return None
     return ("RUN critical", [cmd(facts, "set", "--critical on")], "the command records itself",
             "the Task Card says Critical: YES")
+
+
+def flow_step(state, facts):
+    """`init` guessed the flow; the Task Card's Type decides it (3.1 Route)."""
+    kind = fact(facts, "card").get("type")
+    if not kind or kind == state.get("flow"):
+        return None
+    cfg, repo = cfg_and_repo(facts)
+    names = f"{cfg} names --repo {q(repo)} --type {'fix' if kind == 'BUG' else 'feat'} --slug '<the slug of the task>'"
+    change = cmd(facts, "set", "--flow", q(kind), "--task-branch", q("<the task_branch it prints>"))
+    do = [f"the Task Card says {one(kind)} and the stored flow is {one(state.get('flow'))}; add `--ticket <key>` to "
+          "`names` when the task has one, and leave `--task-branch` out when the name does not follow the type",
+          names, change]
+    return "RUN flow", do, change, "the flow disagrees with the Task Card's Type"
 
 
 def triage_done(state, facts):
@@ -396,6 +417,7 @@ def explore_done(state, facts):
     do = [f"merge the explore/ files into {facts['dir']}/context.md, when there are any "
           f"({ref(facts, 'plan.md', '3.2')})"]
     do += [f"add \"Lens {x} missing: <error>\" to context.md §6 Risks" for x in missing]
+    do.append(f"a `MISSING SOURCE:` line of a scout raises MISSING-SOURCE first ({ref(facts, 'after-stage.md', '2.4')})")
     move = log(facts, "EXPLORE", "context.md", "SPEC")
     return "RUN explore-done", [*do, move], move, "every lens the lane owes has run"
 
@@ -599,9 +621,15 @@ def _write_explanation(state, facts):
 
 
 def _record_explanation(facts):
-    do = [f"copy Jorge's reply into {facts['dir']}/explain.md §4; a change he asks for is made first, and the "
-          f"explanation written and raised again ({ref(facts, 'explain.md', '3.6.1')})"]
-    return "RUN explain", do, f"on a yes: {cmd(facts, 'set', '--explain off')}", "the explanation is answered"
+    do = [f"copy Jorge's reply into {facts['dir']}/explain.md §4 ({ref(facts, 'explain.md', '3.6.1')})"]
+    return "RUN explain", do, cmd(facts, "set", "--explain off"), "the explanation is answered"
+
+
+def _rewrite_explanation(facts):
+    """The gate's answer asked for a change, and the architect made it: the explanation follows, with no new stop."""
+    do = [f"rewrite {facts['dir']}/explain.md §1 to §3 from the amended Spec, keep §4 with his words, and raise no "
+          f"stop ({ref(facts, 'explain.md', '3.6.1')})", check(facts, "explain.md")]
+    return "RUN explain", do, cmd(facts, "set", "--explain off"), "Jorge's answer at the gate is carried out"
 
 
 def explain_write(state, facts):
@@ -617,10 +645,13 @@ def explain_ask(state, facts):
     if "explain.md" not in fact(facts, "files"):
         return explain_write(state, facts)
     gate = fact(facts, "decided").get("GATE-SPEC")
-    if gate and gate["by"] == "jorge":
-        return _record_explanation(facts)
-    last = newest([r for label in ("architect", "reproducer", "triage") for r in runs_of(facts, label=label)])
     got = answered(facts, "GATE-EXPLAIN")
+    if gate and gate["by"] == "jorge" and not (got and got["position"] > gate["position"]):
+        code, choice = _judged(state, facts, gate, "gate-spec")
+        if not choice:
+            return _judge_answer(facts, code, "GATE-SPEC")
+        return _rewrite_explanation(facts) if choice == "return" else _record_explanation(facts)
+    last = newest([r for label in ("architect", "reproducer", "triage") for r in runs_of(facts, label=label)])
     changed = []
     if got and (last is None or got["position"] > last):
         code, choice = _judged(state, facts, got, "explain")
@@ -641,7 +672,7 @@ def explain_first(state, facts):
     """Before the plan call: a bug, an S lane or a fast-lane task explains, then plans."""
     if state.get("stage") != "HANDOFF" or not explaining(state) or fact(facts, "orders"):
         return None
-    if _needs_spec(state) or "spec.md" in fact(facts, "files"):
+    if _needs_spec(state, facts) or "spec.md" in fact(facts, "files"):
         return None
     files = fact(facts, "files")
     merge = []
@@ -660,20 +691,31 @@ def explain_first(state, facts):
 
 # ---------- SPEC and HANDOFF ----------
 
-def _needs_spec(state):
-    """A feature of lane M or L that is no child task: its plan starts with a Spec."""
-    return feature(state) and not state.get("parent") and not state.get("fast") and lane_of(state) != "S"
+def _came_straight(state, facts):
+    """A child that went to HANDOFF with no triage (6.6.4.1): the parent's plan is its Spec."""
+    return bool(state.get("parent")) and "task.md" not in fact(facts, "files")
+
+
+def _needs_spec(state, facts):
+    """A feature of lane M or L whose plan starts with a Spec."""
+    return feature(state) and not _came_straight(state, facts) and not state.get("fast") and lane_of(state) != "S"
+
+
+def _parent_files(state, facts):
+    """What a child's architect also gets."""
+    if not state.get("parent"):
+        return []
+    parent = in_task(state["parent"], facts["dir"])
+    return [f"{parent}/plan.md", f"{parent}/context.md"]
 
 
 def _architect_inputs(state, facts):
     """(inputs, fields) of a HANDOFF call."""
     files = fact(facts, "files")
-    if state.get("parent"):
-        parent = in_task(state["parent"], facts["dir"])
-        inputs = [f"{parent}/plan.md", f"{parent}/context.md"] + [x for x in ["task.md"] if x in files]
-        return inputs, [("slice", "<the parent plan.md slice of this task>")]
+    fields = [("slice", "<the parent plan.md slice of this task>")] if state.get("parent") else []
     wanted = ("repro.md", "task.md") if state.get("flow") == "BUG" else ("spec.md", "task.md", "context.md")
-    return [x for x in wanted if x in files], []
+    own = [] if _came_straight(state, facts) else [x for x in wanted if x in files]
+    return own + _parent_files(state, facts), fields
 
 
 def _architect(state, facts, mode, why):
@@ -681,7 +723,7 @@ def _architect(state, facts, mode, why):
     if mode == "HANDOFF":
         inputs, fields = _architect_inputs(state, facts)
     else:
-        inputs = [x for x in ("task.md", "context.md") if x in fact(facts, "files")]
+        inputs = [x for x in ("task.md", "context.md") if x in fact(facts, "files")] + _parent_files(state, facts)
         fields = [("lane", lane), ("base", state.get("base_commit") or "<base commit>"), ("tree", "<the tree to read>")]
     fields += [("bars command", "<the bars command or its lines>"), ("split limits", "<the split limits>")]
     output = "wo-01.md" if mode == "HANDOFF" else "spec.md"
@@ -694,7 +736,7 @@ def _architect(state, facts, mode, why):
 
 def _amend(state, facts, inputs, why, fields=()):
     files = fact(facts, "files")
-    inputs = inputs + [x for x in ("spec.md", "task.md") if x in files]
+    inputs = inputs + [x for x in ("spec.md", "task.md") if x in files] + _parent_files(state, facts)
     call = make(facts, "architect", "architect", "spec.md" if "spec.md" in files else "wo-01.md", mode="AMEND",
                 inputs=inputs, fields=fields, again=True)
     notes = [f"continue the same architect, a new one when it cannot be reached ({ref(facts, 'plan.md', '3.6')})"]
@@ -702,7 +744,7 @@ def _amend(state, facts, inputs, why, fields=()):
 
 
 def architect_plan(state, facts):
-    if _needs_spec(state):
+    if _needs_spec(state, facts):
         # orders at HANDOFF with no Spec: a lane raised on evidence does not go back for one (3.7)
         if "spec.md" in fact(facts, "files") or state.get("stage") == "HANDOFF" and fact(facts, "orders"):
             return None
@@ -714,7 +756,7 @@ def architect_plan(state, facts):
 
 
 def _plan_call(facts):
-    return len([r for r in runs_of(facts, label="architect") if r["end"] is not None])
+    return len(architect_runs(fact(facts, "runs")))
 
 
 def _plan_judged(state, facts):
@@ -726,17 +768,8 @@ def judge_plan(state, facts):
     if not orders or _plan_judged(state, facts):
         return None
     code = f"plan:{_plan_call(facts)}"
-    do = [f"{script(facts, 'tempo_spec_slice.py')} {q(facts['dir'])}",
-          f"{script(facts, 'tempo_spec_slice.py')} {q(facts['dir'])} --check",
-          f"{script(facts, 'tempo_cost.py')} {q(facts['dir'])}"]
-    do += [f"{one(key)} changes: {one(', '.join(order.get('files') or [])) or 'NIL'}"
-           for key, order in sorted(orders.items())]
-    do += [f"check the orders, their §5 lines and the lane's re-size ({ref(facts, 'plan.md', '3.7')})",
-           f"ok: all holds. return: a SLICE: FAIL, a bad cost line or a §5 line goes back to the architect. "
-           f"raise: {cmd(facts, 'set', '--lane', q('<M|L>'))} and write the reason to {facts['dir']}/lane.md. "
-           "keep: Jorge set the lane, so write `Lane <lane> kept (set by Jorge): <reason>` there"]
-    return ("JUDGE plan", do, judge(facts, code, ("ok", "raise", "keep", "return")),
-            "the orders of this plan call are not checked")
+    do, then = plan_checks(facts, orders, code, None if state.get("parent") else "<M|L>")  # a child is not sized again
+    return "JUDGE plan", do, then, "the orders of this plan call are not checked"
 
 
 def plan_return(state, facts):
@@ -749,7 +782,7 @@ def plan_return(state, facts):
 
 
 def _owes_precheck(state, facts):
-    if not feature(state) or state.get("parent") or "spec.md" not in fact(facts, "files"):
+    if not feature(state) or _came_straight(state, facts) or "spec.md" not in fact(facts, "files"):
         return False
     lane = lane_of(state)
     return lane == "L" or lane == "M" and bool(fact(facts, "spec").get("state_model"))
@@ -788,7 +821,7 @@ def _first_plan_run(facts):
 
 
 def gate_spec(state, facts):
-    if not feature(state) or state.get("parent") or (state.get("mode") or "FULL") != "FULL":
+    if not feature(state) or _came_straight(state, facts) or (state.get("mode") or "FULL") != "FULL":
         return None
     if "spec.md" not in fact(facts, "files"):
         return None
@@ -962,7 +995,8 @@ _PLAN = (explain_first, architect_plan, judge_plan, plan_return, precheck, prech
 
 STAGES = {
     "TRIAGE": _stage("TRIAGE", ticket_sync, slice_build, child_lane, triage_agent, clarify_accept, ask_clarify,
-                     critical_on, triage_done, fast=(ticket_sync, slice_build, child_lane, fit)),
+                     flow_step, critical_on, triage_done,
+                     fast=(ticket_sync, slice_build, child_lane, flow_step, fit)),
     "EXPLORE": _stage("EXPLORE", skip_explore, search, judge_external, scouts, explore_done),
     "INVESTIGATE": _stage("INVESTIGATE", reproducer, hypotheses_done),
     "REPRODUCE": _stage("REPRODUCE", reproducer, leave_fast, no_repro, investigator, rerun_reproducer, local_ids,
@@ -1002,6 +1036,13 @@ RULES = {
     **rules("CHECK", f"{_HERE}.triage_done", (
         ("3 Stages", "run the stages of the route, in order"),
         ("3.1 Route", "the next stage follows the flow, the lane and the report's kind"),
+    )),
+    **rules("CHECK", f"{_HERE}.flow_step", (("3.1 Flow", "the Task Card's Type decides the flow"),)),
+    **rules("CHECK", f"{_HERE}._came_straight", (
+        ("3.6 Child route", "only a child sent straight to HANDOFF has no Spec, pre-check or gate"),
+    )),
+    **rules("CHECK", f"{_HERE}._rewrite_explanation", (
+        ("3.6.1 Rewrite", "after a change at the gate the explanation is rewritten, with no new stop"),
     )),
     **rules("CHECK", f"{_HERE}.slice_build", (
         ("3.1 Slice", "a slice of a split task goes to BUILD with its plan size, never to triage"),
@@ -1081,11 +1122,11 @@ RULES = {
     **rules("CHECK", f"{_HERE}.judge_plan", (
         ("3.6 Log", "the Spec stays at SPEC until its checks and gate passed"),
         ("3.6 Check orders", "the orders are checked and costed before the gate and after an AMEND"),
-        ("3.7 Criteria and scopes", "slice the criteria and check the scopes after every plan"),
+        ("3.7 Criteria and scopes", "slice the criteria and check the scopes after every plan, at BUILD after each amend too"),
     )),
     **rules("JUDGE", f"{_HERE}.judge_plan", (
-        ("3.6 Re-size", "a lane M plan too large or risky rises to L, unless Jorge set the lane"),
-        ("3.7 S raised", "a lane S plan too large or risky rises to M, unless Jorge set the lane"),
+        ("3.6 Re-size", "a lane M plan too large or risky rises to L at SPEC or HANDOFF, unless Jorge set it; no child is sized"),
+        ("3.7 S raised", "a lane S plan too large or risky rises to M, after HANDOFF or an amend, unless Jorge set the lane"),
         ("3.7 Verification", "a §5 line that runs a platform target or a build goes back to the architect"),
     )),
     **rules("CHECK", f"{_HERE}.plan_return", (("3.6 Return", "a failed check goes back to the architect"),)),

@@ -171,7 +171,7 @@ class Triage(Case):
         for flow, lane, feedback, stage in (("FEATURE", "S", False, "HANDOFF"), ("FEATURE", "M", False, "EXPLORE"),
                                             ("FEATURE", "L", False, "EXPLORE"), ("BUG", "S", False, "REPRODUCE"),
                                             ("BUG", "M", True, "INVESTIGATE"), ("BUG", "L", False, "REPRODUCE")):
-            f = facts("task.md", card=card(lane=lane, feedback=feedback))
+            f = facts("task.md", card=card(type=flow, lane=lane, feedback=feedback))
             self.says(task("TRIAGE", flow, None), f, "RUN triage-done", f"set {DIR} --lane {lane}",
                       f"log {DIR} TRIAGE task.md PASS --to {stage}", "Done-when")
 
@@ -391,7 +391,8 @@ class Handoff(Case):
         self.says(*self.at("M", "spec.md", spec=spec()), "AGENT architect", "--mode HANDOFF")
 
     def test_a_child_takes_the_parents_plan(self):
-        a = self.says(*self.at("M", state={"parent": "/repo/.tempo/T-000"}, sync_due=True), "AGENT architect",
+        # straight to HANDOFF: no Task Card of its own (6.6.4.1)
+        a = self.says(task("HANDOFF", lane="M", parent="/repo/.tempo/T-000"), facts(sync_due=True), "AGENT architect",
                       "--mode HANDOFF", "--input /repo/.tempo/T-000/plan.md", "--input /repo/.tempo/T-000/context.md")
         self.assertNotIn("sync start", body(a))
 
@@ -720,6 +721,109 @@ class Brief(unittest.TestCase):
         self.assertEqual(answer[0], action, answer)
         for word in words:
             self.assertIn(word, body(answer))
+
+
+PARENT = "/ws/.tempo/T-000"
+
+
+class Flow(Case):
+    """The Task Card's Type decides the flow; `init` only guessed it."""
+
+    def at(self, flow, **over):
+        return task("TRIAGE", flow, "M"), facts("task.md", card=card(lane="M", **over))
+
+    def test_a_card_of_the_other_type_corrects_the_flow_first(self):
+        for flow, other, word in (("FEATURE", "BUG", "fix"), ("BUG", "FEATURE", "feat")):
+            a = self.says(*self.at(flow, type=other), "RUN flow", f"{CFG} names --repo /repo --type {word}",
+                          f"set {DIR} --flow {other} --task-branch")
+            self.assertIn(f"--flow {other}", a[2])
+
+    def test_a_feedback_bug_goes_to_investigate_after_the_change(self):
+        self.says(*self.at("FEATURE", type="BUG", feedback=True), "RUN flow", "--flow BUG")
+        self.says(*self.at("BUG", type="BUG", feedback=True), "RUN triage-done", "--to INVESTIGATE")
+        self.says(*self.at("BUG", type="BUG"), "RUN triage-done", "--to REPRODUCE")
+
+    def test_an_open_question_is_asked_first(self):
+        self.says(*self.at("FEATURE", type="BUG", questions=["Q-1: which?"]), "ASK clarify")
+
+    def test_the_fast_lane_corrects_it_before_the_fit(self):
+        self.says(fast("TRIAGE"), facts("task.md", card=card(type="BUG", fast_author=True)), "RUN flow", "--flow BUG")
+        a = self.says(fast("TRIAGE"), facts(), "JUDGE fit", "set --flow")
+        self.assertNotEqual(a[0], "RUN flow")
+
+
+class Children(Case):
+    def child(self, stage, lane="L", flow="FEATURE", *files, state=None, **more):
+        return task(stage, flow, lane, parent=PARENT, **(state or {})), facts(*files, **more)
+
+    def test_a_triaged_child_of_lane_l_goes_to_its_spec_gate(self):
+        a = self.says(*self.child("TRIAGE", "L"), "AGENT triage", f"--input {PARENT}/plan.md",
+                      f"--input {PARENT}/task.md", "request=<the slice line>")
+        self.assertNotIn("verbatim", body(a))
+        a = self.says(*self.child("SPEC", "L", "FEATURE", "task.md", "context.md"), "AGENT architect",
+                      "--mode SPEC+HANDOFF", "--output spec.md", f"--input {DIR}/context.md",
+                      f"--input {PARENT}/plan.md", f"--input {PARENT}/context.md")
+        files = ("task.md", "context.md", "spec.md", "wo-01.md")
+        more = {"orders": orders(), "spec": spec(), "runs": [run("architect", "spec.md", 3)],
+                "state": {"judgements": {"plan:1": {"choice": "ok"}}}}
+        self.says(*self.child("SPEC", "L", "FEATURE", *files, **more), "AGENT precheck")
+        self.says(*self.child("SPEC", "L", "FEATURE", *files, "review/spec-precheck.md", precheck={"blocking": 0},
+                              **more), "ASK gate-spec")
+
+    def test_a_triaged_bug_child_plans_from_its_repro(self):
+        a = self.says(*self.child("HANDOFF", "M", "BUG", "task.md", "repro.md"), "AGENT architect", "--mode HANDOFF",
+                      f"--input {DIR}/repro.md", f"--input {PARENT}/plan.md", f"--input {PARENT}/context.md")
+        self.assertNotIn("spec.md", body(a))
+
+    def test_a_child_sent_straight_to_handoff_gets_no_spec(self):
+        a = self.says(*self.child("HANDOFF", "M"), "AGENT architect", "--mode HANDOFF", f"--input {PARENT}/plan.md")
+        self.assertNotIn("SPEC", body(a).replace("SPEC+", "SPEC"))
+        state, f = self.child("HANDOFF", "L", "FEATURE", "wo-01.md", orders=orders(),
+                              runs=[run("architect", "wo-01.md", 3)],
+                              state={"judgements": {"plan:1": {"choice": "ok"}}})
+        self.says(state, f, "RUN handoff-done")
+
+    def test_its_plan_is_never_sized_again(self):
+        a = self.says(*self.child("HANDOFF", "M", "FEATURE", "wo-01.md", orders=orders(),
+                                  runs=[run("architect", "wo-01.md", 3)]), "JUDGE plan", "'<ok|keep|return>'")
+        self.assertNotIn("--lane", body(a))
+
+
+class Answers(Case):
+    """Explain on, and Jorge's answer at GATE-SPEC asks for a change: the architect amends, then the explanation is
+    rewritten with no new stop."""
+
+    def at(self, choice="return", explain=None, **judgements):
+        jud = {"plan:1": {"choice": "ok"}, "plan:2": {"choice": "ok"}, "plan:gate-spec@10": {"choice": choice}}
+        jud.update(judgements)
+        state = task("SPEC", "FEATURE", "L", explain=True, judgements=jud)
+        decided = said("GATE-SPEC", 10)
+        if explain:
+            decided.update(said("GATE-EXPLAIN", explain))
+        return state, facts("task.md", "context.md", "spec.md", "wo-01.md", "explain.md", "review/spec-precheck.md",
+                            orders=orders(), spec=spec(), precheck={"blocking": 0}, decided=decided,
+                            runs=[run("architect", "spec.md", 3), run("architect", "spec.md", 12)])
+
+    def test_a_return_rewrites_the_explanation_and_turns_it_off(self):
+        a = self.says(*self.at(), "RUN explain", "§1 to §3", "keep §4", "raise no stop")
+        self.assertEqual(a[2], f"python3 {SCRIPTS}/tempo_state.py set {DIR} --explain off")
+
+    def test_an_ok_turns_it_off_with_no_condition(self):
+        a = self.says(*self.at("ok"), "RUN explain")
+        self.assertEqual(a[2], f"python3 {SCRIPTS}/tempo_state.py set {DIR} --explain off")
+
+    def test_a_later_answer_to_gate_explain_is_judged_as_its_own(self):
+        a = self.says(*self.at(explain=20), "JUDGE answer")
+        self.assertIn("plan:explain@20", a[2])
+
+
+class MissingSource(Case):
+    def test_the_merge_and_the_plan_checks_name_the_rule(self):
+        self.says(task("EXPLORE", lane="M", judgements=judged(search="found", external="no")), facts("context.md"),
+                  "RUN explore-done", "after-stage.md 2.4")
+        self.says(task("HANDOFF", lane="M"), facts("task.md", "wo-01.md", orders=orders(),
+                                                   runs=[run("architect", "wo-01.md", 3)]),
+                  "JUDGE plan", "after-stage.md 2.4")
 
 
 class Unknown(unittest.TestCase):
