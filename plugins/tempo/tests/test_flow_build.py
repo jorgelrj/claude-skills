@@ -1159,6 +1159,83 @@ class OpenPlan(unittest.TestCase):
         self.assertEqual(build(s, f)[0], "AGENT wave")
 
 
+class Cleared(unittest.TestCase):
+    """Only a CLEARED order gets its order check or the chain: no builder of it in flight, its scope judged `pass` at
+    its head, and each deviation that is asked about judged at that head."""
+
+    THREE = ("RUN chain-forward", "RUN order-check-owed", "AGENT order-check")
+    CUT = ("CUT", "a step")
+
+    def at(self, lane="M", check=None, said=(), plan="return", flying=True, head=None, runs=(), **over):
+        """WO-01 DONE with a CUT line in its report, WO-02 to start after it."""
+        more = {"check": check} if check else {}
+        agents = {"a": agent("architect", "spec.md")} if flying else {}
+        s = state(lane=lane, agents=agents, judged=[*said, *([("plan:1", plan)] if plan else [])],
+                  orders={"WO-01": stored("WO-01", **more), "WO-02": stored("WO-02", "ISSUED")})
+        over.setdefault("git", {"WO-01": built("WO-01", head=head)})
+        over.setdefault("reports", {"WO-01": report("PASS", self.CUT)})
+        arch = [architect(12), *([architect(16, end=None)] if flying else [])]
+        return s, facts(CHAIN, runs=[builder("WO-01", 1), *runs, *arch], **over)
+
+    def scope(self, choice, head=SEVEN["WO-01"]):
+        return (f"scope:WO-01@{head}", choice)
+
+    def deviation(self, head=SEVEN["WO-01"]):
+        return (f"deviation:WO-01@{head}", "amended")
+
+    def test_an_order_not_cleared_gets_none_of_the_three(self):
+        short = {"a deviation not judged": [self.scope("pass")],
+                 "a scope judged fix": [self.scope("fix"), self.deviation()],
+                 "a scope judged amend": [self.scope("amend"), self.deviation()]}
+        for plan in ("return", None):
+            for name, judged in short.items():
+                for lane, check in (("M", None), ("L", None), ("L", "owed")):
+                    with self.subTest(f"{name}, plan {plan}, lane {lane}, check {check}"):
+                        over = {"judged": {code: 5 for code, _ in judged}}
+                        self.assertIsNone(beside(*self.at(lane, check, judged, plan, **over)))
+
+    def test_an_amendment_still_being_written_holds_the_order_under_a_settled_plan(self):
+        code = self.scope("amend")[0]
+        for lane, check in (("M", None), ("L", None), ("L", "owed")):
+            with self.subTest(f"lane {lane}, check {check}"):
+                a = beside(*self.at(lane, check, [self.scope("amend"), self.deviation()], "ok", judged={code: 14}))
+                self.assertNotIn(a and a[0], self.THREE)
+
+    def test_a_cleared_order_gets_each_of_the_three_while_the_plan_is_open(self):
+        judged = [self.scope("pass"), self.deviation()]
+        for lane, check, action in (("M", None, "RUN chain-forward"), ("L", None, "RUN order-check-owed"),
+                                    ("L", "owed", "AGENT order-check")):
+            with self.subTest(action):
+                a = beside(*self.at(lane, check, judged))
+                self.assertEqual(a and a[0], action)
+
+    def test_a_cleared_order_is_not_held_by_one_that_is_not(self):
+        s = state(orders={k: stored(k, check="owed") for k in TWO},
+                  judged=[*passed("WO-01", "WO-02"), ("plan:1", "return")], agents={"a": agent("architect", "spec.md")})
+        f = facts(TWO, git={k: built(k) for k in TWO}, reports={"WO-01": report("PASS", self.CUT)},
+                  runs=[architect(12), architect(16, end=None)])
+        a = beside(s, f)
+        self.assertEqual(a[0], "AGENT order-check")
+        self.assertNotIn("reviewer-order-01", text(a))
+        self.assertIn("reviewer-order-02", text(a))
+
+    def test_the_whole_way_from_a_cut_to_the_chain(self):
+        def now(check=None, said=(), head=None, **over):
+            return build(*self.at("L", check, said, "ok", False, head, **over))
+
+        self.assertEqual(now(said=[self.scope("pass")])[0], "JUDGE deviation")
+        new, seven = "9" * 40, "9" * 7
+        judged = [self.scope("pass"), self.deviation()]
+        self.assertEqual(now(said=judged, head=new)[0], "JUDGE scope")
+        judged.append(self.scope("pass", seven))
+        self.assertEqual(now(said=judged, head=new)[0], "JUDGE deviation")
+        judged.append(self.deviation(seven))
+        self.assertEqual(now(said=judged, head=new)[0], "RUN order-check-owed")
+        self.assertEqual(now("owed", judged, new)[0], "AGENT order-check")
+        a = now("owed", judged, new, runs=[order_check(8)], order_checks={"WO-01": {"blocking": 0}})
+        self.assertEqual(a[0], "RUN chain-forward")
+
+
 class Wave(unittest.TestCase):
     def start(self, blocking, files=("spec.md", "review/spec-precheck.md", "prompts/common.json")):
         return build(state(), facts(task_head="", files=frozenset(files), precheck={"blocking": blocking}))

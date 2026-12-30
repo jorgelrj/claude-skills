@@ -490,11 +490,25 @@ def scope(t):
     return None
 
 
+def _asked_lines(t, key):
+    """The deviation lines of the order's report that are asked about."""
+    return [(kind, x) for kind, x in (t.report(key) or {}).get("deviations") or []
+            if kind in ("CRITERION", "CONTENT", "CUT") or "now stale" in x]
+
+
+def _cleared(t, key):
+    """CLEARED, which its order check and the chain need: no builder of it in flight, its scope judged `pass` at its
+    head, and each deviation that is asked about judged at that head."""
+    g = t.git(key)
+    if not g or t.building(key) or t.judged(f"scope:{key}@{head7(g)}") != "pass":
+        return False
+    return not _asked_lines(t, key) or t.judged(f"deviation:{key}@{head7(g)}") is not None
+
+
 def deviation(t):
     do, codes = [], []
     for k in t.keys:
-        lines = [(kind, x) for kind, x in (t.report(k) or {}).get("deviations") or []
-                 if kind in ("CRITERION", "CONTENT", "CUT") or "now stale" in x]
+        lines = _asked_lines(t, k)
         if not lines or not t.open_for_check(k, "deviation"):
             continue
         code = f"deviation:{k}@{head7(t.git(k))}"
@@ -527,7 +541,7 @@ def _check_start(t, key):
 
 
 def order_check_owed(t):
-    keys = [k for k in _checkable(t) if not t.stored(k).get("check")]
+    keys = [k for k in _checkable(t) if not t.stored(k).get("check") and _cleared(t, k)]
     if not keys:
         return None
     do, then = [], []
@@ -542,7 +556,7 @@ def order_check_owed(t):
 
 def order_check(t):
     keys = [k for k in t.keys if t.stored(k).get("check") == "owed" and k not in t.facts["order_checks"]
-            and t.git(k) and t.done(k) and not t.flight(f"order-{_nn(k)}.md")]
+            and t.done(k) and _cleared(t, k) and not t.flight(f"order-{_nn(k)}.md")]
     if not keys:
         return None
     do = []
@@ -607,12 +621,9 @@ def chain_forward(t):
         alone = [x for x in t.keys if t.depth[x] == t.depth[k]] == [k]
         later = [x for x in t.dependents(k) if t.depth[x] == t.depth[k] + 1]
         g = t.git(k)
-        if not (alone and later and g and t.done(k) and not g["in_task"] and not t.building(k)):
+        if not (alone and later and g and t.done(k) and not g["in_task"] and _cleared(t, k)):
             continue
         if any(t.done(x) for x in later) or t.unfixed(k):
-            continue
-        code = head7(g)
-        if t.judged(f"scope:{k}@{code}") != "pass":
             continue
         if k in _checkable(t) and not t.stored(k).get("check"):
             continue
