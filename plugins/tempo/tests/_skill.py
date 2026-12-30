@@ -6,8 +6,12 @@ ORCH = Path(__file__).resolve().parents[1] / "skills" / "orchestrator"
 
 
 def orchestrator():
-    """references/*.md, then SKILL.md: a search for a rule's number finds its full text before the line that points at it."""
-    files = [*sorted((ORCH / "references").glob("*.md")), ORCH / "SKILL.md"]
+    """references/*.md, then SKILL.md: a search for a rule's number finds its full text before the line that points at it.
+
+    references/start.md comes last of the references: it holds pointers of its own (1.10.2.2), which follow the full rule.
+    """
+    files = sorted((ORCH / "references").glob("*.md"), key=lambda p: (p.name == "start.md", p.name))
+    files.append(ORCH / "SKILL.md")
     return "\n".join(p.read_text(encoding="utf-8") for p in files)
 
 

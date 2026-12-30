@@ -2971,6 +2971,17 @@ def read_stored(dir):
         return _load(db, row)
 
 
+def claimed(dir):
+    """Whether `dir` is claimed and holds no state yet. It reads as `read_stored` does and records nothing."""
+    _require_import()
+    holder, folder, p = _place(dir)
+    if not _there(p):
+        return False
+    with _backend().read() as db:
+        row = _row_at(db, holder, folder)
+        return bool(row) and row["status"] == CLAIMED and _holds(row, _read_marker(p))
+
+
 def read_by_marker(dir):
     """For a hook: the state of the task that the Marker of `dir` names, at a place the store has not recorded, as after
     a move. None with no Marker, for a task the store does not hold or that has no state, and for a copy of a task's
