@@ -4,7 +4,6 @@ It does no input or output and imports only tempo_say. STAGES: {stage: decide(st
 why)}. `facts` is what tempo_facts.gather gives, plus `dir`, `label`, `claimed`, `scripts`, `skill`, `held` and
 `ready`. Each step is one function that answers, or gives None when it is not owed; the first that answers wins. A fact
 that is None gives `READ unplaced`, never a step past it. NEEDS: the facts a stage always reads. RULES: the ledger rows.
-fast_steps(state, facts): the lines a READ answer of REVIEW or QA gets while the fast lane is on.
 
 A DO line that starts with a command is that command alone, so it can be run as printed.
 """
@@ -934,18 +933,6 @@ def write_order(state, facts):
     return "RUN write-order", do, move, "the fast lane has no Work Order yet"
 
 
-def fast_steps(state, facts):
-    """The lines a READ answer of REVIEW or QA gets while the fast lane is on."""
-    if not state.get("fast"):
-        return []
-    out = [f"fast lane: the review and the criteria are steps 5 and 6 of {ref(facts, 'fast-lane.md')}"]
-    if state.get("keep_lane"):
-        return [*out, "Jorge set the lane: nothing moves this task to lane M"]
-    command, tell = to_lane_m(state, facts, ["<the reasons>"])[1]
-    return [*out, "WHEN a HIGH finding is confirmed, or one still blocks after one fix, move to lane M:",
-            command, tell]
-
-
 # ---------- the stages ----------
 
 def _not_moved(state, facts, flow):
@@ -1196,7 +1183,7 @@ RULES = {
     **rules("CHECK", f"{_HERE}.leave_fast", (
         ("3.1.1 Move at repro", "NOT REPRODUCED or a behaviour change moves to lane M"),
     )),
-    **rules("PRINT", f"{_HERE}.fast_steps", (
+    **rules("PRINT", "tempo_flow_review.to_lane_m", (
         ("3.1.1 Move at review", "a confirmed HIGH, or a block after one fix, moves to lane M"),
     )),
     **rules("AGENT", "references/fast-lane.md", (

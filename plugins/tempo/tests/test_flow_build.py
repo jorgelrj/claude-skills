@@ -428,13 +428,24 @@ class Build(unittest.TestCase):
         s, f = self.round("REVIEW")
         self.assertEqual(build(s, f)[0], "AGENT fix")
 
+    def test_the_fix_round_reads_every_file_of_the_round(self):
+        both = ["findings-qa-0.md", "findings-r3.md"]
+        for files, named in ((both, both), (both[:1], both[:1]), (None, ["findings-r1.md"])):
+            for small, action in ((False, "AGENT amend-findings"), (True, "AGENT fix")):
+                s, f = self.round("REVIEW", small)
+                if files is not None:
+                    f["fix_round"].update(file=files[0], files=files)
+                a = build(s, f)
+                self.assertEqual(a[0], action, files)
+                self.assertEqual(re.findall(r"--input \S*/(findings-[\w-]+\.md)", text(a)), named, (action, files))
+
     def test_a_large_review_fix_and_a_qa_failure_are_amended_first(self):
         for source, small in (("REVIEW", False), ("QA", True), ("QA", False)):
             s, f = self.round(source, small)
             a = build(s, f)
             self.assertEqual(a[0], "AGENT amend-findings", source)
             self.assertIn("--mode AMEND", text(a))
-            self.assertIn(f"read {SKILL}/SKILL.md §3.10 step 5.3", text(a))
+            self.assertIn(f"read {SKILL}/references/review.md, 3.10.5.3", text(a))
             self.assertNotIn("build.md", text(a))
             f["runs"].append({"label": "architect", "output": f"{DIR}/spec.md", "position": 11, "end": 12})
             s["judgements"]["plan:1"] = {"choice": "ok", "why": "w", "at": ""}
@@ -676,7 +687,7 @@ class Integrate(unittest.TestCase):
         self.s["overlap"] = {"head": TASK, "files": {}, "took": None}
         a = integrate(self.s, self.facts(integrate_run=self.run_("ended", 3)))
         self.assertEqual(a[0], "AGENT review-beside")
-        for words in ("§3.10", f"tempo_state.py bump {DIR} review", "--max 5", "--kind LAST"):
+        for words in ("references/review.md (3.10)", f"tempo_state.py bump {DIR} review", "--max 5", "--kind LAST"):
             self.assertIn(words, text(a))
         self.assertNotIn("--merge-only", text(a))
 

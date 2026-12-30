@@ -111,7 +111,7 @@ def note(d, s, held):
     if s is None:
         return (f"- {d.name} ({d.as_posix()}): claimed, with no state yet. Run {command}: it prints the `init` that is "
                 "owed. The request is in this conversation.")
-    moved = s.get("stage") in tempo_flow.STAGES and s.get("flow") not in tempo_flow.FLOW_SECTIONS
+    moved = tempo_flow.has_rule(s)
     secs = [] if moved else tempo_flow.sections(s)
     named = [f"§{x}" for x in secs if x not in tempo_flow.REMOVED]
     where = [] if moved else [f"{', '.join(named)} and §4" if named else "§4"]

@@ -57,4 +57,35 @@ EXPLAINED = {
     ("HANDOFF", "agents", "set"): ("DEPARTED", "10.4", "the person stopped the run while the architect ran"),
     ("HANDOFF", "architect", "set"): ("MISSING-INPUT", "3.7 Call", "the orders of a slice were written by its parent's "
                                       "plan, which its own log does not hold"),
+    # The stages after the integrate: each mismatch there is a `WAIT agents` while the log shows the run going on.
+    ("REVIEW", "agents", "agent"): ("MISSING-INPUT", "3.10.4", "which lenses a round owes is read from the diff, which "
+                                    "no log holds; the other starts were roles of the older flow, or a QA, an architect "
+                                    "or a builder beside entries it had not taken off"),
+    ("REVIEW", "agents", "set"): ("OLD-FLOW", "2.5", "the older flow kept its Next action, or moved the stage, beside "
+                                  "running agents; a moved stage reads no Next action, and some runs were stopped"),
+    ("REVIEW", "agents", "decide"): ("OLD-FLOW", "2.5", "a choice at a stop was recorded while agents were still "
+                                     "listed; it is no step of the stage"),
+    ("REVIEW", "agents", "wait"): ("OLD-FLOW", "2.5", "a question was raised while an agent was listed; it is no step "
+                                   "of the stage"),
+    ("REVIEW", "agents", "bump"): ("OLD-FLOW", "3.10.1", "the older flow counted a round while an integrate or a "
+                                   "reviewer of the round before was still listed"),
+    ("QA", "agents", "agent"): ("OLD-FLOW", "2.7", "QA was started while an agent that had replied was still listed: "
+                                "the older flow took entries off late"),
+    ("QA", "agents", "set"): ("OLD-FLOW", "2.5", "the older flow kept its Next action beside a running QA or moved the "
+                              "stage beside entries still listed; one run was stopped"),
+    ("QA", "agents", "wait"): ("OLD-FLOW", "2.5", "a question was raised while entries were still listed; it is no step "
+                               "of the stage"),
+    ("SHIP", "agents", "agent"): ("OLD-FLOW", "3.12 Audit", "the audit and the fold were agents of the older flow, "
+                                  "started beside entries it had not taken off"),
+    ("SHIP", "agents", "reviews"): ("OLD-FLOW", "2.7", "the audit's record was written while an agent that had replied "
+                                    "was still listed"),
+    **{("SHIP", "agents", event): ("OLD-FLOW", "2.7", "the PR, the stage, the sync or the Next action was written beside "
+                                   "entries the older flow took off only at the end; some runs were stopped")
+       for event in ("set", "synced")},
+    ("SHIP", "agents", "decide"): ("OLD-FLOW", "2.5", "an accept of the audit was recorded while entries were still "
+                                   "listed; it is no step of the stage"),
+    ("SHIP", "agents", "wait"): ("OLD-FLOW", "2.5", "a question was raised while entries were still listed; it is no "
+                                 "step of the stage"),
+    **{("CI-WAIT", "agents", event): ("OLD-FLOW", "2.7", "a CI round or the end of the task went on beside entries the "
+                                      "older flow had not taken off") for event in ("agent", "pr", "set")},
 }
