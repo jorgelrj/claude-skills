@@ -36,7 +36,7 @@ sys.stderr.write("no pull requests found\\n"); sys.exit(1)
 
 class Base(unittest.TestCase):
     def setUp(self):
-        self.tmp = Path(tempfile.mkdtemp())
+        self.tmp = Path(tempfile.mkdtemp()).resolve()  # distill prints real paths (macOS: /var is a link)
         self.addCleanup(shutil.rmtree, self.tmp, True)
         (self.tmp / "bin").mkdir()
         (self.tmp / "bin" / "gh").write_text(GH)

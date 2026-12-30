@@ -48,7 +48,7 @@ With uv, the script installs PyYAML and jsonschema by itself. Without it, run it
 | `distill` | `suggest_after`, `abandoned_after_days`, `stale_after_days` (idle days before `/tempo:stale` counts a task as idle, 0 = off), `archive_days`. |
 | `fleet` | How `/tempo:fleet` runs its workers ([below](#fleet)). |
 | `notify` | Alerts when a run waits on you: Pushover, Slack, desktop, reminders, quiet hours, the digest ([below](#notify)). |
-| `campaign` | How `/tempo:campaign` schedules its nodes: weights, machine holds, retries and caps ([below](#campaign)). |
+| `campaign` | How `/tempo:campaign` schedules its nodes: weights, machine holds, retries and caps. Its machine hold keys also hold a fleet's new workers ([below](#campaign)). |
 | `state` | `db`: where the control state database lies ([below](#state-database)). |
 
 `gates.fast_lane: true` sends every small, clear request through the [fast lane](flows.md#the-fast-lane); the default is false, and `--fast` or `--no-fast` decides for one request. `gates.full_bars` is gone: tasks run only affected tests. `check` prints a `NOTE:` line for it, and it changes nothing.
@@ -125,7 +125,7 @@ Read by `tempo_notify.py` (through `tempo_config.py notify-settings`) each time 
 
 ## Campaign
 
-Read by `tempo_campaign.py` from the campaign's repo at `start`, and kept in the campaign: a later edit does not reach a campaign that runs. Raise its caps with `/tempo:campaign resume <ID> --max-usd N --max-hours N`; `resume <ID>` also takes a changed `limits.max_parallel_tasks`. Most describe this machine, so they belong in `config.local.yaml`. The fleet's `limits.max_parallel_tasks` still caps the workers underneath. The exact rules are in `skills/config/SKILL.md` §2.12; the campaign itself is in [campaign.md](campaign.md).
+Read by `tempo_campaign.py` from the campaign's repo at `start`, and kept in the campaign: a later edit does not reach a campaign that runs. `tempo_fleet.py` also reads `min_free_pct`, `swap_growth_mb`, `max_swap_pct`, `critical_swap_pct`, `max_load` and `hold_max_minutes` from each worker's repo at its `start`, and keeps them in the worker's record ([a busy machine](fleet.md#a-busy-machine)). Raise its caps with `/tempo:campaign resume <ID> --max-usd N --max-hours N`; `resume <ID>` also takes a changed `limits.max_parallel_tasks`. Most describe this machine, so they belong in `config.local.yaml`. The fleet's `limits.max_parallel_tasks` still caps the workers underneath. The exact rules are in `skills/config/SKILL.md` §2.12; the campaign itself is in [campaign.md](campaign.md).
 
 | Key | Default | Sets |
 |---|---|---|
@@ -136,11 +136,11 @@ Read by `tempo_campaign.py` from the campaign's repo at `start`, and kept in the
 | `campaign.retries` | 1 | automatic retries of a failed node (none for `run ended with no task folder`) |
 | `campaign.max_usd`, `max_hours` | unset | caps on the campaign's USD (a node's headless runs' cost, else the session cost its hc or tmux worker's status line keeps) and wall-clock hours |
 | `campaign.poll_seconds`, `pr_poll_seconds` | 60, 120 | how often the supervisor looks, and how often it reads one node's PRs |
-| `campaign.min_free_pct`, `swap_growth_mb`, `max_load` | 10, 512, 2.0 | hold new starts under this free memory (on macOS the share of free + inactive + speculative pages, on Windows the available physical memory), over this swap growth in 5 minutes, or over this load per CPU (0 turns each off; Windows has no swap or load reading, so only `min_free_pct` holds there) |
-| `campaign.max_swap_pct`, `critical_swap_pct` | 60, 100 | used swap as a percent of installed memory: at the first, hold new starts; at the second, also pause heavy and QA nodes until swap is back under the first, or has stayed under the second for `hold_max_minutes` (0 turns each off) |
+| `campaign.min_free_pct`, `swap_growth_mb`, `max_load` | 10, 512, 1.5 | hold new starts (a campaign's nodes, and a [fleet's new workers](fleet.md#a-busy-machine)) under this free memory (on macOS the share of free + inactive + speculative pages, on Windows the available physical memory), over this swap growth in 5 minutes, or over this load per CPU (0 turns each off; Windows has no swap or load reading, so only `min_free_pct` holds there) |
+| `campaign.max_swap_pct`, `critical_swap_pct` | 60, 100 | used swap as a percent of installed memory: at the first, hold new starts; at the second, also pause heavy and QA nodes until swap is back under the first, or has stayed under the second for `hold_max_minutes`; at the second a fleet starts no held worker anyway either (0 turns each off) |
 | `fleet.preflight` | `list` | the process sweep before a campaign or fleet launches: `off`, `list` or `stop-leftovers` |
 | `campaign.max_emulators` | 1 | hold heavy nodes while this many emulators or simulators are in use, the campaign's heavy nodes at work at BUILD, INTEGRATE, QA or JOINT-QA included, not at CI-WAIT, in review or waiting on you (0 turns it off) |
-| `campaign.hold_max_minutes` | 30 | after this long held with nothing of the campaign running, start one node anyway (a usage limit is the LIMIT state, which starts nothing). It also ends the one-at-a-time rule of an unknown usage this long after the readings went stale while the campaign ran |
+| `campaign.hold_max_minutes` | 30 | after this long held with nothing of the campaign running, start one node anyway; a fleet starts one held worker after this long with no other worker in a running slot (a usage limit is the LIMIT state, which starts nothing). It also ends the one-at-a-time rule of an unknown usage this long after the readings went stale while the campaign ran |
 | `campaign.usage_max_pct` | `{five_hour: 95, seven_day: 95}` | at or above this plan usage the campaign is LIMIT: nothing new starts, running nodes are paused (`limit_pause_running`), and it goes on at that window's reset (one number sets both; null turns the usage rules off, the unknown-usage rule too) |
 | `campaign.usage_stale_minutes` | 15 | a usage reading older than this is unknown: one node at a time until a fresh one comes, for `hold_max_minutes` at most |
 | `campaign.limit_max_waits` | 3 | resets the campaign waits out for a worker the fleet gave up on (usage limit), resuming it at each, before it needs you |

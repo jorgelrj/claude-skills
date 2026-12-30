@@ -4,6 +4,7 @@ import io
 import os
 import sys
 import types
+import warnings
 from unittest import mock
 
 
@@ -14,6 +15,10 @@ def run_main(main_fn, argv, env=None, cwd=None, patches=(), use_sys_argv=False):
     old_cwd = os.getcwd()
     str_argv = [str(a) for a in argv]
     with contextlib.ExitStack() as stack:
+        # a script run as its own process does not print ResourceWarning; under unittest a supervisor it spawns and leaves
+        # running would put one in the captured stderr
+        stack.enter_context(warnings.catch_warnings())
+        warnings.filterwarnings("ignore", r"subprocess \d+ is still running", ResourceWarning)
         if env is not None:
             stack.enter_context(mock.patch.dict(os.environ, env, clear=True))
         if use_sys_argv:
