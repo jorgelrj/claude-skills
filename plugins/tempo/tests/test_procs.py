@@ -232,8 +232,9 @@ class HandSessions(unittest.TestCase):
 
 class Children(unittest.TestCase):
     def test_a_services_teardown_skips_running_children(self):
-        tmp = Path(tempfile.mkdtemp(prefix="tempo-procs-test-"))
+        tmp = Path(tempfile.mkdtemp(prefix="tempo-procs-test-")).resolve()  # the store keeps a child's real path
         self.addCleanup(shutil.rmtree, tmp, True)
+        state_seed.use(self, tmp / "cache")
         kids = {}
         for name, status in (("a", "RUNNING"), ("b", "WAITING-ON-JORGE"), ("c", "DONE")):
             (tmp / name).mkdir()
