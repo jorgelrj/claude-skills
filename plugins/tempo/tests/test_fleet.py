@@ -224,7 +224,8 @@ json.dump(sc, open(f, "w"))
 msg = sys.argv[sys.argv.index("-p") + 1] if "-p" in sys.argv else ""
 open(os.path.join(d, "claude-calls.jsonl"), "a").write(json.dumps({"argv": sys.argv[1:], "msg": msg, "kind": kind,
     "env": {k: os.environ.get(k) for k in ("TEMPO_FLEET", "TEMPO_FLEET_CI", "CLAUDE_CODE_PRINT_BG_WAIT_CEILING_MS",
-                                           "ENABLE_CLAUDEAI_MCP_SERVERS", "CLAUDE_CODE_DISABLE_ADVISOR_TOOL")}}) + "\n")
+                                           "ENABLE_CLAUDEAI_MCP_SERVERS", "CLAUDE_CODE_DISABLE_ADVISOR_TOOL",
+                                           "TEMPO_FLEET_ADMITTED")}}) + "\n")
 def out(o):
     print(json.dumps(o), flush=True)
 def st(*a):
@@ -378,8 +379,11 @@ class Base(unittest.TestCase):
                     "TEMPO_NOTIFY_FILE": str(self.tmp / "notify.yaml"), "TEMPO_PUSHOVER_API": "http://127.0.0.1:9",
                     "TEMPO_SLACK_API": "http://127.0.0.1:9/api", "TEMPO_LOCK_DIR": str(self.tmp / "locks"), "STATE_PY": str(SCRIPTS / "tempo_state.py"),
                     "TEMPO_FLEET_POLL": "0.05", "TEMPO_FLEET_LIMIT_MARGIN": "0", "TEMPO_FLEET_CI_MAX": "5",
-                    "CLAUDE_CONFIG_DIR": str(self.tmp / "claude-home")}
-        for k in ("TEMPO_FLEET", "TEMPO_FLEET_NOTIFY", "TEMPO_NOTIFY_SYNC", "TEMPO_NOTIFY_NOW",
+                    "CLAUDE_CONFIG_DIR": str(self.tmp / "claude-home"),
+                    # a calm fake machine: no test reads this machine's load, which would queue its workers
+                    "TEMPO_CAMPAIGN_MACHINE": str(self.tmp / "signals.json")}
+        self.signals()
+        for k in ("TEMPO_FLEET", "TEMPO_FLEET_ADMITTED", "TEMPO_FLEET_NOTIFY", "TEMPO_NOTIFY_SYNC", "TEMPO_NOTIFY_NOW",
                   "TEMPO_PUSHOVER_USER_KEY", "TEMPO_PUSHOVER_APP_TOKEN", "TEMPO_SLACK_WEBHOOK_URL",
                   "TEMPO_SLACK_BOT_TOKEN", "TEMPO_SLACK_CHANNEL"):
             self.env.pop(k, None)
@@ -398,6 +402,10 @@ class Base(unittest.TestCase):
         # after the patches, so it runs before they stop: while the registry is still this test's (#222)
         self.addCleanup(self.kill_supervisors)
         tempo_fleet.Headless.proc = None
+
+    def signals(self, **signals):
+        """What the fake machine says (tempo_machine.machine); a signal not given holds nothing."""
+        put(self.tmp / "signals.json", json.dumps(signals))
 
     def notifier_on(self):
         """For a test that asserts what the notifier sent: every other test runs with TEMPO_NOTIFY=0. The notifier then
@@ -4767,7 +4775,7 @@ class UnreadableAfterAnAction(Base):
 
     def start(self, after):
         with mock.patch.object(tempo_fleet, "resolve_config",
-                               lambda repo: (dict(tempo_fleet.DEFAULTS), 3, [])), \
+                               lambda repo: (dict(tempo_fleet.DEFAULTS), 3, [], None)), \
                 mock.patch.dict(os.environ, TEMPO_FLEET_HANDSHAKE="1"):
             return self.run_main("start", "K-2", "--repo", self.repo, "--", "add a thing", after=after)
 
@@ -5733,6 +5741,137 @@ class MachineCap(Base):
         self.cap_machine(1)
         self.assertEqual(tempo_fleet.slot_wait(self.record("Q-1", status="QUEUED", cap=1)),
                          "slot: 1 of 1 tasks running (K-2), repo limit")
+
+class MachineHold(Base):
+    """A fleet holds new workers while the machine is saturated, as a campaign does (#392)."""
+
+    HOLD = {"min_free_pct": 10, "swap_growth_mb": 512, "max_swap_pct": 60, "max_load": 1.5, "hold_max_minutes": 30}
+
+    def setUp(self):
+        super().setUp()
+        # for the tests that call queue_step themselves: their other workers have no supervisor process
+        self.alive = mock.patch.object(tempo_fleet, "sup_alive", lambda r: True)
+
+    def step(self, rec):
+        """One queue_step with the launch faked: (whether it launched, the record after)."""
+        with self.alive, mock.patch.object(tempo_fleet, "launch") as launched:
+            tempo_fleet.queue_step(rec)
+        return launched.called, tempo_fleet.load(rec["key"])
+
+    def queued(self, key="K-1", **fields):
+        return self.record(key=key, status="QUEUED", backend="headless", **{"machine": dict(self.HOLD), **fields})
+
+    def queued_lines(self, key="K-1"):
+        return [x.split("queued: ", 1)[1] for x in tempo_fleet.log_path(key).read_text().splitlines() if "queued: " in x]
+
+    def test_a_new_worker_queues_on_a_loaded_machine_and_starts_once_it_is_calm(self):
+        self.signals(load_per_cpu=2.3)
+        out = self.fleet("start", "K-1", "--repo", self.repo, "--", "add x")
+        self.assertIn("K-1  QUEUED", out)
+        self.assertIn("machine: load: 2.3 per CPU (max 1.5)", out)
+        self.assertEqual(tempo_fleet.load("K-1")["machine"], self.HOLD)
+        self.signals(load_per_cpu=0.2)
+        self.until("K-1", {"RUNNING"})
+
+    def test_the_repo_s_campaign_keys_are_the_fleet_s(self):
+        self.config("campaign:\n  max_load: 3\n  min_free_pct: 20\n  hold_max_minutes: 5\n")
+        self.signals(load_per_cpu=2.3, free_pct=15)
+        self.assertIn("machine: memory: 15% free (min 20)", self.fleet("start", "K-1", "--repo", self.repo, "--", "x"))
+        self.assertEqual(tempo_fleet.load("K-1")["machine"],
+                         {**self.HOLD, "max_load": 3, "min_free_pct": 20, "hold_max_minutes": 5})
+        self.signals(load_per_cpu=2.3, free_pct=50)
+        self.until("K-1", {"RUNNING"})
+
+    def test_a_campaign_s_worker_is_not_held_again_and_the_mark_stays_out_of_its_session(self):
+        self.signals(load_per_cpu=9)
+        self.env["TEMPO_FLEET_ADMITTED"] = "1"
+        with mock.patch.dict(os.environ, {"TEMPO_FLEET_ADMITTED": "1"}):
+            self.fleet("start", "K-1", "--repo", self.repo, "--backend", "headless", "--", "add x")
+        self.until("K-1", {"DONE"})
+        self.assertIsNone(tempo_fleet.load("K-1")["machine"])
+        (call,) = self.calls()
+        self.assertIsNone(call["env"]["TEMPO_FLEET_ADMITTED"])
+
+    def test_only_a_new_worker_is_held(self):
+        self.signals(load_per_cpu=9)
+        launched, _ = self.step(self.queued(runs=[{"start": 1, "end": 2}], pending="/tempo:resume T-001 ci-verdict: RED"))
+        self.assertTrue(launched)
+
+    def test_a_record_of_an_older_version_holds_nothing(self):
+        self.signals(load_per_cpu=9, free_pct=1)
+        launched, _ = self.step(self.record(status="QUEUED", backend="headless"))
+        self.assertTrue(launched)
+
+    def test_a_reason_whose_numbers_change_is_logged_once(self):
+        self.signals(load_per_cpu=2.3)
+        launched, rec = self.step(self.queued())
+        sig = tempo_fleet.watch_sig(rec, None, rec["status"])
+        self.signals(load_per_cpu=4.1)
+        _, rec = self.step(rec)
+        self.assertFalse(launched)
+        self.assertEqual(rec["reason"], "machine: load: 4.1 per CPU (max 1.5)")
+        self.assertEqual(self.queued_lines(), ["machine: load: 2.3 per CPU (max 1.5)"])
+        self.assertEqual(tempo_fleet.watch_sig(rec, None, rec["status"]), sig)
+        self.signals(free_pct=4)
+        self.step(rec)
+        self.assertEqual(self.queued_lines()[1:], ["machine: memory: 4% free (min 10)"])
+
+    def test_a_full_slot_is_named_before_the_machine(self):
+        self.signals(load_per_cpu=9)
+        self.record(key="B-0", status="RUNNING")
+        launched, rec = self.step(self.queued(cap=1))
+        self.assertFalse(launched)
+        self.assertIn("slot: 1 of 1", rec["reason"])
+
+    def test_swap_that_grew_between_polls_holds(self):
+        self.signals(swap_mb=100)
+        rec = self.queued(cap=1)
+        self.record(key="B-0", status="RUNNING")
+        _, rec = self.step(rec)  # no place yet: the sample is kept all the same
+        self.assertEqual([x[1] for x in rec["swap"]], [100])
+        tempo_fleet.update("B-0", status="DONE")
+        self.signals(swap_mb=900)
+        later = time.time() + 400
+        with mock.patch.object(tempo_fleet, "now", lambda: later):
+            launched, rec = self.step(rec)
+        self.assertFalse(launched)
+        self.assertEqual(rec["reason"], "machine: swap: grew 800 MB in 6 min (max 512)")
+
+    def held(self, ago, seen=0, **fields):
+        """A new worker the machine has held for `ago` seconds, last looked at `seen` seconds ago."""
+        t = time.time()
+        return self.queued(held={"since": t - ago, "seen": t - seen}, **fields)
+
+    def test_held_too_long_with_no_other_worker_running_one_starts_anyway(self):
+        self.signals(load_per_cpu=9)
+        self.assertFalse(self.step(self.held(29 * 60))[0])
+        self.record(key="P-1", status="PAUSED")  # parked: it runs nothing
+        launched, rec = self.step(self.held(31 * 60))
+        self.assertTrue(launched)
+        self.assertNotIn("held", rec)
+        self.assertIn("held too long: started anyway", tempo_fleet.log_path("K-1").read_text())
+
+    def test_the_clock_of_a_held_worker_runs_only_while_no_other_worker_has_a_session(self):
+        self.signals(load_per_cpu=9)
+        self.record(key="B-0", status="RUNNING")
+        launched, rec = self.step(self.held(31 * 60))
+        self.assertFalse(launched)
+        self.assertIsNone(rec.get("held"))
+        tempo_fleet.update("B-0", status="DONE")
+        launched, rec = self.step(rec)
+        self.assertFalse(launched)  # it starts now
+        self.assertLess(time.time() - rec["held"]["since"], 60)
+
+    def test_hold_max_minutes_0_never_starts_one(self):
+        self.signals(load_per_cpu=9)
+        self.assertFalse(self.step(self.held(10 ** 6, machine={**self.HOLD, "hold_max_minutes": 0}))[0])
+
+    def test_time_nobody_looked_is_no_hold(self):
+        self.signals(load_per_cpu=9)
+        launched, rec = self.step(self.held(3600, seen=1800))  # the machine slept, or the supervisor was down
+        self.assertFalse(launched)
+        self.assertLess(time.time() - rec["held"]["since"], 60)
+
 
 if __name__ == "__main__":
     unittest.main()

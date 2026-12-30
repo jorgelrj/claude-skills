@@ -149,6 +149,7 @@ All are Python, standard library only, except `tempo_config.py` (PyYAML, jsonsch
 | `orchestrator/scripts/tempo_inv.py` | `find` lists a ticket's investigations; `check` says which answers are stale at a run's head. Writes nothing |
 | `orchestrator/scripts/tempo_fleet.py` | the fleet: starts, supervises, answers, resumes and stops worker sessions through hc, tmux or headless `claude -p` ([fleet.md](fleet.md#inside)) |
 | `orchestrator/scripts/tempo_campaign.py` | the campaign: checks a plan, and its supervisor starts each node through the fleet when its edges are met and the machine has room; status, watcher, replan, retry, skip ([campaign.md](campaign.md#inside)) |
+| `orchestrator/scripts/tempo_machine.py` | the machine reading and the hold rule shared by the campaign's admission and the fleet's new workers ([fleet.md](fleet.md#a-busy-machine)) |
 | `orchestrator/scripts/tempo_usage.py` | the account's plan usage: fleet workers run `tempo_usage.py record` as their status line, which keeps the 5-hour and 7-day `rate_limits` in the store; headless runs' rate-limit events go there too; the campaign reads them ([campaign.md](campaign.md#stops-resumes-and-usage-limits)). `runs` reads the agents' transcripts and prints what each task used |
 | `orchestrator/scripts/tempo_os.py` | the calls that differ between macOS, Linux and native Windows |
 | `config/scripts/tempo_config.py` | checks, merges and renders the config: names, commands, bars, targets, QA surfaces, setup, docs, tickets, sync |

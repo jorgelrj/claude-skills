@@ -56,7 +56,7 @@ Prerequisites: `gh` signed in, and the tempo plugin installed at user scope, so 
 
 | Status | Means | Holds a slot |
 |---|---|---|
-| QUEUED | waits for a slot, a dependency or the account's usage limit; the reason says which | no |
+| QUEUED | waits for a slot, a dependency, the account's usage limit or, a new worker, a [busy machine](#a-busy-machine); the reason says which | no |
 | RUNNING | the session is working | yes |
 | WAITING | the task asked you a question (a workspace task's child or a split task's slice included, and a PR that is stuck). A question whose answer was not used is WAITING again, with why ([Answers that were not used](#answers-that-were-not-used)) | no |
 | BLOCKED | the session shows a dialog or permission prompt: attach to it. Also when a usage limit's reset could not type its resume past a dialog: the fleet types it once the dialog is gone | yes |
@@ -69,6 +69,12 @@ Prerequisites: `gh` signed in, and the tempo plugin installed at user scope, so 
 | ORPHANED | shown by `status` when a worker's supervisor died: run `repair`. The record keeps the slot its stored status held: a starting, running or blocked worker keeps it while its session lives (one that cannot be probed counts as alive) and frees it once the worker is known ended; a relaunching or paused worker keeps it until `repair` or its end, whatever its process does | as its stored status: yes when starting, running, blocked, relaunching or paused, else no |
 
 At most `limits.max_parallel_tasks` workers (default 3) of one repo (linked worktrees included) hold a slot at once; other repos' workers do not count against it. The optional [machine-wide cap](config.md#machine-wide-cap) also limits every repo's workers together with the sessions you started by hand, and holds back the same starts. A queued worker's reason names the limit it waits on (`repo limit` or `machine-wide limit`) and who holds the slots. A worker that comes back on its own (a headless worker's CI verdict, a usage limit's reset) waits for a slot, and for the account's usage limit, as a queued worker does. A worker you resume runs at once, even over the cap, and so does one you answer. The exception is an answer to a question over 10 minutes old while no slot is free: it is kept (`HELD:`), and the fleet sends it once a slot is. Through a campaign (`/tempo:campaign answer` or `resume`), a node that holds no slot waits for one: the command is sent when admission lets it (see [campaign.md](campaign.md#answer-resume-stop)). An hc or tmux worker's own CI watcher wakes its session without the fleet, so its CI rounds run even over the cap.
+
+### A busy machine
+
+A new worker also waits while the machine is saturated, on the rules of a campaign's [machine hold](campaign.md#weights-and-holds): free memory under `campaign.min_free_pct` (10), used swap at or above `campaign.max_swap_pct` (60) percent of installed memory or grown by `campaign.swap_growth_mb` (512) in 5 minutes, or a load per CPU over `campaign.max_load` (1.5). Its line says which, for example `machine: load: 2.3 per CPU (max 1.5)`. The fleet reads these `campaign.*` keys, and `hold_max_minutes`, from the worker's repo at `start`. When the hold has lasted `campaign.hold_max_minutes` (30) while no other fleet worker had a live session (a PAUSED one does not count), one worker starts anyway; 0 never starts one. The swap growth is measured from the readings taken while the worker is queued, so it can hold only after 5 minutes of queueing.
+
+Only new workers are held: a resume, an answer, a usage limit's reset and a CI verdict's new run are not. A campaign's workers are not held here, since the campaign holds its nodes itself, and a worker queued by an older version is not held. On Windows only free memory is read.
 
 ## Answer, resume, stop
 

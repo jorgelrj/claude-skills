@@ -1480,7 +1480,7 @@ class Admission(Base):
 
     def test_load_and_swap_growth_hold(self):
         s = tc.merge_settings({})
-        self.assertEqual(tc.machine_hold({"load_per_cpu": 2.5}, s, [], 1000), "load: 2.5 per CPU (max 2)")
+        self.assertEqual(tc.machine_hold({"load_per_cpu": 2.5}, s, [], 1000), "load: 2.5 per CPU (max 1.5)")
         t = 10000
         self.assertIsNone(tc.machine_hold({"swap_mb": 900}, s, [[t - 100, 0]], t))  # no sample 5 min old yet
         self.assertEqual(tc.machine_hold({"swap_mb": 900}, s, [[t - 400, 100], [t - 100, 800]], t),
