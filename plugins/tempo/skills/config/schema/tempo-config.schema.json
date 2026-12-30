@@ -537,7 +537,7 @@
     "campaign": {
       "type": "object",
       "additionalProperties": false,
-      "description": "How tempo_campaign.py runs a campaign (/tempo:campaign, orchestrator 0.23). Read from the campaign's repo at start and stored in the campaign; most belong in config.local.yaml, since they describe this machine. The fleet's limits.max_parallel_tasks still caps workers underneath.",
+      "description": "How tempo_campaign.py runs a campaign (/tempo:campaign, orchestrator 0.23). Read from the campaign's repo at start and stored in the campaign; the fleet also reads min_free_pct, swap_growth_mb, max_swap_pct, critical_swap_pct, max_load and hold_max_minutes from each worker's repo at its start and stores them in the worker's record; most belong in config.local.yaml, since they describe this machine. The fleet's limits.max_parallel_tasks still caps workers underneath.",
       "properties": {
         "delivery": {
           "type": "string",
@@ -598,27 +598,27 @@
           "type": "integer",
           "minimum": 0,
           "maximum": 100,
-          "description": "New starts wait while free memory is under this percent. 0 turns it off."
+          "description": "New starts wait while free memory is under this percent: a campaign's nodes, and a fleet's new workers. 0 turns it off."
         },
         "swap_growth_mb": {
           "type": "integer",
           "minimum": 0,
-          "description": "New starts wait while used swap grew this much over the last 5 minutes. 0 turns it off."
+          "description": "New starts wait while used swap grew this much over the last 5 minutes: a campaign's nodes, and a fleet's new workers. 0 turns it off."
         },
         "max_swap_pct": {
           "type": "integer",
           "minimum": 0,
-          "description": "New starts wait while used swap is at or above this percent of installed memory. 0 turns it off."
+          "description": "New starts wait while used swap is at or above this percent of installed memory: a campaign's nodes, and a fleet's new workers. 0 turns it off."
         },
         "critical_swap_pct": {
           "type": "integer",
           "minimum": 0,
-          "description": "At this used swap, as a percent of installed memory, the campaign also pauses its heavy and QA nodes (their services stop) until swap is back under max_swap_pct (or has stayed under critical for hold_max_minutes). 0 turns it off."
+          "description": "At this used swap, as a percent of installed memory, the campaign also pauses its heavy and QA nodes (their services stop) until swap is back under max_swap_pct (or has stayed under critical for hold_max_minutes). 0 turns it off. A fleet forces no start of a held new worker at this much used swap either."
         },
         "max_load": {
           "type": "number",
           "minimum": 0,
-          "description": "New starts wait while the 1-minute load per CPU is above this. 0 turns it off."
+          "description": "New starts wait while the 1-minute load per CPU is above this: a campaign's nodes, and a fleet's new workers. 0 turns it off."
         },
         "max_emulators": {
           "type": "integer",
@@ -628,7 +628,7 @@
         "hold_max_minutes": {
           "type": "integer",
           "minimum": 0,
-          "description": "After new starts have been held this long with no node of the campaign running, one node starts anyway. An unknown usage (usage_stale_minutes) holds one node at a time this long at most. 0 never forces one."
+          "description": "After new starts have been held this long with no node of the campaign running (for a fleet's new worker: no other worker in a running slot), one starts anyway. An unknown usage (usage_stale_minutes) holds one node at a time this long at most. 0 never forces one."
         },
         "usage_max_pct": {
           "anyOf": [
@@ -769,25 +769,31 @@
           "type": "number",
           "minimum": 0,
           "maximum": 64,
-          "description": "A heavy run (whole suite, platform target, app build) holding its slot waits while the 1-minute load average divided by the CPU count is above this. 0 turns the load check off. Windows has no load average, so the check never holds a run there; heavy_min_free_mb does. Env TEMPO_HEAVY_MAX_LOAD overrides it."
+          "description": "A heavy run (whole suite, platform target, build) or a check (typecheck, lint) waits, before it takes its slot, while the 1-minute load average divided by the CPU count is above this. 0 turns the load check off. Windows has no load average, so the check never holds a run there; heavy_min_free_mb does. Env TEMPO_HEAVY_MAX_LOAD overrides it."
         },
         "heavy_min_free_mb": {
           "type": "integer",
           "minimum": 0,
           "maximum": 1048576,
-          "description": "A heavy run also waits while free memory (Linux MemAvailable, macOS free + inactive + speculative pages, Windows GlobalMemoryStatusEx) is under this many MB. 0 turns the memory check off. Env TEMPO_HEAVY_MIN_FREE_MB overrides it."
+          "description": "A heavy run or a check also waits while free memory (Linux MemAvailable, macOS free + inactive + speculative pages, Windows GlobalMemoryStatusEx) is under this many MB. 0 turns the memory check off. Env TEMPO_HEAVY_MIN_FREE_MB overrides it."
         },
         "heavy_load_wait_minutes": {
           "type": "integer",
           "minimum": 1,
           "maximum": 240,
-          "description": "The longest a heavy run waits for load or memory; past it the run starts anyway and its summary says so. Env TEMPO_HEAVY_LOAD_WAIT_MINUTES overrides it."
+          "description": "The longest a heavy run or a check waits for load or memory; past it the run starts anyway and its summary says so. Env TEMPO_HEAVY_LOAD_WAIT_MINUTES overrides it."
         },
         "heavy_slots": {
           "type": "integer",
           "minimum": 0,
           "maximum": 64,
-          "description": "Machine-wide slots for heavy runs (whole suites, platform targets, app builds): at most this many run at once. 0: CPUs / 4, at least 1. Per machine: set it in config.local.yaml (/tempo:init machine suggests it). Env TEMPO_HEAVY_SLOTS and tempo_run.py --slots override it."
+          "description": "Machine-wide slots for heavy runs (whole suites, platform targets, builds): at most this many run at once. 0: CPUs / 4, at least 1. Per machine: set it in config.local.yaml (/tempo:init machine suggests it). Env TEMPO_HEAVY_SLOTS and tempo_run.py --slots override it."
+        },
+        "check_slots": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 64,
+          "description": "Machine-wide slots for checks (typecheck, lint, analyze): at most this many run at once, apart from the heavy runs. 0: CPUs / 4 or one per 12 GB of memory, the lower, at least 1. Per machine: set it in config.local.yaml. Env TEMPO_CHECK_SLOTS overrides it."
         },
         "ci_rounds": {
           "type": "integer",

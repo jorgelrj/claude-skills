@@ -140,7 +140,8 @@ Usage: tempo_fleet.py <command> ...
   backend [--json]     print which backend auto would pick, and why.
 Exit 0 ok, 1 error.
 
-Statuses: QUEUED (waits for a slot, a dependency or the account limit: the reason says which), RUNNING, WAITING
+Statuses: QUEUED (waits for a slot, a dependency, the account limit or, a new worker, a saturated machine: the reason says
+which), RUNNING, WAITING
 (a question for you, a workspace child's or a slice's included, or a stuck PR;
 in parentheses after a question: why your last answer to it was not used),
 BLOCKED (a dialog or permission prompt in the
@@ -159,6 +160,10 @@ comes back on its own (a headless worker's CI verdict, a usage limit's reset) wa
 limit as a queued worker does. One you answer runs at once, unless its question is over 10 minutes old and no slot is
 free: then its answer is kept and sent when one is. One you resume runs at once, even over the cap. An hc or tmux worker's own
 CI watcher wakes its session without the fleet, so its CI round runs even over the cap.
+
+A new worker also waits while the machine is saturated (tempo_machine.py, the `campaign.*` hold keys; `machine: ...` in its
+reason), unless a campaign starts it (TEMPO_FLEET_ADMITTED=1). After `hold_max_minutes` with no other worker in a running slot,
+one starts anyway, never while swap reads critical. $TEMPO_CAMPAIGN_MACHINE (tests) replaces the machine readings.
 """
 import argparse
 import datetime as dt
@@ -180,6 +185,7 @@ if __name__ == "__main__":  # on a fixed Python, before anything else
     tempo_python.switch(required=not tempo_python.helps())
 import tempo_asks  # noqa: E402
 import tempo_ci  # noqa: E402
+import tempo_machine  # noqa: E402
 import tempo_notify  # noqa: E402
 import tempo_os  # noqa: E402
 import tempo_procs  # noqa: E402
@@ -219,6 +225,7 @@ WORKING_RE = re.compile(r"(?i)esc to interrupt")
 PARK_GRACE = 120.0  # idle seconds before the session of a worker whose PR is stuck (CI-STUCK) is closed
 ANSWER_GRACE = 75.0  # idle seconds after an answer before a question that is still open is reported again
 LEDGER_MAX = 600  # how long a supervisor repeats a ledger row the store refuses
+HELD_GAP_S = 600  # a held worker not looked at for this long (the machine slept, its supervisor was down) was not held
 SENDING_MAX = 300.0  # seconds a `sending` mark holds: longer than wake's probe and send can take
 LAUNCH_WAIT_S = 15.0  # how long `stop` lets the live supervisor record the session it is starting
 TMUX_DIALOG_RE = re.compile(r"(?im)^\W*\d+\. (?:yes|no)\b|esc to cancel|enter to confirm")
@@ -453,6 +460,7 @@ def log(key, msg):
 
 # ---------------------------------------------------------------- scope (#269)
 
+ADMITTED = False  # main() takes TEMPO_FLEET_ADMITTED out of the environment into here
 SCOPE = None  # main() takes TEMPO_FLEET_SCOPE out of the environment into here; "all": a script acts for Jorge
 repo_id = tempo_procs.repo_id
 same_repo = tempo_procs.same_repo
@@ -2030,20 +2038,76 @@ def worker_alive(rec):
         return True
 
 
+def has_session(r):
+    """The worker's session runs, or may: one that counts against the caps."""
+    return bool(r.get("launching")) or (r.get("status") in SLOT and (
+        sup_alive(r) or (orphaned(r) and (r["status"] not in PROBED or worker_alive(r)))))
+
+
+def others_run(rec):
+    """[(key, todo)] of the other fleet workers, of any repo, that hold a running slot (has_session); a PAUSED one runs
+    nothing. A record that cannot be read is not known to hold none. `todo` is what you can do about one you may have to
+    clear (an unconfirmed launch, a dead supervisor, an unreadable record), else None. An orphaned PROBED one with no
+    `launching` mark also stops counting by itself once its session is known ended."""
+    def todo(r):
+        if r.get("status") == "STALLED":
+            return "resume or stop it"
+        return "run repair, or stop it" if orphaned(r) else None
+
+    unread = []
+    found = [(r["key"], todo(r)) for r in records(unread)
+             if r["key"] != rec["key"] and r.get("status") != "PAUSED" and has_session(r)]
+    return found + [(k, "its record cannot be read, see status") for k, _ in unread if k != rec["key"]]
+
+
+def held_by_machine(rec, m, slot=None):
+    """(why the machine `m` holds this new worker, else None; the record's `swap` samples and `held` clock to keep).
+    Call it under the lease fleet-slots. The rules are a campaign's (tempo_machine.machine_hold), with the settings
+    `start` stored in the record. A hold that lasted hold_max_minutes while no other worker held a running slot lets
+    one start: the next one sees it running. While swap reads critical none is started so; unlike
+    a campaign (tempo_campaign.note_pressure) no episode is kept. While `slot` says why no slot is free, the hold's clock
+    does not run."""
+    s, t = rec["machine"], now()
+    was = rec.get("held") or {}
+    fresh = bool(was) and t - was.get("seen", 0) <= max(HELD_GAP_S, 3 * poll_seconds(rec))
+    samples = [x for x in rec.get("swap") or [] if x[0] >= t - 900]
+    why = tempo_machine.machine_hold(m, s, samples, t)
+    if m.get("swap_mb") is not None:
+        samples.append([t, m["swap_mb"]])
+    held, most, note = None, int(s.get("hold_max_minutes") or 0) * 60, ""
+    if why and not slot:
+        critical = tempo_machine.swap_over(m, s, "critical_swap_pct")
+        if critical and most:
+            note = f"; not started anyway at critical swap ({tempo_machine.swap_pct(m)}% of memory)"
+        others = others_run(rec)
+        if not others:
+            since = was["since"] if fresh else t
+            held = {"since": since, "seen": t}
+            if most and t - since >= most and not critical:
+                log(rec["key"], f"machine: {why}: held too long: started anyway")
+                why = held = None
+        elif most and all(todo for _, todo in others):  # each may need you to clear it: say how
+            blocked = {}
+            for k, todo in others:
+                blocked.setdefault(todo, []).append(k)
+            note += "; not started anyway while " + "; ".join(
+                f"{', '.join(keys)} may still run: {todo}" for todo, keys in blocked.items())
+    return why and f"machine: {why}{note}", {"swap": samples, "held": held}
+
+
 def slot_wait(rec):
     """Why the worker may not take a slot now (the account's usage limit, its repo's cap or the machine-wide one),
     else None. Call it under
     the lease fleet-slots and take the slot (status STARTING) while it is held. An orphaned worker (its supervisor died)
-    keeps its slot while it may still run: a PROBED one until its worker is known ended, a RELAUNCH one always."""
+    keeps its slot while it may still run: a PROBED one until its worker is known ended, a RELAUNCH one, or one with a
+    `launching` mark, always."""
     lim = limit_until()
     if lim:
         return f"account usage limit until {hhmm(lim)}"
     unread = []
     taken = [r for r in records(unread) if r["key"] != rec["key"]
-             and (r.get("launching")  # a session may run
-                  or r.get("status") == "PAUSED"  # parked by `pause`: its slot is kept for its `resume`
-                  or (r.get("status") in SLOT
-                      and (sup_alive(r) or (orphaned(r) and (r["status"] not in PROBED or worker_alive(r))))))]
+             and (r.get("status") == "PAUSED"  # parked by `pause`: its slot is kept for its `resume`
+                  or has_session(r))]
     rid = rec.get("repo_id") or (repo_id(rec["repo"]) if rec.get("repo") else None)
     unread = [k for k, _ in unread if k != rec["key"]]  # it is not known to be gone, and its repo not at all
     mine = [r["key"] for r in taken if tempo_procs.of_repo(r, rid)] + unread
@@ -2072,10 +2136,17 @@ def queue_step(rec):
                 return None
             if not ready:
                 return _queued(rec, why)
+    # a new worker also waits while the machine is saturated (#392). Read before the lease: the probes take a while.
+    # A campaign's worker and a record of an older version have no `machine` settings.
+    new = not rec.get("runs") and rec.get("machine")
+    m = tempo_machine.machine(emulators=False) if new else None
     with tempo_state.lease("fleet-slots"):
-        why = slot_wait(rec)
+        why, seen = slot_wait(rec), {}
+        if new:
+            held, seen = held_by_machine(rec, m, why)  # sampled while a slot is awaited too: swap growth needs 5 minutes
+            why = why or held
         if why:
-            return _queued(rec, why)
+            return _queued(rec, why, **seen)
         mark = {"at": now(), "step": "slot", "back": rec.get("status"), "supervisor": os.getpid()}
         read, taken = (rec.get("status"), rec.get("launching")), []
 
@@ -2083,6 +2154,8 @@ def queue_step(rec):
             if (cur.get("status"), cur.get("launching")) != read or cur.get("stop"):
                 return False
             cur.update(status="STARTING", reason=None, launching=mark)
+            cur.pop("held", None)
+            cur.pop("swap", None)
             taken.append(True)
 
         rec = _change(rec["key"], take) or rec
@@ -2092,10 +2165,18 @@ def queue_step(rec):
     return poll_seconds(rec)
 
 
-def _queued(rec, why):
-    if rec.get("reason") != why or rec.get("status") != "QUEUED":
-        update(rec["key"], status="QUEUED", reason=why)
-        log(rec["key"], f"queued: {why}")
+def _queued(rec, why, **fields):
+    """Record why the worker waits, with `fields`. A machine hold's numbers change at every poll: the reason follows
+    them, the log only says when another signal holds."""
+    def kind(text):
+        return text.split(":")[1] if str(text).startswith("machine: ") else text
+
+    old, status = rec.get("reason"), rec.get("status")
+    if old != why or status != "QUEUED" or any(rec.get(k) != v for k, v in fields.items()):
+        # update_if: a stop that came in since the record was read is never written over
+        if update_if(rec["key"], {status}, status="QUEUED", reason=why, **fields) and (
+                status != "QUEUED" or kind(old) != kind(why)):
+            log(rec["key"], f"queued: {why}")
     return poll_seconds(rec)
 
 
@@ -2239,6 +2320,7 @@ def park(key, statuses, **fields):
         if rec.get("stop") or not rec.get("pause") or rec.get("status") not in statuses:
             return False
         rec.update(fields, status="PAUSED", reason=f"paused by {who_paused(rec['pause'].get('by'))}")
+        rec.pop("held", None)  # paused time is no time held by the machine
         parked.append(rec["reason"])
 
     _change(key, pause)
@@ -2421,12 +2503,17 @@ def wake(rec, words=None, only_from=None, by_you=False, lift=None, drop_mark=Fal
     return out
 
 
+def admitted():
+    """A campaign makes this call: it admits its nodes itself (its queue, its holds and their override)."""
+    return ADMITTED or os.environ.get("TEMPO_FLEET_ADMITTED") == "1"
+
+
 def hold_answer(rec, words):
     """Keep an answer whose question is over tempo_asks.FREES_AFTER_S old, by which time others may have its place, while no
     slot is free: the supervisor sends it once one is (held_step). Whether it was kept. A campaign has its own queue and
     says TEMPO_FLEET_ADMITTED=1. The record says why in `reason`."""
     waits = [tempo_state.read(folder) or {} for folder, _ in tempo_notify.question_waits(rec.get("task_dir"))]
-    if (os.environ.get("TEMPO_FLEET_ADMITTED") == "1" or rec.get("status") != "WAITING" or not waits
+    if (admitted() or rec.get("status") != "WAITING" or not waits
             or not all(tempo_asks.gave_place(st) for st in waits)):
         return False
     q, kept = asked(task_state(rec)), []
@@ -3464,12 +3551,15 @@ def spawn_supervisor(key):
 # ---------------------------------------------------------------- commands
 
 def resolve_config(repo):
-    """The fleet settings, the parallel cap and pr.required_checks from the repo's merged config (defaults when it has none)."""
+    """The fleet settings, the parallel cap, pr.required_checks and the `campaign.*` keys of a machine hold from the
+    repo's merged config (defaults when it has none)."""
     out = tempo_procs.cfg(repo, "resolve", "--format", "json")
     cfg = json.loads(out).get("config") or {}
     fleet = {**DEFAULTS, **(cfg.get("fleet") or {})}
     cap = (cfg.get("limits") or {}).get("max_parallel_tasks") or 3
-    return fleet, int(cap), list((cfg.get("pr") or {}).get("required_checks") or [])
+    campaign = cfg.get("campaign") or {}
+    machine = {k: campaign.get(k, v) for k, v in tempo_machine.DEFAULTS.items()}
+    return fleet, int(cap), list((cfg.get("pr") or {}).get("required_checks") or []), machine
 
 
 LANDED = "ticket already merged:"  # a campaign reads it in the refusal
@@ -3522,7 +3612,7 @@ def cmd_start(a):
         if load(k) is None:
             sys.exit(f"tempo_fleet: --after {k}: no such fleet worker")
     try:
-        fleet, cap, required = resolve_config(repo)
+        fleet, cap, required, machine = resolve_config(repo)
     except Exception as e:
         sys.exit(f"tempo_fleet: the repo's TEMPO config does not resolve: {e}")
     try:
@@ -3542,6 +3632,7 @@ def cmd_start(a):
            "plan_only": a.plan_only, "after": after, "stack_on": (stacks_on or [None])[0],
            "stacks_on": stacks_on, "backend": backend,
            "backend_why": why, "fleet": fleet, "cap": cap, "required_checks": required,  # a campaign reads the names
+           "machine": None if admitted() else machine,  # the machine hold of a new worker; none for a campaign's
            "started_by": session_id(), "repo_id": repo_id(repo), "status": "QUEUED",
            "reason": "starting", "created": now(), "runs": [], "session_id": None, "run_id": None}
     if old:  # a KEY used again is a new record; `moves` goes on, and the ended one stays
@@ -4759,8 +4850,10 @@ def main(argv=None):
     for name in ("request", "text", "words"):
         if hasattr(a, name):
             setattr(a, name, (getattr(a, name) or []) + tail)
-    global SCOPE
+    global SCOPE, ADMITTED
     SCOPE = os.environ.pop("TEMPO_FLEET_SCOPE", None)  # before anything is spawned: no supervisor or worker has it
+    # likewise: a fleet you start from a worker's session is held as any other
+    ADMITTED = os.environ.pop("TEMPO_FLEET_ADMITTED", None) == "1"
     # set by a script that never starts the import, or whose own command did already
     imported = os.environ.pop("TEMPO_NO_IMPORT", None)
     if not a.cmd.startswith("_") and not imported:

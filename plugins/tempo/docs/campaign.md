@@ -87,6 +87,8 @@ New starts wait (a hold) while:
 
 Running nodes go on during a hold, except at critical swap: at `critical_swap_pct` (100% of installed memory) the campaign also pauses its heavy nodes and the ones at QA. Each parks at its next safe point, which stops its services. The episode ends once swap is under `max_swap_pct` (three quarters of `critical_swap_pct` when that is 0 or not below it), or has stayed under critical for `hold_max_minutes`; then they resume, one per poll. Until it ends nothing new starts. A node you resume yourself is left running.
 
+A plain fleet holds its new workers on the same memory, swap and load rules ([fleet.md](fleet.md#a-busy-machine)); a campaign's workers are not held a second time there.
+
 When a hold lasts `hold_max_minutes` with nothing of the campaign running (nodes that wait for your answer run nothing), one node that fits starts anyway. An unknown usage works its own way: it starts one node at a time for `hold_max_minutes` after the readings went stale, then lifts. That clock runs only while the campaign is RUNNING: a pause, a cap or a usage limit starts it over, so after a resume the campaign starts one node at a time again until a fresh reading comes. A usage limit is no hold: it is the LIMIT state.
 
 ## Statuses

@@ -7,6 +7,14 @@ The entries from 0.6.0 to 0.43.1 were moved here word for word from the README, 
 <!-- Every change adds its lines under Unreleased and leaves plugin.json alone. Promoting develop to main (scripts/promote.py) bumps the version and renames the heading. -->
 ## Unreleased
 
+## Typecheck, lint and build queue, a fleet waits on a busy machine, and older QA comments are hidden (0.55.1)
+
+- **Earlier QA comments on a PR are hidden (#388).** Each fix or CI round posted another full report, and the PR timeline filled with old ones. `post` now minimizes the task's earlier QA comments on that PR as outdated; nothing is edited or deleted. The joint report hides only earlier joint reports, and `/tempo:qa --post` reports are left alone. Comments posted by 0.55.0 or earlier carry no series line and stay visible.
+- **A fleet holds new workers while the machine is saturated (#392).** It started its next worker whatever the load was, and on a busy machine every run got slower. A new worker now waits on the memory, swap and load rules a campaign uses (the same `campaign.*` keys, read at `start`), and its queue line says why, for example `machine: load: 2.3 per CPU (max 1.5)`. After `campaign.hold_max_minutes` (30) with no other worker in a running slot, one starts anyway, never while swap reads at or above `campaign.critical_swap_pct`; when what keeps it from that is only workers you may have to clear (unconfirmed launch, dead supervisor, unreadable record), the line names it and what to do. Resumes, answers, usage-limit resets and CI verdicts are not held, and a campaign's workers are not held twice.
+- **The default `campaign.max_load` is 1.5, was 2.0 (#392).** It now matches the default `limits.heavy_max_load`, so at the defaults no work is added to a machine whose heavy runs are on hold. If you lowered `heavy_max_load`, set `campaign.max_load` to match; `/tempo:init` now asks for both at once.
+- **Typecheck, lint and build queue (#374).** Sessions running them side by side ran a Mac out of memory. Builds now take a heavy slot; typecheck, lint and analyze take one of `limits.check_slots` (0 = CPUs / 4 or one per 12 GB, the lower, at least 1; env `TEMPO_CHECK_SLOTS`). Chains and shell scripts are read, with or without a config, and a `tempo_branches.py fold --check` queues too. `npm run ci` and other wrappers the script cannot read need `--heavy` or a config entry. The load and memory waits cover checks as well; the memory wait is still off until `limits.heavy_min_free_mb` is set.
+- **A run waiting for load holds no slot (#393).** It waits first, one waiter at a time. A run started under a slot takes no second one.
+
 ## A lighter flow with one planning step, only the affected tests, stacked pull requests, landing after the merge, and an opt-in fast lane (0.55.0)
 
 - **Gaps the last review of this release found are closed (#361, #364, #365, #367).** Each could stop a task for nothing or let one through.

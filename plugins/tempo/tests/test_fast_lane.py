@@ -60,6 +60,12 @@ class Task(unittest.TestCase):
         env = mock.patch.dict("os.environ", {"TEMPO_OWNER": "0", "TEMPO_NOTIFY": "0", "TEMPO_SUBAGENTS": str(self.repo.parent / "none")})
         env.start()
         self.addCleanup(env.stop)
+        # tempo_state reads TEMPO_SUBAGENTS at import and keeps what it found: patched here too, else the reviewers below
+        # are judged against this machine's own Claude Code metadata
+        for p in (mock.patch.object(tempo_state, "SUBAGENTS", str(self.repo.parent / "none")),
+                  mock.patch.dict(tempo_state.known_agent.__defaults__[0], clear=True)):
+            p.start()
+            self.addCleanup(p.stop)
         self.git("init", "-q", "-b", "main")
         (self.repo / ".git" / "info" / "exclude").write_text(".tempo/\n")
         self.base = self.commit(**{"app.py": "x = 1\n"})
