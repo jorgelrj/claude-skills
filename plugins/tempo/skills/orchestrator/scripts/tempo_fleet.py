@@ -8,9 +8,11 @@ it, except `stop`, which marks the task ABORTED through tempo_state.py.
 
 Backends, picked at start and recorded per worker (config `fleet.backend: auto|hc|tmux|headless`; auto takes the
 first that works):
-  hc        a herdr terminal, labelled tempo-fleet=<KEY> and tempo-fleet-run=<run id> (`hc label`). When the Herdr
-            window answers, it is a space named `tempo: <KEY>` in that window (`herdr-app do space.new`); else a background
-            terminal (`hc run --bg`), seen with `hc attach <terminal>`. The session stays live: its status comes
+  hc        a herdr terminal, labelled tempo-fleet=<KEY> and tempo-fleet-run=<run id>. When the Herdr window answers,
+            it is a space named `tempo: <KEY>` in that window; else a background terminal, seen with
+            `hc attach <terminal>`. Started from a herdr terminal ($HC_TERMINAL_ID), it is that terminal's helper
+            (`hc run --parent`), labelled herdr.space=<new id> so that it has its space too; else the space is made
+            with `herdr-app do space.new`, which takes no parent. The session stays live: its status comes
             from `hc get`, `hc wait` returns when a turn ends, its screen comes from `hc read`, and answers go in
             with `hc send`. Ending it closes its space too.
   tmux      a detached tmux session named tempo-fleet-<key>, with the same two labels as session options.
@@ -1096,13 +1098,34 @@ class Hc:
         """The worker's space in the Herdr window: marked, so it is not taken for one you opened for the ticket (#283)."""
         return f"tempo: {key}"
 
+    @staticmethod
+    def parent_of(rec):
+        """The terminal the worker is a helper of: the one `start` ran in, else the one this process runs in (a record
+        started outside herdr, or whose launcher ended). None when neither is live (#376)."""
+        for t in dict.fromkeys((rec.get("parent_terminal"), os.environ.get("HC_TERMINAL_ID"))):
+            if not t:
+                continue
+            r = run(["hc", "get", t, "--json"], timeout=30)
+            try:
+                if r.returncode == 0 and json.loads(r.stdout).get("state") == "live":
+                    return t  # hc also takes a finished parent, which lists no helpers
+            except (ValueError, AttributeError):
+                pass
+        return None
+
     def launch(self, rec, argv, env):
         line = launch_argv(rec["key"], argv, env)
         labels = [f"tempo-fleet={rec['key']}", f"tempo-fleet-run={rec['run_id']}"]
-        got, why = self.open_space(rec, line, labels)
-        if got:
-            return got
-        sid = None
+        parent = self.parent_of(rec)
+        space = sid = why = None
+        if not parent:
+            got, why = self.open_space(rec, line, labels)
+            if got:
+                return got
+        elif tempo_os.which("herdr-app"):
+            # space.new takes no parent. Herdr shows a terminal labelled with a space id it does not know as a new
+            # space, and lists it under its parent too. With the window closed, the space shows when it opens.
+            space = "sp" + uuid.uuid4().hex
         if why:
             log(rec["key"], f"no Herdr space ({why}): a background terminal instead")
             # a space that was made may have started claude with this session id: never run a second one on it
@@ -1114,8 +1137,8 @@ class Hc:
             line = launch_argv(rec["key"], argv, env, "launch2.json")
         name = self.term_name(rec["key"])
         cmd = ["hc", "run", "--bg", "--json", "--name", name, "--cwd", rec["cwd"],
-               *[x for lb in labels for x in ("--label", lb)],
-               "--no-parent", "--no-notify", "--outlive-parent", "--", *line]
+               *[x for lb in labels + ([f"herdr.space={space}"] if space else []) for x in ("--label", lb)],
+               *(["--parent", parent] if parent else ["--no-parent"]), "--no-notify", "--outlive-parent", "--", *line]
         r = run(cmd, timeout=60)
         if r.returncode != 0:  # 127: hc did not answer in time, and may still open the session
             why = f"hc run failed: {(r.stderr or r.stdout).strip()[:300]}"
@@ -1125,6 +1148,10 @@ class Hc:
         except (ValueError, KeyError, TypeError):
             raise RuntimeError(f"hc run printed no address: {r.stdout.strip()[:300]}")
         got = {"terminal": address, "name": name, "space": None}
+        if space and name_space(space, self.space_name(rec["key"])):
+            got.update(space=space, name=self.space_name(rec["key"]))
+        elif space:
+            log(rec["key"], f"the Herdr space of {address} was not named '{self.space_name(rec['key'])}'")
         if sid:
             got["session_id"] = sid
         return got
@@ -1334,6 +1361,20 @@ def herdr_spaces():
                 for sp in json.loads(r.stdout).get("spaces") or []}
     except (ValueError, AttributeError, KeyError, TypeError):
         return None
+
+
+def name_space(space, name):
+    """Name the space Herdr makes for a labelled terminal, which it may list only a moment after the start. False when
+    the window does not answer, never lists it or refuses the name."""
+    for _ in range(10):
+        spaces = herdr_spaces()
+        if spaces is None:
+            return False
+        if space in spaces:
+            app = tempo_os.which("herdr-app")
+            return run([app, "do", "space.rename", json.dumps({"id": space, "name": name})], timeout=30).returncode == 0
+        time.sleep(0.5)
+    return False
 
 
 def space_of(terminal, spaces):
@@ -3633,7 +3674,7 @@ def cmd_start(a):
            "stacks_on": stacks_on, "backend": backend,
            "backend_why": why, "fleet": fleet, "cap": cap, "required_checks": required,  # a campaign reads the names
            "machine": None if admitted() else machine,  # the machine hold of a new worker; none for a campaign's
-           "started_by": session_id(), "repo_id": repo_id(repo), "status": "QUEUED",
+           "started_by": session_id(), "parent_terminal": os.environ.get("HC_TERMINAL_ID"), "repo_id": repo_id(repo), "status": "QUEUED",
            "reason": "starting", "created": now(), "runs": [], "session_id": None, "run_id": None}
     if old:  # a KEY used again is a new record; `moves` goes on, and the ended one stays
         rec["moves"] = int(old.get("moves") or 0) + (old.get("status") != rec["status"])

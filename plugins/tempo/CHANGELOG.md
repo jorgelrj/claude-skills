@@ -7,6 +7,8 @@ The entries from 0.6.0 to 0.43.1 were moved here word for word from the README, 
 <!-- Every change adds its lines under Unreleased and leaves plugin.json alone. Promoting develop to main (scripts/promote.py) bumps the version and renames the heading. -->
 ## Unreleased
 
+- **Fleet workers on herdr show under the session that started them (#376).** They started with no parent, so they were hard to find, and with the Herdr window not answering they were not in it at all. A worker started from a herdr terminal is now that terminal's helper, in a space of its own as before, and it keeps running when the launcher ends. Outside a herdr terminal nothing changes.
+
 ## Typecheck, lint and build queue, a fleet waits on a busy machine, and older QA comments are hidden (0.55.1)
 
 - **Earlier QA comments on a PR are hidden (#388).** Each fix or CI round posted another full report, and the PR timeline filled with old ones. `post` now minimizes the task's earlier QA comments on that PR as outdated; nothing is edited or deleted. The joint report hides only earlier joint reports, and `/tempo:qa --post` reports are left alone. Comments posted by 0.55.0 or earlier carry no series line and stay visible.

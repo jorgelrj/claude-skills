@@ -44,7 +44,7 @@ The backend is picked at start and recorded per worker. `fleet.backend` or `--ba
 
 | Backend | Chosen when | The session | Attach |
 |---|---|---|---|
-| herdr (`hc`) | `hc` is on PATH and `hc server status` answers | an interactive `claude` session in a herdr terminal, labelled `tempo-fleet=<KEY>`. With the Herdr window open, the terminal is a space named `tempo: <KEY>`, so you can tell it from one you opened yourself; else a background terminal. Ending the worker, or parking it on its PR's merge, closes its space unless you opened another tab there | the space in the Herdr window, or `hc attach <terminal>` |
+| herdr (`hc`) | `hc` is on PATH and `hc server status` answers | an interactive `claude` session in a herdr terminal, labelled `tempo-fleet=<KEY>`. With the Herdr window open, the terminal is a space named `tempo: <KEY>`, so you can tell it from one you opened yourself; else a background terminal. Started from a herdr terminal, the worker is also listed as a helper of it, and keeps running when it ends; with the window closed, its space shows, unnamed, once the window opens. Ending the worker, or parking it on its PR's merge, closes its space unless you opened another tab there | the space in the Herdr window, or `hc attach <terminal>` |
 | tmux | `tmux` is on PATH | an interactive `claude` session in `tempo-fleet-<KEY>` (a key with a `.` gets a short hash after it, so no two keys share a session) | `tmux attach -t <session>` (`status KEY` prints it) |
 | headless | neither | `claude -p --output-format stream-json`, which ends when the run stops | `claude --resume <session id>` |
 
