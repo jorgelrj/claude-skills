@@ -211,6 +211,21 @@ class Brief(unittest.TestCase):
         self.assertIn("holds a secret", got.stdout)
         self.assertNotIn("RUN:", got.stdout)
 
+    def test_a_secret_that_only_starts_like_a_reference_is_still_one(self):
+        folder, _ = self.open()
+        held = ("password=$DB-Passw0rd!", "password: $P$B1234567890abcdefgh", "password=$X.hunter2pass",
+                "curl -u john.doe:S3cretPass99 https://api.example.com", "postgres://john.doe:Xk9-qqqq@db.internal/app",
+                "spring.token:Abc123def456", "password: correct.horse.battery")
+        passed = ('token: $GITHUB_TOKEN.', 'password="$DB_PASSWORD"', "secret: tempo_brief.py:secret_lines",
+                  "token = settings.api_token", 'token = os.environ["X"]')
+        for n, line in enumerate(held + passed):
+            (self.tmp / f"{n}.txt").write_text(line + "\n", encoding="utf-8")
+            got = self.run_brief("add", folder, self.tmp / f"{n}.txt")
+            self.assertEqual(got.returncode, int(line in held), f"{line}: {got.stdout}")
+        source = self.tmp / "vite.env.d.ts"
+        source.write_text("declare const x: string\n", encoding="utf-8")
+        self.assertEqual(self.run_brief("add", folder, source).returncode, 0)
+
     def test_a_copy_gets_a_name_the_brief_can_hold(self):
         folder, _ = self.open()
         shot = self.tmp / "Screen shot at 10.00 @2x.png"
@@ -227,8 +242,8 @@ class Brief(unittest.TestCase):
         got = self.check(folder, "--command", "campaign", "--item", "Add the API", "--item", "Add the screen",
                          "--base", "main", "--draft")
         self.assertEqual(got.returncode, 0, got.stdout)
-        self.assertIn("/tempo:campaign --draft --base main Add the API. Build only this piece", got.stdout)
-        self.assertIn("; --draft --base main Add the screen. Build only this piece", got.stdout)
+        self.assertIn("/tempo:campaign Add the API. Build only this piece", got.stdout)
+        self.assertIn("brief.md --draft --base main; Add the screen. Build only this piece", got.stdout)
 
     def test_a_base_that_is_not_there_is_a_problem_and_a_good_one_is_recorded(self):
         folder, _ = self.open()
@@ -237,7 +252,11 @@ class Brief(unittest.TestCase):
         self.assertIn("is not there", self.check(folder, *ask, "release/9").stdout)
         self.git(self.repo, "branch", "release/9")
         self.assertEqual(self.check(folder, *ask, "release/9").returncode, 0)
-        self.assertIn("- asked base release/9 at ", (folder / "brief.md").read_text(encoding="utf-8"))
+        self.git(self.repo, "branch", "release/8")
+        self.assertEqual(self.check(folder, *ask, "release/8").returncode, 0)
+        text = (folder / "brief.md").read_text(encoding="utf-8")
+        self.assertIn("- asked base release/8 at ", text)
+        self.assertNotIn("release/9", text)
 
     def test_a_github_issue_whose_pattern_wants_the_hash(self):
         (self.repo / ".tempo").mkdir()
