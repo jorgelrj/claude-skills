@@ -21,7 +21,7 @@ sys.path.insert(0, str(PLUGIN / "skills" / "orchestrator" / "scripts"))
 import state_seed  # noqa: E402
 import tempo_procs  # noqa: E402
 sys.path.insert(0, str(Path(__file__).resolve().parent))  # session_owner.py
-from session_owner import register  # noqa: E402
+from session_owner import owners, register  # noqa: E402
 
 
 class Reorient(unittest.TestCase):
@@ -81,6 +81,30 @@ class Reorient(unittest.TestCase):
         self.assertNotIn("state.md", text)
         self.assertIn("Next action: REVIEW round 2", text)
         self.assertIn("skills/orchestrator/SKILL.md", text)
+
+    def test_the_note_names_the_command_of_the_next_action(self):
+        d = self.task("T-001", "REVIEW", next="REVIEW round 2")
+        text = self.context(self.run_hook())
+        script = PLUGIN / "skills" / "orchestrator" / "scripts" / "tempo_next.py"
+        self.assertIn(f"Then run `python3 {script.as_posix()} {d.as_posix()}` and do the one action it prints.", text)
+        self.assertLess(text.index("Agents in flight keep running: a compaction is not a restart, so send them no "
+                                   "message for it."), text.index("- T-001 ("))
+
+    def test_a_claimed_folder_of_this_session_is_named(self):
+        """A claimed folder that only lies in the checkout gets no line; one that this session registered gets one."""
+        lies = state_seed.seed_claim(self.repo / ".tempo", "T-002", 424242)
+        self.assertEqual(self.run_hook(), "")
+        mine = state_seed.seed_claim(self.tmp / "other" / ".tempo", "T-009", 424242)
+        env = mock.patch.dict(os.environ, {"TEMPO_OWNER": os.environ.get("TEMPO_OWNER") or "424242"})
+        env.start()
+        self.addCleanup(env.stop)
+        self.assertTrue(owners(os.environ))
+        register(self.cache, [mine], dict(os.environ))
+        text = self.context(self.run_hook())
+        script = PLUGIN / "skills" / "orchestrator" / "scripts" / "tempo_next.py"
+        self.assertIn(f"- T-009 ({mine.as_posix()}): claimed, with no state yet. Run `python3 {script.as_posix()} "
+                      f"{mine.as_posix()}`: it prints the `init` that is owed. The request is in this conversation.", text)
+        self.assertNotIn(lies.as_posix(), text)
 
     def test_report_only_flows_name_their_own_sections(self):
         """A /tempo:qa task sits at stage QA and a /tempo:investigate task at INVESTIGATE, but they run under

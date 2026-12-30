@@ -11,7 +11,7 @@ Read this when you change TEMPO itself, or need to know which file does what. Ar
 - A run that stops for you prints a message whose first line is `TEMPO WAITING: <task-id> <stage> <file>` (the line `tempo_state.py wait` prints), asks with AskUserQuestion when the session has it and is not a fleet worker. The same `wait` sends the alert through the notifier (`tempo_notify.py`) to the channels you configured (Pushover, Slack, the desktop banner; [the README](../README.md#notifications)); a push notification from the model is only a backup, sent when the tool is at hand. A fleet or campaign worker's question is held while a session watches it, and such a worker sends no model push ([the README](../README.md#notifications)). A progress line never holds a question. A watcher can match that line, poll `tempo_dash.py list --json` (`state.status` is `WAITING-ON-JORGE`, `state.waiting` the file), or poll the dashboard's `/api/tasks`.
 - Judges never edit: `guard_write.py` holds the reviewer, QA and scout to their own documents ([safety.md](safety.md)).
 - Each builder gets its own git worktree at `.tempo/worktrees/<task-id>-wo-NN` on a local work-order branch (default `tempo/{name}-wo-{nn}`: `tempo/AV-1-wo-01` for `feat/AV-1`), prepared by the config's `worktree:` steps. The integrate script merges them into the task branch (`git.branch`, default `{type}/{ticket}` or the repo's own convention), which becomes the PR branch and is the only branch pushed.
-- After a compaction, `hooks/reorient.py` reminds the session of each open task's stage, the orchestrator sections to re-read and the next action; orchestrator §7.5 says what to do with it.
+- After a compaction, `hooks/reorient.py` reminds the session of each open task's stage, the orchestrator sections to re-read and the next action, and sends the session to `tempo_next.py` for the one thing to do. A claimed folder with no state gets the same command. Agents in flight keep running: a compaction is not a restart.
 - An agent's reply whose file write was refused starts `WRITE-REFUSED: <path>` and carries the whole file; the orchestrator saves it (document-standard §7).
 
 ## Models
@@ -115,6 +115,8 @@ All are Python, standard library only, except `tempo_config.py` (PyYAML, jsonsch
 | Script | Does |
 |---|---|
 | `orchestrator/scripts/tempo_state.py` | the access to the control state (`show`, `db ...`); the only writer of the task state; claims task ids; workspace tracker; decisions; PRs and follow-ups; `pr <dir> refresh`; the review audit (`reviews`) |
+| `orchestrator/scripts/tempo_next.py` | prints the one next action of a task from its stored state; writes nothing |
+| `orchestrator/scripts/tempo_flow.py` | the rules behind `tempo_next.py`, with no input or output, and the registry of the rules that left the orchestrator skill |
 | `orchestrator/scripts/tempo_db.py` | the SQLite backend of the store; only `tempo_state.py` and `tempo_import.py` import it |
 | `orchestrator/scripts/tempo_import.py` | the one-time import of an older TEMPO's state files, its Backup and the deletion |
 | `orchestrator/scripts/tempo_python.py` | which Python may open the store, the start again on a fixed one, and the refusal to a git checkout |
