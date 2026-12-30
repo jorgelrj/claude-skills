@@ -391,7 +391,7 @@ class Hostile(unittest.TestCase):
         folder = "/re po/$(touch PWNED)/`touch PWNED`/.tempo/T-001"
         path = self.BAD.replace("\n", " ")
         for state, f in plan_steps():
-            state = {**state, "title": self.BAD, "next": self.BAD, "task_branch": self.BAD}
+            state = {**state, "title": self.BAD, "next": self.BAD, "task_branch": self.BAD, "brief": self.BAD}
             if state.get("parent"):
                 state["parent"] = self.BAD
             f = {**f, "dir": folder, "names": {**f["names"], "repo": path, "task_branch": self.BAD}}
