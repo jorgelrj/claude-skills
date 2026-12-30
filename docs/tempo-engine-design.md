@@ -204,6 +204,10 @@ A task started on the released version resumes:
 - A task keeps the checks it started with (the stored `flow_rules`).
 - Where the facts do not place the step, the answer is `READ` with the stored Next action, not a guess.
 
+- A moved stage tells whether an agent ran after a judgement, and whether a report is of the newest integrate, by three facts: the position of each judgement's newest event (`judged`), the file time of the integration report and the start time of the integrate run. An unknown one is `READ unplaced`.
+- `init` only guesses the flow; the Task Card's Type decides it. `tempo_state.py set --flow FEATURE|BUG` corrects it, at TRIAGE only and between those two.
+- Every step of a moved stage ends its `DO:` with `references/after-stage.md`, to be read once in a session. `WAIT agents` and `READ` answers do not.
+
 A claimed folder with no state answers `RUN init`. This closes the gap where a compaction between the claim and `init` leaves no trace of the task. The request's flags live only in the conversation until `init`, so `DO:` says to take them from the request. The start steps before the claim have no task folder to ask about; they stay in the skill as a short block.
 
 ## 5 How each moved rule is kept
