@@ -122,7 +122,7 @@ All are Python, standard library only, except `tempo_config.py` (PyYAML, jsonsch
 | `orchestrator/scripts/tempo_flow_plan.py` | the stage rules from TRIAGE to HANDOFF and of the fast lane |
 | `orchestrator/scripts/tempo_flow_build.py` | the stage rules of BUILD and INTEGRATE |
 | `orchestrator/scripts/tempo_say.py` | what the stage rules share to word an answer, and the judgements `tempo_state.py judge` takes |
-| `orchestrator/scripts/tempo_facts.py` | gathers what the stage rules read from the task folder, git, the events and the config; writes nothing |
+| `orchestrator/scripts/tempo_facts.py` | gathers what the stage rules read from the task folder, git, the events and the config, with the position of each judgement and the times of the integrate report and run; writes nothing |
 | `orchestrator/scripts/tempo_replay.py` | compares what the engine would have answered with what past tasks did next, on a copy of a store |
 | `orchestrator/scripts/tempo_replay_explained.py` | the mismatches of the replay where the engine is right, each with its class, rule and reason |
 | `orchestrator/scripts/tempo_db.py` | the SQLite backend of the store; only `tempo_state.py` and `tempo_import.py` import it |
