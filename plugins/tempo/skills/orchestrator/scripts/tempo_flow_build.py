@@ -291,19 +291,24 @@ def no_orders(t):
             "the stage is BUILD and no Work Order is there")
 
 
+def _open_plan(t):
+    """The code `plan:<n>` of the newest ended architect run while the plan is OPEN, not judged or judged `return`; ""
+    once it is SETTLED (spec §8 of the design). An architect in flight changes neither."""
+    n = len(tempo_say.architect_runs(t.facts["runs"]))
+    code = f"plan:{n}"
+    return code if n and t.judged(code) in (None, "return") else ""
+
+
 def plan_call(t):
     """The plan checks of the newest architect call, before any builder starts from its orders."""
-    n = len(tempo_say.architect_runs(t.facts["runs"]))
-    if not n or not t.orders or t.labelled("architect"):
+    code = _open_plan(t)
+    if not code or not t.orders or t.labelled("architect"):
         return None
-    code = f"plan:{n}"
     choice = t.judged(code)
     if choice is None:
         raise_to = "M" if t.state.get("lane") == "S" and not t.state.get("parent") else None
         do, then = tempo_say.plan_checks(t.facts, t.orders, code, raise_to)
         return "JUDGE plan", do, then, "the orders of this plan call are not checked"
-    if choice != "return":
-        return None
     keys = [k for k in t.keys if not t.complete(k)] or t.keys
     do = [t.architect([], keys),
           f"failed checks: <the SLICE FAIL, cost and §5 lines that failed>; reason: {one(t.why_judged(code))}",
@@ -1029,10 +1034,16 @@ def _integrate_beside(t):
 
 # ---------- the stages ----------
 
+# The answers that start or continue a builder. None is given while the plan is OPEN: its orders failed their checks or
+# have had none. `JUDGE deviation` is one, since its rule continues the builder (3.8.6.1).
+BUILDER_STEPS = frozenset(("AGENT wave", "AGENT preflight", "AGENT fix", "AGENT order-fix", "RUN chain-rebase",
+                           "JUDGE deviation"))
+
+
 def _first(t, steps):
     for step in steps:
         answer = step(t)
-        if answer:
+        if answer and not (answer[0] in BUILDER_STEPS and _open_plan(t)):
             return answer
     return None
 
@@ -1121,7 +1132,7 @@ RULES = {
     )),
     **_checks("deviation", ("3.8.6.1", "a CRITERION, CONTENT, CUT or stale-doc line is acted on before the next step")),
     **rules("AGENT", BUILD_MD, (
-        ("3.8.6.1 Acting", "amend and continue the builder; a missing ignored file is a config gap"),
+        ("3.8.6.1 Acting", "amend, and continue the builder once the plan checks passed; a missing ignored file is a config gap"),
     )),
     **_checks("order_check_owed", ("3.8.6.2", "lane L, not a pattern task, sensitive and built upon: owed an order check")),
     **_checks("order_fix", ("3.8.6.2 Fix", "a HIGH or MEDIUM of the check goes to the same builder, once")),
@@ -1199,6 +1210,7 @@ RULES = {
     **_checks("_chain_only", ("3.8.8.1 Chain only", "the task branch moves only while it holds nothing but the chain")),
     **_checks("_prepare_fix", ("3.8.9 Keep branch", "a branch with commits the task branch lacks is not moved by -B")),
     **_checks("plan_call", ("3.7 Build checks", "each architect call has its plan checks before a builder starts")),
+    **_checks("_open_plan", ("3.7 Open plan", "no builder step while the newest plan call is unjudged or returned")),
     **_checks("_low_notes", ("3.6 LOW notes", "the builders get a pre-check whose notes were not amended in")),
     **_checks("lane_limits", ("3.1.1.4", "after each integrate of the fast lane, check its limits before the review")),
     **rules("AGENT", INTEGRATE_MD, (

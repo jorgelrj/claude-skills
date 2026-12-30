@@ -982,6 +982,15 @@ class Removed(unittest.TestCase):
         self.assertIn("git -C /repo worktree add /wt/T-001-wo-01 tempo/x-wo-01", text(a))
         self.assertNotIn("-B", text(a))
 
+    def test_a_branch_left_behind_by_a_passed_integrate_is_reset_too(self):
+        s = state(orders={"WO-01": stored("WO-01")}, judged=passed("WO-01"))
+        fr = {"source": "REVIEW", "file": "findings-r1.md", "position": 10,
+              "orders": {"WO-01": {"small": True, "what": ["F-1"]}}}
+        f = facts(git={"WO-01": built("WO-01", in_task=False)}, fix_round=fr, runs=[builder("WO-01", 1)],
+                  log=[{"stage": "INTEGRATE", "result": "PASS", "to": "REVIEW", "position": 5,
+                        "artifact": "integration.md"}])
+        self.assertIn("git -C /wt/T-001-wo-01 reset --hard feat/x", text(build(s, f)))
+
     def test_a_merged_branch_is_made_again_from_the_task_branch(self):
         self.assertIn("worktree add /wt/T-001-wo-01 -B tempo/x-wo-01 feat/x", text(self.fix(True)))
 
@@ -1028,6 +1037,119 @@ class PlanChecks(unittest.TestCase):
         a = build(*self.at())
         self.assertEqual(a[0], "AGENT amend")
         self.assertIn("after-stage.md, 2.4", text(a))
+
+
+class OpenPlan(unittest.TestCase):
+    """While the newest ended architect run is not judged, or judged `return`, no step starts or continues a builder."""
+
+    def cases(self, verdict):
+        """{name: (the builder's answer once the plan is SETTLED, state, facts)}; architect runs end at 13 and, with
+        `verdict` given, the plan of the first is judged so."""
+        def made(orders=None, judged=(), plan=verdict, **more):
+            return state(orders=orders or {"WO-01": stored("WO-01")},
+                         judged=[*judged, *([("plan:1", plan)] if plan else [])], **more)
+
+        def told(runs=(), **over):
+            over.setdefault("git", {"WO-01": built("WO-01")})
+            return facts(runs=[*runs, architect(12)], **over)
+
+        one = [builder("WO-01", 1)]
+        done = passed("WO-01")
+        scoped = f"scope:WO-01@{SEVEN['WO-01']}"
+        out = {"a blocked order": ("AGENT wave", made({"WO-01": stored("WO-01", "ISSUED")}),
+                                   told(one, reports={"WO-01": report("BLOCKED")})),
+               "a scope judged amend": ("AGENT fix", made(judged=[(scoped, "amend")]),
+                                        told(one, judged={scoped: 2})),
+               "a scope judged fix": ("AGENT fix", made(judged=[(scoped, "fix")]), told(one, judged={scoped: 5})),
+               "an order check with a HIGH": ("AGENT order-fix",
+                                              made({"WO-01": stored("WO-01", check="owed")}, judged=done),
+                                              told([*one, order_check(6)], order_checks={"WO-01": {"blocking": 1}})),
+               "a free place for a preflight": (
+                   "AGENT preflight", made({"WO-01": stored("WO-01", "ISSUED")},
+                                           agents={"b": agent("builder-01", "report-01.md")}),
+                   facts(CHAIN, task_head="", runs=[architect(12)])),
+               "a report with a CUT line": ("JUDGE deviation", made(judged=done),
+                                            told(one, reports={"WO-01": report("PASS", ("CUT", "a step"))}))}
+        for source, small in (("QA", True), ("REVIEW", False)):
+            fr = {"source": source, "file": "findings-r1.md", "position": 10,
+                  "orders": {"WO-01": {"small": small, "what": ["F-1: a thing"]}}}
+            out[f"a {source} fix round"] = ("AGENT fix", made(judged=done),
+                                            told(one, git={"WO-01": built("WO-01", in_task=True)}, fix_round=fr))
+        chain = {"WO-01": stored("WO-01", check="no"), "WO-02": stored("WO-02", check="no")}
+        out["a late finding of a serial chain"] = (
+            "RUN chain-rebase", made(chain, judged=passed("WO-01", "WO-02"), lane="L"),
+            facts(CHAIN, git={"WO-01": built("WO-01"), "WO-02": built("WO-02", start=HEAD["WO-01"])},
+                  order_checks={"WO-01": {"blocking": 1}},
+                  runs=[builder("WO-01", 5), builder("WO-02", 7), order_check(8), builder("WO-01", 9), architect(12)]))
+        return out
+
+    def flying(self, s, f):
+        """A second architect run, still going."""
+        s = {**s, "agents": {**s["agents"], "a": agent("architect", "spec.md")}}
+        return s, {**f, "runs": [*f["runs"], architect(16, end=None)]}
+
+    def starts_a_builder(self, answer):
+        if not answer:
+            return False
+        said = text(answer) + "\n" + answer[2]
+        return "--role builder" in said or bool(re.search(r"agent \S+ start [^\n]*(builder|preflight)-", said)) \
+            or answer[0] in ("RUN chain-rebase", "JUDGE deviation")
+
+    def test_no_builder_step_while_the_plan_is_open(self):
+        for verdict in ("return", None):
+            for name, (_, s, f) in self.cases(verdict).items():
+                s, f = self.flying(s, f)
+                for step in (*fb.BUILD_STEPS, *fb.BUILD_BESIDE):
+                    with self.subTest(f"{verdict}: {name}"):
+                        a = fb._first(fb.Task(s, f), (step,))
+                        self.assertFalse(self.starts_a_builder(a), a)
+                self.assertFalse(self.starts_a_builder(beside(s, f)), name)
+
+    def test_with_no_architect_in_flight_the_plan_comes_first(self):
+        for verdict, action in ((None, "JUDGE plan"), ("return", "AGENT amend")):
+            for name, (_, s, f) in self.cases(verdict).items():
+                with self.subTest(f"{verdict}: {name}"):
+                    if name in ("a QA fix round", "a REVIEW fix round"):
+                        f = {**f, "runs": [*f["runs"]]}
+                    self.assertEqual(build(s, f)[0], action)
+
+    def test_a_settled_plan_starts_the_builder_beside_an_architect_too(self):
+        for name, (action, s, f) in self.cases("ok").items():
+            with self.subTest(name):
+                # chain-rebase is no step beside an agent: it is asked with none in flight
+                a = build(s, f) if action == "RUN chain-rebase" else beside(*self.flying(s, f))
+                self.assertEqual(a and a[0], action)
+        s = state(orders={"WO-01": stored("WO-01", "ISSUED")}, judged=[("plan:1", "ok")])
+        a = beside(*self.flying(s, facts(TWO, task_head="", reports={"WO-01": report("BLOCKED")},
+                                         git={"WO-01": built("WO-01")}, runs=[builder("WO-01", 1), architect(12)])))
+        self.assertIn("builder-02", text(a))
+
+    def test_the_other_steps_go_on_while_the_plan_is_open(self):
+        def at(stored_, judged=(), lane="M", reports=None, **over):
+            s = state(lane=lane, orders=stored_, judged=[*judged, ("plan:1", "return")])
+            over.setdefault("git", {"WO-01": built("WO-01")})
+            f = facts(reports=reports or {}, runs=[builder("WO-01", 1), architect(12)], **over)
+            return beside(*self.flying(s, f))
+
+        self.assertEqual(at({"WO-01": stored("WO-01")})[0], "JUDGE scope")
+        self.assertEqual(at({"WO-01": stored("WO-01", "ISSUED")}, reports={"WO-01": report()})[0], "RUN wo-done")
+        a = at({"WO-01": stored("WO-01", check="owed")}, passed("WO-01"), "L", orders=CHAIN)
+        self.assertEqual(a[0], "AGENT order-check")
+
+    def test_from_a_block_to_the_next_wave(self):
+        s = state(orders={"WO-01": stored("WO-01", "ISSUED")})
+        f = facts(reports={"WO-01": report("BLOCKED")}, git={"WO-01": built("WO-01")}, runs=[builder("WO-01", 1)])
+        self.assertEqual(build(s, f)[0], "AGENT amend")
+        f["runs"].append(architect(4))
+        self.assertEqual(build(s, f)[0], "JUDGE plan")
+        s["judgements"]["plan:1"] = {"choice": "return", "why": "a slice failed", "at": ""}
+        self.assertEqual(build(s, f)[0], "AGENT amend")
+        flying, later = self.flying(s, f)
+        self.assertIsNone(beside(flying, later))
+        f["runs"].append(architect(8))
+        self.assertEqual(build(s, f)[0], "JUDGE plan")
+        s["judgements"]["plan:2"] = {"choice": "ok", "why": "w", "at": ""}
+        self.assertEqual(build(s, f)[0], "AGENT wave")
 
 
 class Wave(unittest.TestCase):
