@@ -2047,8 +2047,8 @@ def has_session(r):
 def others_run(rec):
     """[(key, todo)] of the other fleet workers, of any repo, that hold a running slot (has_session); a PAUSED one runs
     nothing. A record that cannot be read is not known to hold none. `todo` is what you can do about one you may have to
-    clear (an unconfirmed launch, a dead supervisor, an unreadable record), else None. An orphaned PROBED one also stops
-    counting by itself once its session is known ended."""
+    clear (an unconfirmed launch, a dead supervisor, an unreadable record), else None. An orphaned PROBED one with no
+    `launching` mark also stops counting by itself once its session is known ended."""
     def todo(r):
         if r.get("status") == "STALLED":
             return "resume or stop it"
@@ -2090,7 +2090,7 @@ def held_by_machine(rec, m, slot=None):
             blocked = {}
             for k, todo in others:
                 blocked.setdefault(todo, []).append(k)
-            note += "; not started anyway while " + " and ".join(
+            note += "; not started anyway while " + "; ".join(
                 f"{', '.join(keys)} may still run: {todo}" for todo, keys in blocked.items())
     return why and f"machine: {why}{note}", {"swap": samples, "held": held}
 
@@ -2099,7 +2099,8 @@ def slot_wait(rec):
     """Why the worker may not take a slot now (the account's usage limit, its repo's cap or the machine-wide one),
     else None. Call it under
     the lease fleet-slots and take the slot (status STARTING) while it is held. An orphaned worker (its supervisor died)
-    keeps its slot while it may still run: a PROBED one until its worker is known ended, a RELAUNCH one always."""
+    keeps its slot while it may still run: a PROBED one until its worker is known ended, a RELAUNCH one, or one with a
+    `launching` mark, always."""
     lim = limit_until()
     if lim:
         return f"account usage limit until {hhmm(lim)}"

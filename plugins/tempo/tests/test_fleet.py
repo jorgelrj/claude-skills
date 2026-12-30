@@ -5894,7 +5894,7 @@ class MachineHold(Base):
             tempo_fleet.queue_step(self.held(31 * 60))
         self.assertEqual(tempo_fleet.load("K-1")["reason"],
                          "machine: load: 9 per CPU (max 1.5); not started anyway while R-1 may still run: run repair, "
-                         "or stop it and S-1 may still run: resume or stop it")
+                         "or stop it; S-1 may still run: resume or stop it")
 
     def test_a_worker_that_ends_by_itself_is_waited_for_without_a_note(self):
         self.signals(load_per_cpu=9)
