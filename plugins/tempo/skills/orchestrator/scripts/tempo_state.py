@@ -39,6 +39,7 @@ Usage: tempo_state.py <command> <task-dir> [args]
                                                   Under a tempo_fleet.py worker, $TEMPO_FLEET is kept as `fleet`:
                                                   the fleet finds the worker's task folder by it)
   set       <dir> [--lane L] [--stage S] [--status S] [--next TEXT] [--mode M] [--title T]
+            [--flow FEATURE|BUG]                 (only at TRIAGE, between these two: the Task Card's Type decides)
             [--task-branch B] [--base-commit H] [--pr URL] [--review-limit N] [--review-extensions N] [--ci-limit N]
             [--autopilot on|off] [--critical on|off [--gate ANSWER]] [--pattern on|off] [--review-hold off]
             [--draft on|off] [--from ID] [--fast on|off]
@@ -5183,6 +5184,9 @@ def _edit(a, d, st, slow, out):
             st.setdefault("gates", []).append({"at": now(), "stage": st["stage"], "gate": f"critical {a.critical}", "answer": a.gate})
         if st["status"] in ENDED and a.stage and a.stage != "DONE" and a.status is None:  # a set on an ended task tears it down
             sys.exit(f"tempo_state: the task is {st['status']}; reopen it with --status RUNNING --stage {a.stage}")
+        if a.flow and (past or st.get("flow") not in ("FEATURE", "BUG")):
+            sys.exit(f"tempo_state: --flow is taken only at TRIAGE, of a FEATURE or a BUG task: this one is "
+                     f"{st.get('flow')} at {st['stage']}")
         miss = a.stage and _sync_miss(d, st, a.stage, a.mode or st.get("mode", "FULL"), slow)
         if miss:
             sys.exit(miss)
@@ -5215,7 +5219,7 @@ def _edit(a, d, st, slow, out):
                 st["counters"]["ci_base"] = st["counters"]["ci"]
             for e in st["prs"]:
                 e.pop("quiet", None)  # what the last watch saw is of the old change
-        for k in ("lane", "stage", "status", "next", "mode", "title", "pr"):
+        for k in ("flow", "lane", "stage", "status", "next", "mode", "title", "pr"):
             v = getattr(a, k)
             if v is not None:
                 st[k] = v
@@ -5813,6 +5817,7 @@ def _run(argv, importing):
     i.add_argument("--ci-limit", type=int, default=0, help="limits.ci_rounds: CI-WAIT fix rounds (0: the PR is not watched)")
     s_ = sp.add_parser("set"); s_.add_argument("dir")
     s_.add_argument("--lane", choices=["S", "M", "L", "TBD"]); s_.add_argument("--stage", choices=STAGES)
+    s_.add_argument("--flow", choices=["FEATURE", "BUG"], help="only at TRIAGE, when the Task Card's Type differs")
     s_.add_argument("--status", choices=STATUSES); s_.add_argument("--next"); s_.add_argument("--mode", choices=["FULL", "PLAN-ONLY"])
     s_.add_argument("--title"); s_.add_argument("--task-branch"); s_.add_argument("--base-commit"); s_.add_argument("--pr")
     s_.add_argument("--base-branch"); s_.add_argument("--pr-base"); s_.add_argument("--below", action="append", help="the SET: line of tempo_base.py below, as it is")

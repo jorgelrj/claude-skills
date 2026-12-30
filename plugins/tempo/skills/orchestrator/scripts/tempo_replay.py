@@ -94,7 +94,7 @@ def _apply(st, e):
     for aid in e.get("closed") or []:
         st["agents"].pop(aid, None)
     if name in ("set", "revive"):
-        for key in ("lane", "next", "mode", "title", "pr", "task_branch", "base_branch", "base_commit"):
+        for key in ("lane", "next", "mode", "title", "pr", "task_branch", "base_branch", "base_commit", "flow"):
             if e.get(key) is not None:
                 st[key] = e[key]
         for key in ("autopilot", "critical", "pattern", "fast", "explain"):
@@ -185,6 +185,7 @@ def _facts(state, events, synced_later):
                 for r in tempo_facts.runs_of(events) if r["end"] is not None)
     run = tempo_facts.guard(lambda: next(
         ({"id": e.get("id"), "position": i,
+          "started": None,  # the run's folder is not read
           "status": "ended" if any(x.get("ev") == "run-end" and x.get("id") == e.get("id") for x in events)
           else "running"}
          for i, e in reversed(list(enumerate(events))) if e.get("ev") == "run" and e.get("label") == "integrate"), {}))
@@ -197,6 +198,7 @@ def _facts(state, events, synced_later):
         "reports": later(r"report-\d+\.md", {}), "precheck": later(r"review/spec-precheck\.md", {}),
         "order_checks": later(r"review/order-\d+\.md", {}),
         "decided": tempo_facts.guard(lambda: tempo_facts.decided_of(events, kind_of)),
+        "judged": tempo_facts.judged_of(events),
         "runs": tempo_facts.runs_of(events), "log": tempo_facts.log_of(events), "holds": tempo_facts.holds_of(events),
         "fix_round": tempo_facts.fix_round_of(state, events,
                                               lambda source, artifact: (_artifact(artifact), None)),

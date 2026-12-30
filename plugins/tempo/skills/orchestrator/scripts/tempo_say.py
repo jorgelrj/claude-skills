@@ -55,6 +55,34 @@ def state_cmd(facts, *words):
     return " ".join([script(facts, "tempo_state.py"), *words])
 
 
+def architect_runs(runs):
+    """The architect's runs that ended: each is a plan call that wrote or changed orders."""
+    return [r for r in runs if str(r.get("label") or "").startswith("architect") and r["end"] is not None]
+
+
+def plan_checks(facts, orders, code, raise_to):
+    """(do, then) of the checks of the orders after an architect call, at HANDOFF and at BUILD (3.7). `raise_to`: the
+    lane a re-size may move the task to, None where the lane is not sized again."""
+    q = shlex.quote
+    choices = ("ok", "raise", "keep", "return") if raise_to else ("ok", "keep", "return")
+    do = [f"{script(facts, 'tempo_spec_slice.py')} {q(facts['dir'])}",
+          f"{script(facts, 'tempo_spec_slice.py')} {q(facts['dir'])} --check",
+          f"{script(facts, 'tempo_cost.py')} {q(facts['dir'])}"]
+    do += [f"{one(key)} changes: {one(', '.join(order.get('files') or [])) or 'NIL'}"
+           for key, order in sorted(orders.items())]
+    do += [f"check the orders and their §5 lines{' and the re-size of the lane' if raise_to else ''} "
+           f"({facts['skill']}/references/plan.md 3.7)",
+           f"a source the architect reports missing: {facts['skill']}/references/after-stage.md 2.4"]
+    verdict = "ok: all holds. return: a SLICE: FAIL, a bad cost line or a §5 line goes back to the architect. "
+    if raise_to:
+        verdict += (f"raise: {state_cmd(facts, 'set', q(facts['dir']), '--lane', q(raise_to))} and write the reason to "
+                    f"{facts['dir']}/lane.md. ")
+    do.append(verdict + "keep: Jorge set the lane, so write `Lane <lane> kept (set by Jorge): <reason>` in "
+              f"{facts['dir']}/lane.md")
+    then = state_cmd(facts, "judge", q(facts["dir"]), code, q(f"<{'|'.join(choices)}>"), "--why", q("<reason>"))
+    return do, then
+
+
 def in_task(path, dir):
     """A stored path as an absolute one: it is relative to the task folder, or, from `.tempo/` on, to the checkout."""
     path = one(path)

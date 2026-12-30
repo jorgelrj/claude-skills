@@ -95,6 +95,32 @@ class Judge(unittest.TestCase):
                 self.assertEqual(tempo_state.stored_events(d), [])
 
 
+class SetFlow(Judge):
+    """`set --flow` corrects the flow that `init` guessed, only while the task is at TRIAGE."""
+
+    def set(self, *args, d=None):
+        return subprocess.run([sys.executable, str(STATE), "set", str(d or self.d), *args], capture_output=True,
+                              text=True, encoding="utf-8")
+
+    def test_it_changes_the_flow_and_the_branch_at_triage(self):
+        for flow in ("BUG", "FEATURE"):
+            r = self.set("--flow", flow, "--task-branch", "fix/x")
+            self.assertEqual(r.returncode, 0, r.stderr)
+            stored, events = self.stored()
+            self.assertEqual((stored["flow"], stored["task_branch"], events[-1]["flow"]), (flow, "fix/x", flow))
+
+    def test_it_is_refused_past_triage_and_for_the_other_flows_with_nothing_written(self):
+        cases = [("T-002", {"stage": "EXPLORE"}), ("T-003", {"flow": "QA", "stage": "QA"}), ("T-004", {"flow": "INV"}),
+                 ("T-005", {"flow": "WORKSPACE"})]
+        for tid, extra in cases:
+            with self.subTest(extra):
+                d = self.task(tid, **extra)
+                before = tempo_state.read_stored(d), tempo_state.stored_events(d)
+                r = self.set("--flow", "BUG", d=d)
+                self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+                self.assertEqual((tempo_state.read_stored(d), tempo_state.stored_events(d)), before)
+
+
 class StoredEvents(unittest.TestCase):
     def setUp(self):
         self.tmp = Path(tempfile.mkdtemp()).resolve()
