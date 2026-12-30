@@ -551,7 +551,7 @@ class EntryPointsTest(unittest.TestCase):
     def test_commands_a_campaign_session_runs_resolve_orch_without_loading_the_orchestrator(self):
         # A /tempo:campaign or /tempo:fleet session must not load the orchestrator skill, so any
         # command such a session may run resolves <orch> from the triage-rubric skill instead.
-        for name in ("campaign", "fleet", "notify", "report"):
+        for name in ("brief", "campaign", "fleet", "notify", "report"):
             text = (COMMANDS / f"{name}.md").read_text(encoding="utf-8")
             step1 = re.search(r"^1\. (.*?)(?=^1\.1 |^2\. )", text, re.S | re.M).group(1)
             self.assertNotRegex(step1, r"^Load the TEMPO `orchestrator` skill", name)

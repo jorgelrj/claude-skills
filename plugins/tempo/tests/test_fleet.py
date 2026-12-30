@@ -75,7 +75,7 @@ if s.get("flaky") and a[0] in ("get", "read", "send", "wait", "kill", "rm"):  # 
 if a[0] == "run":
     i, opts, labels = 1, {}, {}
     while i < len(a) and a[i] != "--":
-        if a[i] in ("--name", "--cwd"):
+        if a[i] in ("--name", "--cwd", "--parent"):
             opts[a[i]] = a[i + 1]; i += 2
         elif a[i] == "--label":
             k, v = a[i + 1].split("=", 1); labels[k] = v; i += 2
@@ -83,7 +83,7 @@ if a[0] == "run":
             opts[a[i]] = True; i += 1
     t = "t%d" % s["next"]; s["next"] += 1
     s["terms"][t] = {"address": t, "name": opts.get("--name"), "cwd": opts.get("--cwd"), "labels": labels,
-                     "argv": a[i + 1:], "opts": sorted(opts), "state": "live", "status": "working", "turn": 1, "screen": ""}
+                     "argv": a[i + 1:], "opts": sorted(opts), "parent": opts.get("--parent"), "state": "live", "status": "working", "turn": 1, "screen": ""}
     save(); print(json.dumps({"address": t, "state": "live"})); sys.exit(0)
 if a[0] == "ls":
     print(json.dumps([{"address": t, "labels": v.get("labels") or {}} for t, v in s["terms"].items()])); sys.exit(0)
@@ -136,6 +136,12 @@ if a[:1] == ["ls"]:
         if v.get("extra"):
             tabs.append({"id": "tb2", "terminals": [{"terminal": x} for x in v["extra"]]})
         out.append({"id": sp, "name": v["name"], "tabs": tabs})
+    # a terminal labelled with a space id the window does not know is a space of its own, as Herdr shows it
+    hf = os.path.join(d, "hc.json")
+    for t, v in (json.load(open(hf))["terms"] if os.path.exists(hf) else {}).items():
+        sp = (v.get("labels") or {}).get("herdr.space")
+        if sp and sp not in s["spaces"] and v.get("state") == "live":
+            out.append({"id": sp, "name": "repo", "tabs": [{"id": "adopt", "terminals": [{"terminal": t}]}]})
     print(json.dumps({"spaces": out})); sys.exit(0)
 hf = os.path.join(d, "hc.json")
 h = json.load(open(hf)) if os.path.exists(hf) else {"next": 1, "terms": {}, "sent": [], "down": False}
@@ -152,6 +158,9 @@ if a[:2] == ["do", "space.new"]:
     if s.get("new_fails"):
         sys.stderr.write("herdr-app: timed out"); sys.exit(1)
     print(json.dumps({"space": sp, "tab": "tb1", "terminal": t})); sys.exit(0)
+if a[:2] == ["do", "space.rename"]:
+    o = json.loads(a[2])
+    s.setdefault("renamed", {})[o["id"]] = o["name"]; dump(s, f); sys.exit(0)
 if a[:2] == ["do", "space.close"]:
     o = json.loads(a[2])
     s["closed"].append(o["id"]); dump(s, f); sys.exit(0)
@@ -993,6 +1002,93 @@ class Herdr(Base):
         self.in_a_space(terms=())
         self.fleet("stop", "K-1")
         self.assertEqual(self.herdr()["closed"], ["sp1"])  # else a relaunch would open a second space of that name
+
+
+class Helpers(Base):
+    """#376: a worker started from a herdr terminal is that terminal's helper (`hc run --parent`), and still has its
+    own space."""
+
+    def launcher(self, state="live", up=True):
+        if up:
+            self.herdr_up()
+        put(self.fake / "hc.json", json.dumps({"next": 2, "sent": [], "terms": {"t1": {
+            "address": "t1", "labels": {}, "state": state, "status": "working", "turn": 1, "screen": ""}}}))
+        self.env["HC_TERMINAL_ID"] = os.environ["HC_TERMINAL_ID"] = "t1"
+
+    def start(self):
+        out = self.fleet("start", "PD-1", "--repo", self.repo, "--", "add a thing")
+        self.assertIn("PD-1  RUNNING", out)
+        rec = tempo_fleet.load("PD-1")
+        return out, rec, self.hc()["terms"][rec["terminal"]]
+
+    def test_the_worker_is_the_launchers_helper_in_a_space_of_its_own(self):
+        self.launcher()
+        _, rec, t = self.start()
+        self.assertEqual((rec["parent_terminal"], t["parent"]), ("t1", "t1"))
+        self.assertTrue({"--outlive-parent", "--no-notify", "--bg"} <= set(t["opts"]))
+        self.assertNotIn("--no-parent", t["opts"])
+        self.assertEqual(t["labels"]["tempo-fleet"], "PD-1")
+        self.assertEqual(rec["space"], t["labels"]["herdr.space"])
+        self.assertEqual(rec["space"], t["labels"]["tempo-fleet-space"])
+        if os.name != "nt":  # through the login shell, as space.new runs it
+            self.assertEqual((t["argv"][1], t["argv"][4], t["argv"][5]), ("-lic", "env", "TEMPO_FLEET=PD-1"))
+        self.assertEqual(self.herdr()["renamed"], {rec["space"]: "tempo: PD-1"})
+        self.assertEqual(self.herdr()["spaces"], {})  # space.new, which takes no parent, is not used
+        self.fleet("stop", "PD-1")
+        self.assertEqual(self.herdr()["closed"], [rec["space"]])
+
+    def test_with_the_window_closed_it_is_still_a_helper_and_labelled_for_its_space(self):
+        self.launcher(up=False)
+        out, rec, t = self.start()
+        self.assertEqual(t["parent"], "t1")
+        self.assertIn("herdr.space", t["labels"])  # Herdr's kill of the launcher stops at a labelled helper
+        self.assertIsNone(rec.get("space"))
+        self.assertIn(f"hc attach {rec['terminal']}", out)
+
+    def test_without_herdr_app_the_helper_is_still_labelled(self):
+        self.launcher(up=False)
+        with mock.patch.object(tempo_fleet.tempo_os, "which", lambda n: None if n == "herdr-app" else shutil.which(n)):
+            got = tempo_fleet.Hc().launch(self.record(key="PD-2", parent_terminal="t1"), ["claude"], {})
+        t = self.hc()["terms"][got["terminal"]]
+        self.assertEqual(t["parent"], "t1")
+        self.assertIn("herdr.space", t["labels"])
+        self.assertIsNone(got["space"])
+
+    def test_a_helper_found_after_a_launch_that_was_not_recorded_gets_its_space_named(self):
+        self.launcher()
+        s = self.hc()
+        s["terms"]["t5"] = {"address": "t5", "state": "live", "status": "working", "turn": 1, "screen": "", "labels": {
+            "tempo-fleet": "K-1", "tempo-fleet-run": "run1", "herdr.space": "spX", "tempo-fleet-space": "spX"}}
+        put(self.fake / "hc.json", json.dumps(s))
+        kind, got = tempo_fleet.Hc().look(self.record())
+        self.assertEqual((kind, got["space"], got["name"]), ("found", "spX", "tempo: K-1"))
+        self.assertEqual(self.herdr()["renamed"], {"spX": "tempo: K-1"})
+
+    def test_the_login_shell_wraps_a_command_as_its_syntax_needs(self):
+        if os.name == "nt":
+            self.skipTest("POSIX only")
+        import pwd
+        for shell, ran, script in (("/x/fish", "/x/fish", "command $argv[2..]; exec $argv[1] -li"),
+                                   ("/bin/zsh", "/bin/zsh", '"$@"; exec "$0" -li'),
+                                   ("/x/nu", "/bin/sh", '"$@"; exec "$0" -li')):
+            with mock.patch.object(pwd, "getpwuid", lambda _: mock.Mock(pw_shell=shell)):
+                self.assertEqual(tempo_fleet.in_login_shell(["a b", "c"]), [ran, "-lic", script, ran, "a b", "c"])
+
+    def test_a_launcher_that_is_not_live_is_no_parent(self):
+        self.launcher(state="finished")
+        _, rec, t = self.start()
+        self.assertIsNone(t.get("parent"))
+        self.assertEqual(rec["space"], "sp1")  # the space made as for any other caller
+
+    def test_a_relaunch_from_another_terminal_keeps_the_launcher(self):
+        self.launcher()
+        s = self.hc()
+        s["terms"]["t9"] = dict(s["terms"]["t1"], address="t9")
+        put(self.fake / "hc.json", json.dumps(s))
+        os.environ["HC_TERMINAL_ID"] = "t9"
+        self.assertEqual(tempo_fleet.Hc.parent_of({"parent_terminal": "t1"}), "t1")
+        self.assertEqual(tempo_fleet.Hc.parent_of({"parent_terminal": "gone"}), "t9")
+        self.assertEqual(tempo_fleet.Hc.parent_of({}), "t9")
 
 
 class FakeBackend:
