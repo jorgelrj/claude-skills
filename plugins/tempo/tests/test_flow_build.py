@@ -1,0 +1,714 @@
+"""Tests for tempo_flow_build.py, the stage rules of BUILD and INTEGRATE: made-up states and facts, no store.
+
+Run: python3 plugins/tempo/tests/run_tests.py test_flow_build
+"""
+import os
+import re
+import subprocess
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+PLUGIN = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(PLUGIN / "skills" / "orchestrator" / "scripts"))
+import tempo_facts  # noqa: E402
+import tempo_flow_build as fb  # noqa: E402
+import tempo_say  # noqa: E402
+
+SKILL = "/plug/skills/orchestrator"
+SCRIPTS = f"{SKILL}/scripts"
+DIR = "/repo/.tempo/T-001"
+BASE, TASK = "0" * 40, "f" * 40
+HEAD = {f"WO-0{n}": str(n) * 40 for n in range(1, 5)}
+SEVEN = {k: v[:7] for k, v in HEAD.items()}
+
+
+def order(*depends, files=("src/a.py",)):
+    return {"depends": [tuple(x) for x in depends], "files": list(files), "costly": False}
+
+
+def built(k, in_task=False, start=BASE, head=None, **more):
+    return {"head": head or HEAD[k], "start": start, "in_task": in_task, "outside": [], "keep_out": [],
+            "local_ids": [], **more}
+
+
+def stored(k, status="DONE", **more):
+    n = k[3:]
+    return {"status": status, "branch": f"tempo/x-wo-{n}", "worktree": f"/wt/T-001-wo-{n}", **more}
+
+
+def builder(k, position, end="done", label="builder"):
+    n = k[3:]
+    out = f"report-{n}.md" if label == "builder" else f"preflight-{n}.md"
+    return {"label": f"{label}-{n}", "output": f"{DIR}/{out}", "position": position,
+            "end": position + 1 if end == "done" else end}
+
+
+def agent(label, output):
+    return {"label": label, "output": f"{DIR}/{output}", "prompt": ""}
+
+
+def state(stage="BUILD", orders=None, judged=(), **more):
+    return {"task": "T-001", "flow": "FEATURE", "lane": "M", "mode": "FULL", "stage": stage, "status": "RUNNING",
+            "base_commit": BASE, "base_branch": "develop", "task_branch": "feat/x", "next": None, "agents": {},
+            "counters": {"review": 0, "review_limit": 3}, "work_orders": orders or {},
+            "judgements": {code: {"choice": choice, "why": "because", "at": ""} for code, choice in judged}, **more}
+
+
+def passed(*keys):
+    return [(f"scope:{k}@{SEVEN[k]}", "pass") for k in keys]
+
+
+def facts(orders=None, git=None, task_head=TASK, **over):
+    out = {
+        "files": frozenset({"spec.md", "prompts/common.json"}), "card": {}, "repro": {}, "spec": {}, "split": [],
+        "orders": {"WO-01": order()} if orders is None else orders, "reports": {}, "precheck": {}, "order_checks": {},
+        "decided": {}, "runs": [], "log": [], "holds": [], "fix_round": {},
+        "limits": {"max_parallel_builders": 4, "order_check": True},
+        "git": {"task_head": task_head, "orders": git or {}}, "integration": {}, "integrate_run": {},
+        "sync_due": False,
+        "names": {"repo": "/repo", "base_branch": "develop", "task_branch": "feat/x", "worktree_root": "/wt",
+                  "cfg": "uv run /plug/config.py"},
+        "dir": DIR, "label": "T-001", "claimed": False, "scripts": SCRIPTS, "skill": SKILL, "held": {}, "ready": []}
+    out.update(over)
+    return out
+
+
+def build(s, f):
+    return fb.STAGES["BUILD"](s, f)
+
+
+def integrate(s, f):
+    return fb.STAGES["INTEGRATE"](s, f)
+
+
+def beside(s, f):
+    return fb.BESIDE[s["stage"]](s, f)
+
+
+def text(a):
+    return "\n".join(a[1])
+
+
+def report(result="PASS", *deviations):
+    return {"result": result, "deviations": list(deviations)}
+
+
+TWO = {"WO-01": order(), "WO-02": order()}
+CHAIN = {"WO-01": order(), "WO-02": order(("WO-01", "start"))}
+
+
+class Waves(unittest.TestCase):
+    def test_a_start_dependency_opens_a_later_wave_and_an_order_one_does_not(self):
+        orders = {"WO-01": order(), "WO-02": order(("WO-01", "order")), "WO-03": order(("WO-02", "start")),
+                  "WO-04": order(("WO-03", "order"))}
+        self.assertEqual(fb.waves(orders), {"WO-01": 0, "WO-02": 0, "WO-03": 1, "WO-04": 1})
+
+    def test_a_cycle_and_a_slice_order_end(self):
+        orders = {"WO-01": order(("WO-02", "start")), "WO-02": order(("WO-01", "start")), "S-1/WO-01": order()}
+        self.assertEqual(sorted(fb.waves(orders)), ["WO-01", "WO-02"])
+
+
+class Build(unittest.TestCase):
+    def test_a_parallel_wave_starts_in_one_step_with_one_line_per_order(self):
+        a = build(state(), facts(TWO, task_head=""))
+        self.assertEqual(a[0], "AGENT wave")
+        self.assertEqual(len(a[1]), 2)
+        for k, line in zip(("01", "02"), a[1]):
+            for words in (f"uv run /plug/config.py names --repo /repo --branch feat/x --wo {int(k)}",
+                          f"git -C /repo worktree add /wt/T-001-wo-{k} -b <branch> {BASE}",
+                          f"uv run /plug/config.py setup --worktree /wt/T-001-wo-{k}",
+                          f"tempo_state.py wo {DIR} WO-{k}", "--status ISSUED", "--role builder --mode BUILD",
+                          f"--label builder-{k} --output report-{k}.md", f"--input {DIR}/wo-{k}.md",
+                          f"--input {DIR}/spec.md"):
+                self.assertIn(words, line)
+        self.assertIn(f"agent {DIR} start builder-01=<id> builder-02=<id>", a[2])
+
+    def test_an_order_dependency_is_in_the_same_wave(self):
+        a = build(state(), facts({"WO-01": order(), "WO-02": order(("WO-01", "order"))}, task_head=""))
+        self.assertEqual((a[0], len(a[1])), ("AGENT wave", 2))
+
+    def test_a_start_dependency_waits_and_is_preflighted(self):
+        a = build(state(), facts(CHAIN, task_head=""))
+        self.assertEqual(len(a[1]), 2)
+        self.assertIn("--mode BUILD --label builder-01", a[1][0])
+        self.assertIn("--mode PREFLIGHT --label preflight-02 --output preflight-02.md", a[1][1])
+        self.assertIn("'task branch=feat/x'", a[1][1])
+        self.assertIn("--status BLOCKED", a[2])
+
+    def test_preflight_stops_at_the_builder_limit_and_the_wave_does_not(self):
+        a = build(state(), facts(CHAIN, task_head="", limits={"max_parallel_builders": 1, "order_check": True}))
+        self.assertEqual(len(a[1]), 1)
+
+    def test_an_unknown_builder_limit_changes_only_the_text(self):
+        f = facts(CHAIN, task_head="", limits={"max_parallel_builders": None, "order_check": True})
+        a = build(state(), f)
+        self.assertEqual((a[0], len(a[1])), ("AGENT wave", 2))
+        self.assertIn("limits.max_parallel_builders from the config", a[2])
+
+    def test_a_bug_starts_its_first_wave_at_the_repro_commit(self):
+        a = build(state(flow="BUG"), facts(task_head="", repro={"commit": "abc1234", "blob": "", "source": ""}))
+        self.assertIn("-b <branch> abc1234", a[1][0])
+        a = build(state(flow="BUG"), facts(task_head="", repro={}))
+        self.assertEqual(a[0], "READ unplaced")
+
+    def test_an_issued_order_with_no_builder_keeps_its_worktree(self):
+        s = state(orders={"WO-01": stored("WO-01", "ISSUED")})
+        a = build(s, facts(git={"WO-01": built("WO-01")}, runs=[builder("WO-01", 1)]))
+        self.assertEqual(a[0], "AGENT wave")
+        self.assertNotIn("worktree add", a[1][0])
+        self.assertIn("/wt/T-001-wo-01", a[1][0])
+
+    def test_a_preflighted_order_continues_its_builder(self):
+        s = state(orders={"WO-01": stored("WO-01")}, judged=passed("WO-01"))
+        f = facts(CHAIN, git={"WO-01": built("WO-01", in_task=True)},
+                  runs=[builder("WO-02", 1, label="preflight"), builder("WO-01", 3)])
+        a = build(s, f)
+        self.assertEqual(a[0], "AGENT wave")
+        self.assertIn("--again", a[1][0])
+        self.assertIn("-b <branch> feat/x", a[1][0])
+
+    def test_a_relative_worktree_root_is_under_the_repo(self):
+        names = facts()["names"] | {"worktree_root": ".tempo/worktrees"}
+        line = build(state(), facts(task_head="", names=names))[1][0]
+        self.assertIn("worktree add /repo/.tempo/worktrees/T-001-wo-01 ", line)
+        self.assertIn("--field worktree=/repo/.tempo/worktrees/T-001-wo-01", line)
+
+    def test_no_order_asks_the_architect(self):
+        a = build(state(), facts({}))
+        self.assertEqual(a[0], "AGENT architect")
+        self.assertIn("--mode HANDOFF", text(a))
+
+    def test_a_report_with_no_done_status_is_recorded(self):
+        s = state(orders={"WO-01": stored("WO-01", "ISSUED")})
+        a = build(s, facts(reports={"WO-01": report()}, runs=[builder("WO-01", 1)]))
+        self.assertEqual(a[0], "RUN wo-done")
+        self.assertIn(f"tempo_state.py wo {DIR} WO-01 --status DONE", a[2])
+
+    def test_a_blocked_report_goes_to_the_architect_then_is_rebuilt(self):
+        s = state(orders={"WO-01": stored("WO-01", "ISSUED")})
+        f = facts(reports={"WO-01": report("BLOCKED")}, git={"WO-01": built("WO-01")}, runs=[builder("WO-01", 1)])
+        a = build(s, f)
+        self.assertEqual(a[0], "AGENT amend")
+        self.assertIn("--role architect --mode AMEND", text(a))
+        f["runs"].append({"label": "architect", "output": f"{DIR}/spec.md", "position": 4, "end": 5})
+        self.assertEqual(build(s, f)[0], "AGENT wave")
+
+    def test_a_blocked_preflight_goes_to_the_architect(self):
+        s = state(orders={"WO-02": {"status": "BLOCKED"}})
+        a = build(s, facts(CHAIN, runs=[builder("WO-02", 1, label="preflight")]))
+        self.assertEqual(a[0], "AGENT amend")
+
+    def test_the_scope_check_lists_what_it_found(self):
+        s = state(orders={"WO-01": stored("WO-01")})
+        g = built("WO-01", outside=["x/y.py"], keep_out=["node_modules/a"], local_ids=["src/a.py:3: # WO-01"])
+        a = build(s, facts(git={"WO-01": g}, runs=[builder("WO-01", 1)]))
+        self.assertEqual(a[0], "JUDGE scope")
+        for words in ("x/y.py", "node_modules/a", "src/a.py:3: # WO-01", "references/build.md"):
+            self.assertIn(words, text(a))
+        self.assertIn(f"judge {DIR} scope:WO-01@{SEVEN['WO-01']} <pass|fix|amend>", a[2])
+
+    def test_the_bug_scope_check_holds_the_repro_guard(self):
+        s = state(flow="BUG", orders={"WO-01": stored("WO-01")})
+        repro = {"commit": "abc", "file": "t/test_a.py", "name": "test_it", "source": "s1",
+                 "blob": "b1 (from Commit)"}
+        a = build(s, facts(git={"WO-01": built("WO-01")}, repro=repro))
+        self.assertIn(f"{SCRIPTS}/tempo_repro.py check --repo /repo --ref tempo/x-wo-01 --file t/test_a.py "
+                      "--name test_it --source-hash s1 --blob b1`", text(a))
+
+    def test_a_scope_judged_fix_or_amend_is_carried_out(self):
+        for choice, action in (("fix", "AGENT fix"), ("amend", "AGENT amend")):
+            s = state(orders={"WO-01": stored("WO-01")}, judged=[(f"scope:WO-01@{SEVEN['WO-01']}", choice)])
+            f = facts(git={"WO-01": built("WO-01")}, runs=[builder("WO-01", 1)])
+            self.assertEqual(build(s, f)[0], action)
+        f["runs"].append({"label": "architect", "output": f"{DIR}/spec.md", "position": 4, "end": 5})
+        self.assertEqual(build(s, f)[0], "AGENT fix")
+
+    def test_a_deviation_and_a_stale_doc_are_judged(self):
+        s = state(orders={"WO-01": stored("WO-01")}, judged=passed("WO-01"))
+        for line in (("CUT", "part of a step"), ("MECHANICAL", "doc a.md now stale: the flag")):
+            a = build(s, facts(git={"WO-01": built("WO-01")}, reports={"WO-01": report("PASS", line)}))
+            self.assertEqual(a[0], "JUDGE deviation", line)
+            self.assertIn(line[1], text(a))
+            self.assertIn(f"deviation:WO-01@{SEVEN['WO-01']} <none|amended|fixed>", a[2])
+        a = build(s, facts(git={"WO-01": built("WO-01")},
+                           reports={"WO-01": report("PASS", ("MECHANICAL", "a file name"))}))
+        self.assertEqual(a[0], "RUN build-done")
+
+    def lane_l(self, check=None, **over):
+        more = {} if check is None else {"check": check}
+        s = state(lane="L", orders={"WO-01": stored("WO-01", **more)}, judged=passed("WO-01"))
+        return s, facts(CHAIN, git={"WO-01": built("WO-01")}, **{"runs": [builder("WO-01", 1)], **over})
+
+    def test_an_order_check_is_marked_then_run_then_fixed(self):
+        s, f = self.lane_l()
+        a = build(s, f)
+        self.assertEqual(a[0], "RUN order-check-owed")
+        self.assertIn(f"tempo_sensitive.py --repo /repo --base {BASE} --head {HEAD['WO-01']}", text(a))
+        self.assertIn("--check <owed|no>", a[2])
+        s, f = self.lane_l("owed")
+        a = build(s, f)
+        self.assertEqual(a[0], "AGENT order-check")
+        self.assertIn("--label reviewer-order-01 --output review/order-01.md", text(a))
+        self.assertIn("lens=ORDER", text(a))
+        check = {"label": "reviewer-order-01", "output": f"{DIR}/review/order-01.md", "position": 4, "end": 5}
+        s, f = self.lane_l("owed", order_checks={"WO-01": {"blocking": 1}}, runs=[builder("WO-01", 1), check])
+        a = build(s, f)
+        self.assertEqual(a[0], "AGENT order-fix")
+        self.assertIn("--mode FIX", text(a))
+        self.assertIn(f"--input {DIR}/review/order-01.md", text(a))
+        f["runs"].append(builder("WO-01", 7))
+        self.assertEqual(build(s, f)[0], "RUN chain-forward")
+
+    def test_an_unknown_order_check_counts_as_on_and_a_pattern_task_owes_none(self):
+        s, f = self.lane_l(limits={"max_parallel_builders": 4, "order_check": None})
+        self.assertEqual(build(s, f)[0], "RUN order-check-owed")
+        s["pattern"] = True
+        self.assertEqual(build(s, f)[0], "RUN chain-forward")
+
+    def test_a_chain_is_forwarded_and_the_check_does_not_hold_it_back(self):
+        s = state(orders={"WO-01": stored("WO-01")}, judged=passed("WO-01"))
+        f = facts(CHAIN, git={"WO-01": built("WO-01")})
+        a = build(s, f)
+        self.assertEqual(a[0], "RUN chain-forward")
+        self.assertIn("git -C /wt/T-001-int merge --ff-only tempo/x-wo-01", text(a))
+        self.assertIn("git -C /repo fetch . tempo/x-wo-01:feat/x", text(a))
+        s, f = self.lane_l("owed")
+        s["agents"] = {"x": agent("reviewer-order-01", "review/order-01.md")}
+        self.assertEqual(beside(s, f)[0], "RUN chain-forward")
+
+    def late(self, **later):
+        s = state(lane="L", orders={"WO-01": stored("WO-01", check="owed"), "WO-02": stored("WO-02", check="no")},
+                  judged=passed("WO-01", "WO-02"))
+        check = {"label": "reviewer-order-01", "output": f"{DIR}/review/order-01.md", "position": 6, "end": 7}
+        git = {"WO-01": built("WO-01"), "WO-02": built("WO-02", start="9" * 40)}
+        return s, facts(CHAIN, git=git, order_checks={"WO-01": {"blocking": 2}},
+                        runs=[builder("WO-01", 1), builder("WO-02", 3), check], **later)
+
+    def test_a_late_finding_is_fixed_before_the_chain_is_rebased(self):
+        s, f = self.late()
+        self.assertEqual(build(s, f)[0], "AGENT order-fix")
+        f["runs"].append(builder("WO-01", 9))
+        a = build(s, f)
+        self.assertEqual(a[0], "RUN chain-rebase")
+        self.assertIn(f"git -C /wt/T-001-wo-02 rebase --onto {HEAD['WO-01']} {'9' * 40}", text(a))
+        self.assertIn("8.1", text(a))
+
+    def test_no_further_order_of_the_chain_starts_while_a_finding_is_open(self):
+        s = state(lane="L", orders={"WO-01": stored("WO-01", check="owed")}, judged=passed("WO-01"),
+                  agents={"x": agent("builder-01", "report-01.md")})
+        f = facts(CHAIN, git={"WO-01": built("WO-01", in_task=True)}, order_checks={"WO-01": {"blocking": 1}},
+                  runs=[builder("WO-01", 1), {"label": "reviewer-order-01", "end": 4, "position": 3,
+                                             "output": f"{DIR}/review/order-01.md"},
+                        builder("WO-01", 5, end=None)])
+        self.assertIsNone(beside(s, f))
+
+    def test_beside_a_builder_the_other_order_of_the_wave_starts_and_a_done_one_is_checked(self):
+        s = state(orders={"WO-01": stored("WO-01", "ISSUED")}, agents={"x": agent("builder-01", "report-01.md")})
+        a = beside(s, facts(TWO, task_head=""))
+        self.assertEqual((a[0], len(a[1])), ("AGENT wave", 1))
+        self.assertIn("builder-02", a[1][0])
+        s["work_orders"]["WO-02"] = stored("WO-02")
+        self.assertEqual(beside(s, facts(TWO, git={"WO-02": built("WO-02")}))[0], "JUDGE scope")
+
+    def test_beside_a_chain_a_later_order_is_preflighted(self):
+        s = state(orders={"WO-01": stored("WO-01", "ISSUED")}, agents={"x": agent("builder-01", "report-01.md")})
+        a = beside(s, facts(CHAIN, task_head=""))
+        self.assertEqual(a[0], "AGENT preflight")
+        self.assertIn("preflight-02", a[1][0])
+
+    def test_beside_nothing_is_owed_and_an_unknown_fact_waits(self):
+        s = state(orders={"WO-01": stored("WO-01", "ISSUED")}, agents={"x": agent("builder-01", "report-01.md")})
+        self.assertIsNone(beside(s, facts()))
+        self.assertIsNone(beside(s, facts(git=None) | {"git": None}))
+
+    def test_build_done_moves_to_integrate(self):
+        s = state(orders={k: stored(k) for k in TWO}, judged=passed("WO-01", "WO-02"))
+        a = build(s, facts(TWO, git={k: built(k) for k in TWO}))
+        self.assertEqual(a[0], "RUN build-done")
+        self.assertIn(f"tempo_state.py log {DIR} BUILD report-02.md PASS --to INTEGRATE", a[2])
+
+    def round(self, source, small=True, runs=(), **more):
+        s = state(orders={"WO-01": stored("WO-01")}, judged=passed("WO-01"), **more)
+        fr = {"source": source, "file": "findings-r1.md", "position": 10,
+              "orders": {"WO-01": {"small": small, "what": ["F-1: a thing"]}}}
+        f = facts(git={"WO-01": built("WO-01", in_task=True)}, fix_round=fr,
+                  log=[{"stage": "INTEGRATE", "result": "PASS", "to": "REVIEW", "position": 5,
+                        "artifact": "integration.md"}], runs=[builder("WO-01", 1), *runs])
+        return s, f
+
+    def test_an_integrate_fail_is_counted_then_fixed(self):
+        s, f = self.round("INTEGRATE")
+        a = build(s, f)
+        self.assertEqual(a[0], "RUN count-fail")
+        self.assertIn(f"tempo_state.py bump {DIR} review --hold", a[2])
+        f["holds"] = [11]
+        a = build(s, f)
+        self.assertEqual(a[0], "AGENT fix")
+        for words in ("--mode FIX", "--label builder-01", "F-1: a thing", f"--input {DIR}/findings-r1.md",
+                      "'fold fixes=<git.fold_fixes>'", "'PR open=no'", "/wt/T-001-wo-01"):
+            self.assertIn(words, text(a))
+        self.assertNotIn("reset --hard", text(a))
+
+    def test_a_count_past_the_limit_asks_jorge(self):
+        s, f = self.round("INTEGRATE", counters={"review": 4, "review_limit": 3})
+        f["holds"] = [11]
+        self.assertEqual(build(s, f)[0], "ASK loop-limit")
+        f["decided"] = {"LOOP-LIMIT": {"position": 12, "by": "jorge"}}
+        self.assertEqual(build(s, f)[0], "AGENT fix")
+
+    def test_a_small_review_fix_needs_no_architect(self):
+        s, f = self.round("REVIEW")
+        self.assertEqual(build(s, f)[0], "AGENT fix")
+
+    def test_a_large_review_fix_and_a_qa_failure_are_amended_first(self):
+        for source, small in (("REVIEW", False), ("QA", True), ("QA", False)):
+            s, f = self.round(source, small)
+            a = build(s, f)
+            self.assertEqual(a[0], "AGENT amend-findings", source)
+            self.assertIn("--mode AMEND", text(a))
+            f["runs"].append({"label": "architect", "output": f"{DIR}/spec.md", "position": 11, "end": 12})
+            self.assertEqual(build(s, f)[0], "AGENT fix", source)
+
+    def test_a_round_is_never_done_while_a_fix_is_not_built(self):
+        s, f = self.round("REVIEW", runs=[builder("WO-01", 11, end=None)])
+        self.assertNotEqual(build(s, f)[0], "RUN build-done")
+        s, f = self.round("REVIEW", runs=[builder("WO-01", 11)])
+        f["git"]["orders"]["WO-01"] = built("WO-01")
+        s["judgements"] = {}
+        self.assertEqual(build(s, f)[0], "JUDGE scope")
+        s["judgements"] = {f"scope:WO-01@{SEVEN['WO-01']}": {"choice": "pass", "why": "", "at": ""}}
+        self.assertEqual(build(s, f)[0], "RUN build-done")
+
+    def test_a_branch_that_left_the_task_branch_is_reset_and_a_gone_one_made_again(self):
+        s, f = self.round("REVIEW")
+        f["git"]["orders"]["WO-01"] = built("WO-01", in_task=False)
+        self.assertIn("git -C /wt/T-001-wo-01 reset --hard feat/x", text(build(s, f)))
+        f["git"]["orders"] = {}
+        self.assertIn("worktree add /wt/T-001-wo-01 -B tempo/x-wo-01 feat/x", text(build(s, f)))
+
+    def test_a_reopened_task_is_unplaced(self):
+        s, f = self.round("REOPEN")
+        f["fix_round"]["orders"] = None
+        a = build(s, f)
+        self.assertEqual(a[0], "READ unplaced")
+        self.assertIn("references/pr-changes.md", text(a))
+
+
+def report_file(d, name, head, result="PASS", run=""):
+    """A report as tempo_integrate.py writes it for a change with no code (or, with `run`, with one run)."""
+    (d / name).write_text("\n".join([
+        "# Integration Report: T-001", "Inputs: NIL · Issued by: tempo_integrate.py", "", "## 1 Branch",
+        "- Integration branch: feat/x", f"- Base: develop at {BASE}", f"- Head: {head}", f"- Tested since: {BASE}",
+        "", "## 4 Verification", "- Bars: NONE: no code paths (docs only)",
+        run or "- NIL: no command runs on a diff with no code", "", "## 5 Result", result, "",
+        "## 6 Returned to build", "- NIL", ""]), encoding="utf-8")
+
+
+class Integrate(unittest.TestCase):
+    def setUp(self):
+        self.s = state("INTEGRATE", orders={"WO-01": stored("WO-01")})
+
+    def facts(self, **over):
+        over.setdefault("git", {"WO-01": built("WO-01")})
+        over.setdefault("runs", [builder("WO-01", 1)])
+        return facts(**over)
+
+    def judge(self, code, choice="none"):
+        self.s["judgements"][code] = {"choice": choice, "why": "w", "at": ""}
+
+    def drifted(self):
+        self.judge(f"drift:{SEVEN['WO-01']}")
+
+    def run_(self, status, position=8):
+        return {"id": "r7", "status": status, "position": position}
+
+    def result(self, result="PASS", head=TASK):
+        return {"file": "integration.md", "result": result, "head": head, "returned": []}
+
+    def test_base_drift_comes_first(self):
+        a = integrate(self.s, self.facts())
+        self.assertEqual(a[0], "RUN base-drift")
+        self.assertIn("git -C /repo fetch origin develop", text(a))
+        self.assertIn(f"judge {DIR} drift:{SEVEN['WO-01']} <none|rebased|skipped>", a[2])
+
+    def test_with_no_task_branch_drift_creates_it_first(self):
+        a = integrate(self.s, self.facts(task_head=""))
+        self.assertIn(f"git -C /repo branch feat/x {BASE}", a[1][0])
+        self.s["flow"] = "BUG"
+        a = integrate(self.s, self.facts(task_head="", repro={"commit": "abc1234"}))
+        self.assertIn("git -C /repo branch feat/x abc1234", a[1][0])
+
+    def test_a_wave_has_no_drift_and_no_overlap(self):
+        orders = {"WO-01": order(), "WO-02": order(("WO-01", "start"))}
+        a = integrate(self.s, self.facts(orders=orders))
+        self.assertEqual(a[0], "RUN integrate")
+        for words in ("--kind WAVE", "--order WO-01=tempo/x-wo-01", "--label integrate", "--in /repo",
+                      "--cfg 'uv run /plug/config.py'", "--worktree /wt/T-001-int", "--task-branch feat/x",
+                      f"--base {BASE}", "--base-branch develop"):
+            self.assertIn(words, text(a))
+        self.assertNotIn("--merge-only", text(a))
+
+    def test_the_last_integrate_merges_first(self):
+        self.drifted()
+        a = integrate(self.s, self.facts())
+        self.assertEqual(a[0], "RUN merge")
+        self.assertIn("--kind LAST", text(a))
+        self.assertIn("--merge-only", text(a))
+        self.assertIn(f"overlap {DIR} --head <H>", a[2])
+
+    def test_after_a_pass_moved_to_review_it_is_a_fix(self):
+        self.drifted()
+        log = [{"stage": "INTEGRATE", "result": "PASS", "to": "REVIEW", "position": 0, "artifact": "integration.md"}]
+        self.assertIn("--kind FIX", text(integrate(self.s, self.facts(log=log))))
+
+    def test_orders_are_in_dependency_order_with_the_bug_and_critical_flags(self):
+        orders = {"WO-01": order(("WO-02", "order")), "WO-02": order()}
+        s = state("INTEGRATE", orders={k: stored(k) for k in orders}, flow="BUG", critical=True,
+                  judged=[(f"drift:{SEVEN['WO-01']}", "none")])
+        a = integrate(s, facts(orders, git={k: built(k) for k in orders}, task_head="",
+                               repro={"commit": "abc1234", "file": "t/test_a.py"}))
+        self.assertIn("--order WO-02=tempo/x-wo-02 --order WO-01=tempo/x-wo-01", text(a))
+        self.assertIn("--start abc1234 --repro t/test_a.py --critical", text(a))
+
+    def test_a_rebased_bug_runs_the_repro_guard(self):
+        self.s["flow"] = "BUG"
+        self.judge(f"drift:{SEVEN['WO-01']}", "rebased")
+        repro = {"commit": "abc", "file": "t/test_a.py", "name": "test_it", "source": "", "blob": "b1"}
+        a = integrate(self.s, self.facts(repro=repro))
+        self.assertEqual(a[0], "RUN repro-guard")
+        self.assertIn("tempo_repro.py check --repo /repo --ref feat/x", text(a))
+        self.judge(f"repro-guard:{SEVEN['WO-01']}", "fail")
+        self.assertEqual(integrate(self.s, self.facts(repro=repro))[0], "RUN repro-guard")
+        self.judge(f"repro-guard:{SEVEN['WO-01']}", "pass")
+        self.assertEqual(integrate(self.s, self.facts(repro=repro))[0], "RUN merge")
+
+    def test_the_review_runs_beside_an_overlap_with_no_round(self):
+        self.s["overlap"] = {"head": TASK, "files": {}, "took": None}
+        a = integrate(self.s, self.facts(integrate_run=self.run_("ended", 3)))
+        self.assertEqual(a[0], "AGENT review-beside")
+        for words in ("§3.10", f"tempo_state.py bump {DIR} review", "--max 5", "--kind LAST"):
+            self.assertIn(words, text(a))
+        self.assertNotIn("--merge-only", text(a))
+
+    def test_a_run_that_goes_on_is_waited_for(self):
+        self.s["overlap"] = {"head": TASK, "files": {}, "took": "new"}
+        f = self.facts(integrate_run=self.run_("running"), integration=self.result())
+        a = integrate(self.s, f)
+        self.assertEqual(a[0], "RUN integrate-wait")
+        self.assertIn(f"tempo_run.py --task {DIR} wait r7", text(a))
+
+    def test_a_dead_run_is_started_again(self):
+        self.s["overlap"] = {"head": TASK, "files": {}, "took": "new"}
+        a = integrate(self.s, self.facts(integrate_run=self.run_("dead")))
+        self.assertEqual(a[0], "RUN integrate")
+        self.assertIn("--max 5", text(a))
+        self.assertIn("--in /wt/T-001-int", text(a))
+
+    def test_a_judged_agent_gets_the_integrator_once(self):
+        self.drifted()
+        self.judge(f"integrate:{SEVEN['WO-01']}", "agent")
+        a = integrate(self.s, self.facts(integrate_run=self.run_("ended", 3)))
+        self.assertEqual(a[0], "AGENT integrator")
+        self.assertIn(f"--role integrator --mode MERGE --label integrator-{SEVEN['WO-01']}", text(a))
+        ran = {"label": f"integrator-{SEVEN['WO-01']}", "output": f"{DIR}/integration.md", "position": 4, "end": 5}
+        a = integrate(self.s, self.facts(runs=[builder("WO-01", 1), ran]))
+        self.assertEqual(a[0], "RUN merge")
+
+    def test_a_stale_report_is_not_taken(self):
+        self.drifted()
+        stale = self.facts(integration=self.result(head="e" * 40), integrate_run=self.run_("ended"))
+        self.assertEqual(integrate(self.s, stale)[0], "RUN merge")
+        before = self.facts(integration=self.result(), integrate_run=self.run_("ended", 0))
+        self.assertEqual(integrate(self.s, before)[0], "RUN merge")
+        self.s["overlap"] = {"head": "d" * 40, "files": {}, "took": "new"}
+        self.assertEqual(integrate(self.s, stale)[0], "RUN integrate")
+
+    def test_a_pass_of_the_overlap_head_is_logged(self):
+        self.s["overlap"] = {"head": TASK[:12], "files": {}, "took": "new"}
+        a = integrate(self.s, self.facts(integration=self.result(), integrate_run=self.run_("ended")))
+        self.assertEqual(a[0], "RUN integrate-pass")
+        self.assertIn(f"log {DIR} INTEGRATE integration.md PASS --to REVIEW", a[2])
+
+    def test_a_pass_on_another_head_moves_the_overlap_first(self):
+        self.s["overlap"] = {"head": "d" * 40, "files": {}, "took": "new"}
+        a = integrate(self.s, self.facts(integration=self.result(), integrate_run=self.run_("ended")))
+        self.assertEqual(a[0], "RUN overlap")
+        self.assertIn(f"overlap {DIR} --head {TASK}", a[2])
+
+    def test_a_wave_pass_goes_back_to_build(self):
+        orders = {"WO-01": order(), "WO-02": order(("WO-01", "start"))}
+        a = integrate(self.s, self.facts(orders=orders, integration=self.result(), integrate_run=self.run_("ended")))
+        self.assertIn(f"log {DIR} INTEGRATE integration.md PASS --to BUILD", a[2])
+
+    def test_a_docs_only_fix_is_read_from_its_report(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            report_file(Path(tmp), "integration-docs-1.md", TASK)
+            got = tempo_facts._integration(Path(tmp))
+        a = integrate(self.s, self.facts(integration=got, integrate_run=self.run_("ended")))
+        self.assertEqual(a[0], "RUN integrate-pass")
+        self.assertIn("INTEGRATE integration-docs-1.md PASS", a[2])
+
+    def test_a_fail_stops_what_runs_then_logs(self):
+        self.s["overlap"] = {"head": TASK, "files": {}, "took": "new"}
+        self.s["agents"] = {"ag1": agent("reviewer-spec", "review/spec-r1.md")}
+        f = self.facts(integration=self.result("FAIL"), integrate_run=self.run_("ended"))
+        for a in (integrate(self.s, f), beside(self.s, f)):
+            self.assertEqual(a[0], "RUN integrate-fail")
+            order_ = [text(a).index(x) for x in ("TaskStop ag1", "tempo_run.py", f"agent {DIR} done ag1",
+                                                 "teardown --task", "/wt/T-001-qa")]
+            self.assertEqual(order_, sorted(order_))
+            self.assertIn(f"log {DIR} INTEGRATE integration.md FAIL --to BUILD", a[2])
+
+    def test_beside_reviewers_the_run_goes_on(self):
+        self.s["overlap"] = {"head": TASK, "files": {}, "took": "new"}
+        self.s["agents"] = {"ag1": agent("reviewer-spec", "review/spec-r1.md")}
+        a = beside(self.s, self.facts(integrate_run=self.run_("running")))
+        self.assertEqual(a[0], "RUN integrate-wait")
+        self.assertIn("3.9.1 steps 4 and 5", text(a))
+        self.assertEqual(beside(self.s, self.facts())[0], "RUN integrate")
+        self.judge(f"integrate:{TASK[:7]}", "agent")
+        self.assertEqual(beside(self.s, self.facts())[0], "AGENT integrator")
+        self.s["agents"]["ag2"] = agent(f"integrator-{TASK[:7]}", "integration.md")
+        self.assertIsNone(beside(self.s, self.facts()))
+
+
+class FastLane(unittest.TestCase):
+    def setUp(self):
+        self.s = state("INTEGRATE", lane="S", fast=True, orders={"WO-01": stored("WO-01")})
+
+    def ask(self, head=TASK):
+        return integrate(self.s, facts(git={"WO-01": built("WO-01", in_task=True)}, task_head=head,
+                                       runs=[builder("WO-01", 1)],
+                                       integration={"file": "integration.md", "result": "PASS", "head": head,
+                                                    "returned": []},
+                                       integrate_run={"id": "r1", "status": "ended", "position": 5}))
+
+    def judge(self, choice, head=TASK):
+        self.s["judgements"][f"lane-limits:{head[:7]}"] = {"choice": choice, "why": "size: 5 files", "at": ""}
+
+    def test_a_passed_integrate_runs_the_limits_first(self):
+        a = self.ask()
+        self.assertEqual(a[0], "RUN lane-limits")
+        self.assertIn(f"tempo_lane.py {DIR} --repo /repo --base {BASE} --head {TASK}", text(a))
+        self.assertIn(f"judge {DIR} lane-limits:{TASK[:7]} <s|m>", a[2])
+
+    def test_s_goes_on_to_review(self):
+        self.judge("s")
+        self.assertEqual(self.ask()[0], "RUN integrate-pass")
+
+    def test_m_moves_the_task_to_lane_m(self):
+        self.judge("m")
+        a = self.ask()
+        self.assertEqual(a[0], "RUN to-lane-m")
+        self.assertIn("size: 5 files", text(a))
+
+    def test_a_lane_jorge_set_stays(self):
+        self.s["keep_lane"] = True
+        self.judge("m")
+        self.assertEqual(self.ask()[0], "RUN integrate-pass")
+
+    def test_a_new_head_after_a_fix_owes_the_limits_again(self):
+        self.judge("s")
+        self.assertEqual(self.ask("e" * 40)[0], "RUN lane-limits")
+
+    def test_it_integrates_in_one_call_with_no_overlap(self):
+        self.s["judgements"][f"drift:{SEVEN['WO-01']}"] = {"choice": "none", "why": "", "at": ""}
+        a = integrate(self.s, facts(git={"WO-01": built("WO-01")}))
+        self.assertEqual(a[0], "RUN integrate")
+        self.assertIn("--kind LAST", text(a))
+        self.assertNotIn("--merge-only", text(a))
+
+
+class Unknown(unittest.TestCase):
+    def test_each_needed_fact_unknown_is_unplaced(self):
+        for stage, decide in fb.STAGES.items():
+            for name in fb.NEEDS[stage]:
+                a = decide(state(stage, next="do the thing"), facts() | {name: None})
+                self.assertEqual(a[0], "READ unplaced", (stage, name))
+                self.assertIn(name, a[3])
+
+    def test_an_absent_value_is_an_answer(self):
+        for stage, decide in fb.STAGES.items():
+            a = decide(state(stage), facts({}, task_head=""))
+            self.assertNotEqual(a[0], "READ unplaced", stage)
+
+    def test_an_unknown_inside_a_step_is_unplaced(self):
+        s = state(orders={"WO-01": stored("WO-01")})
+        a = build(s, facts(git={"WO-01": built("WO-01", keep_out=None)}))
+        self.assertEqual(a[0], "READ unplaced")
+        self.assertIn("keep_out", a[3])
+        names = facts()["names"] | {"worktree_root": None}
+        for decide, stage in ((build, "BUILD"), (integrate, "INTEGRATE")):
+            self.assertIn("names.worktree_root", decide(state(stage), facts(names=names))[3])
+        self.assertIn("task_head", build(state(), facts(task_head=None))[3])
+
+
+BAD = "a'b \"c $(touch PWNED) ; touch PWNED\nACTION: x"
+
+
+class Hostile(unittest.TestCase):
+    def answers(self):
+        repro = {"commit": BAD, "file": BAD, "name": BAD, "source": BAD, "blob": BAD}
+        names = {"repo": "/re po/$(touch PWNED)", "base_branch": BAD, "task_branch": BAD,
+                 "worktree_root": "/w t/$(touch PWNED)", "cfg": "cfg"}
+        more = {"flow": "BUG", "task_branch": BAD, "base_commit": BAD, "base_branch": BAD, "next": BAD,
+                "agents": {}}
+        over = {"names": names, "repro": repro, "dir": "/re po/$(touch PWNED)/.tempo/T-001"}
+        wo = {"status": "DONE", "branch": BAD, "worktree": f"/w/{BAD}"}
+        g = built("WO-01", outside=[BAD], keep_out=[BAD], local_ids=[BAD])
+        fr = {"source": "REVIEW", "file": BAD, "position": 10, "orders": {"WO-01": {"small": True, "what": [BAD]}}}
+        done = state(orders={"WO-01": wo}, judged=passed("WO-01"), **more)
+        yield build(state(**more), facts(task_head="", **over))
+        yield build(state(orders={"WO-01": wo}, **more), facts(git={"WO-01": g}, **over))
+        yield build(done, facts(git={"WO-01": g}, reports={"WO-01": report("PASS", ("CUT", BAD))}, **over))
+        yield build(done, facts(git={"WO-01": g}, fix_round=fr, **over))
+        yield build(done, facts(CHAIN, git={"WO-01": g}, **over))
+        yield build(done | {"lane": "L"}, facts(CHAIN, git={"WO-01": g}, **over))
+        ran = {"integrate_run": {"id": BAD, "status": "running", "position": 9}}
+        for s, f in ((state("INTEGRATE", orders={"WO-01": wo}, **more), over),
+                     (state("INTEGRATE", orders={"WO-01": wo}, **more), over | ran),
+                     (state("INTEGRATE", orders={"WO-01": wo}, judged=[(f"drift:{SEVEN['WO-01']}", "rebased")],
+                            **more), over),
+                     (state("INTEGRATE", orders={"WO-01": wo}, judged=[(f"drift:{SEVEN['WO-01']}", "none")],
+                            **more), over)):
+            yield integrate(s, facts(git={"WO-01": built("WO-01")}, task_head="", **f))
+
+    def test_no_command_runs_the_stored_text(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            for name in ("python3", "git", "cfg"):
+                stub = Path(tmp) / name
+                stub.write_text("#!/bin/sh\n")
+                stub.chmod(0o755)
+            env = {**os.environ, "PATH": f"{tmp}{os.pathsep}{os.environ['PATH']}"}
+            ran = 0
+            for a in self.answers():
+                for command in re.findall(r"`([^`]*)`", "\n".join([*a[1], a[2]])):
+                    command = re.sub(r"<[\w .|/-]+>", "X", command)
+                    subprocess.run(["sh", "-c", command], cwd=tmp, env=env, capture_output=True)
+                    ran += 1
+                self.assertFalse((Path(tmp) / "PWNED").exists(), a)
+            self.assertGreater(ran, 20)
+
+
+class Ledger(unittest.TestCase):
+    def test_each_row_has_a_place_that_is_there(self):
+        for number, rule in fb.RULES.items():
+            self.assertIsInstance(rule, tempo_say.Rule)
+            self.assertIn(rule.kind, ("CHECK", "REFUSE", "PRINT", "AGENT", "DROP"), number)
+            place, _, name = rule.where.partition(".")
+            if place == "tempo_flow_build":
+                self.assertTrue(callable(getattr(fb, name)), number)
+            elif rule.kind == "AGENT":
+                self.assertIn(rule.where, ("references/build.md", "references/integrate.md"), number)
+            elif rule.kind == "REFUSE":
+                self.assertEqual(place, "tempo_state", number)
+
+    def test_every_step_of_build_and_integrate_has_a_row(self):
+        for number in (*(f"3.8.{n}" for n in range(1, 10)), *(f"3.9.1.{n}" for n in range(1, 8))):
+            self.assertTrue(number in fb.RULES or any(k.startswith(number + " ") for k in fb.RULES), number)
+
+
+if __name__ == "__main__":
+    unittest.main()
