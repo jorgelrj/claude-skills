@@ -21,7 +21,8 @@ fix_round      {source, file, position, orders: {WO-nn: {small, what: [line]}} o
 limits         {max_parallel_builders, order_check}
 git            {task_head ("" without the branch, None without a name),
                 orders: {WO-nn: {head, start, in_task, outside, keep_out, local_ids}}}
-integration    {file, result, head, returned}: the newest of integration.md and integration-docs-<n>.md
+integration    {file, result, head, returned}: the newest of integration.md and integration-docs-<n>.md; head from its
+               `- Head:` line, else from its runs, "" with neither or with a run of another commit
 integrate_run  {id, status: "running", "ended" or "dead", position}: the newest run labelled integrate
 sync_due       whether a move to BUILD would be refused now for the ticket's start sync
 names          {repo, base_branch, task_branch, worktree_root, cfg}
@@ -229,7 +230,9 @@ def _integration(d):
     text = path.read_text(encoding="utf-8")
     result = _find(r"^## 5 Result\s+(PASS|FAIL)\b", text).group(1)
     trees = sorted(set(re.findall(r"\bTREE:?\s+([0-9a-f]{7,40})\b", text)), key=len, reverse=True)
-    head = trees[0] if trees and all(trees[0].startswith(t) for t in trees) else ""  # runs of two heads prove neither
+    line = re.search(r"^- Head:[ \t]*([0-9a-f]{40,64})[ \t]*$", _section(text, 1) or "", re.M)
+    named = line.group(1) if line else trees[0] if trees else ""  # a report from an older TEMPO has no line
+    head = named if all(named.startswith(t) for t in trees) else ""  # runs of two heads prove neither
     returned = [x for x in _bullets(_section(text, 6) or "") if not _nil(x)]
     return {"file": path.name, "result": result, "head": head, "returned": returned}
 

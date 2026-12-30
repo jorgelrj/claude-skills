@@ -4,6 +4,7 @@ Inputs: {{report-nn.md list}} · Issued by: {{tempo_integrate.py | integrator}}
 ## 1 Branch
 - Integration branch: {{task branch}}
 - Base: {{base branch}} at {{commit hash}}
+- Head: {{the integrated head, full hash}}
 - Tested since: {{the last commit that passed, or the base}}
 
 ## 2 Merged orders

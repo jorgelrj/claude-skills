@@ -114,9 +114,10 @@ RAW = """# Raw Findings: T-001
 """
 
 
-def integration(result, head, returned="- NIL"):
+def integration(result, head, returned="- NIL", line=""):
     run = f"- `true`: exit 0, run r1, TREE {head} clean AT /x\n" if head else ""
-    return f"# Integration Report: T-001\n\n## 4 Verification\n{run}\n## 5 Result\n{result}\n\n## 6 Returned to build\n{returned}\n"
+    branch = f"## 1 Branch\n- Head: {line}\n\n" if line else ""
+    return f"# Integration Report: T-001\n\n{branch}## 4 Verification\n{run}\n## 5 Result\n{result}\n\n## 6 Returned to build\n{returned}\n"
 
 
 FINDINGS = """# Findings: T-001 / R1
@@ -329,6 +330,26 @@ class FixRound(Base):
         self.write(d, "integration.md", integration("PASS", "b" * 40))
         self.assertEqual(self.gather(d)["integration"], {"file": "integration.md", "result": "PASS",
                                                          "head": "b" * 40, "returned": []})
+
+    def test_the_head_line_names_the_head_of_a_report_with_no_run(self):
+        head = "c" * 40
+        d = self.task(stage="INTEGRATE")
+        self.write(d, "integration-docs-1.md", integration("PASS", "", line=head))
+        self.assertEqual(self.gather(d)["integration"]["head"], head)
+
+    def test_a_run_of_another_commit_leaves_the_head_unknown(self):
+        d = self.task(stage="INTEGRATE")
+        self.write(d, "integration.md", integration("PASS", "b" * 40, line="c" * 40))
+        self.assertEqual(self.gather(d)["integration"]["head"], "")
+        self.write(d, "integration.md", integration("PASS", "c" * 12, line="c" * 40))
+        self.assertEqual(self.gather(d)["integration"]["head"], "c" * 40)
+
+    def test_an_old_report_with_no_head_line_is_read_by_its_runs(self):
+        d = self.task(stage="INTEGRATE")
+        self.write(d, "integration.md", integration("PASS", "b" * 40))
+        self.assertEqual(self.gather(d)["integration"]["head"], "b" * 40)
+        self.write(d, "integration.md", integration("PASS", ""))
+        self.assertEqual(self.gather(d)["integration"]["head"], "")
 
     def test_from_the_review(self):
         d = self.entered("REVIEW", "findings-r1.md")

@@ -356,6 +356,17 @@ class HandOver(Bench):
         self.assertIn("uncommitted changes", self.go())
         self.assertEqual((self.wt / "m1.py").read_text(), "someone's edit")
 
+    def test_a_report_names_the_head_it_printed_with_code_and_without(self):
+        printed = re.compile(r"RESULT: PASS  HEAD: ([0-9a-f]{40})")
+        self.one()
+        self.commit("wo-1", {"m1.py": "VALUE = 2\n", "test_m1.py": TEST.format(m="m1", v=2)})
+        head = printed.search(self.go("FIX")).group(1)
+        self.assertIn(f"- Base: main at {self.base}\n- Head: {head}\n", self.report())
+        self.commit("wo-1", {"notes.md": "x"})
+        head = printed.search(self.go("FIX")).group(1)
+        self.assertEqual(self.ran, [])
+        self.assertIn(f"\n- Head: {head}\n", (self.d / "integration-docs-1.md").read_text())
+
     def test_no_code_runs_nothing_and_keeps_the_code_report(self):
         self.one()
         before = self.report()
