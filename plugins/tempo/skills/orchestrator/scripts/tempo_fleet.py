@@ -970,6 +970,24 @@ def worker_env(rec, headless):
 
 # ---------------------------------------------------------------- backends
 
+def in_login_shell(argv):
+    """argv as `herdr-app do space.new` runs it: through the account's login shell, so it gets what that shell's rc
+    files set, and with a shell left on the screen once it ends. As it is on Windows."""
+    if tempo_os.WINDOWS:
+        return argv
+    import pwd  # POSIX only
+    try:
+        shell = pwd.getpwuid(os.getuid()).pw_shell
+    except KeyError:
+        shell = ""
+    if Path(shell).name == "fish":
+        script = "command $argv[2..]; exec $argv[1] -li"
+    else:
+        shell = shell if Path(shell).name in ("sh", "bash", "zsh", "dash", "ksh") else "/bin/sh"
+        script = '"$@"; exec "$0" -li'
+    return [shell, "-lic", script, shell, *argv]
+
+
 def term_name(key, lower=False, limit=None):
     """tempo-fleet-<key> as a terminal or tmux session name. A key the name cannot hold as it is (a '.', upper case
     for hc, or too long) gets a short hash of the key, so two keys never share a name (AV-1.2 and AV-1-2, ab and AB)."""
@@ -1122,9 +1140,10 @@ class Hc:
             got, why = self.open_space(rec, line, labels)
             if got:
                 return got
-        elif tempo_os.which("herdr-app"):
+        else:
             # space.new takes no parent. Herdr shows a terminal labelled with a space id it does not know as a new
-            # space, and lists it under its parent too. With the window closed, the space shows when it opens.
+            # space, and lists it under its parent too. With the window closed, the space shows when it opens. The
+            # label also stops Herdr's kill of the parent from ending the worker, so it is set without herdr-app too.
             space = "sp" + uuid.uuid4().hex
         if why:
             log(rec["key"], f"no Herdr space ({why}): a background terminal instead")
@@ -1135,9 +1154,12 @@ class Hc:
                 argv[argv.index("--session-id") + 1] = sid
             # its own file: a space that opens late still reads the first one, with the first session id
             line = launch_argv(rec["key"], argv, env, "launch2.json")
+        if space:  # tempo-fleet-space: the space that is this run's to name, should the launch be recovered later
+            labels += [f"herdr.space={space}", f"tempo-fleet-space={space}"]
+            line = in_login_shell(line)
         name = self.term_name(rec["key"])
         cmd = ["hc", "run", "--bg", "--json", "--name", name, "--cwd", rec["cwd"],
-               *[x for lb in labels + ([f"herdr.space={space}"] if space else []) for x in ("--label", lb)],
+               *[x for lb in labels for x in ("--label", lb)],
                *(["--parent", parent] if parent else ["--no-parent"]), "--no-notify", "--outlive-parent", "--", *line]
         r = run(cmd, timeout=60)
         if r.returncode != 0:  # 127: hc did not answer in time, and may still open the session
@@ -1228,6 +1250,8 @@ class Hc:
             if isinstance(labels, dict) and labels.get("tempo-fleet-run") == rec["run_id"]:
                 spaces = herdr_spaces()
                 space = space_of(address, spaces)
+                if space and space == labels.get("tempo-fleet-space") and spaces[space][0] != self.space_name(rec["key"]):
+                    space = space if name_space(space, self.space_name(rec["key"])) else None  # a helper's, unnamed
                 got = {"terminal": address, "space": space,
                        "name": self.space_name(rec["key"]) if space else self.term_name(rec["key"])}
                 if spaces is None and tempo_os.which("herdr-app"):

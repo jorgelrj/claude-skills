@@ -1029,6 +1029,9 @@ class Helpers(Base):
         self.assertNotIn("--no-parent", t["opts"])
         self.assertEqual(t["labels"]["tempo-fleet"], "PD-1")
         self.assertEqual(rec["space"], t["labels"]["herdr.space"])
+        self.assertEqual(rec["space"], t["labels"]["tempo-fleet-space"])
+        if os.name != "nt":  # through the login shell, as space.new runs it
+            self.assertEqual((t["argv"][1], t["argv"][4], t["argv"][5]), ("-lic", "env", "TEMPO_FLEET=PD-1"))
         self.assertEqual(self.herdr()["renamed"], {rec["space"]: "tempo: PD-1"})
         self.assertEqual(self.herdr()["spaces"], {})  # space.new, which takes no parent, is not used
         self.fleet("stop", "PD-1")
@@ -1041,6 +1044,35 @@ class Helpers(Base):
         self.assertIn("herdr.space", t["labels"])  # Herdr's kill of the launcher stops at a labelled helper
         self.assertIsNone(rec.get("space"))
         self.assertIn(f"hc attach {rec['terminal']}", out)
+
+    def test_without_herdr_app_the_helper_is_still_labelled(self):
+        self.launcher(up=False)
+        with mock.patch.object(tempo_fleet.tempo_os, "which", lambda n: None if n == "herdr-app" else shutil.which(n)):
+            got = tempo_fleet.Hc().launch(self.record(key="PD-2", parent_terminal="t1"), ["claude"], {})
+        t = self.hc()["terms"][got["terminal"]]
+        self.assertEqual(t["parent"], "t1")
+        self.assertIn("herdr.space", t["labels"])
+        self.assertIsNone(got["space"])
+
+    def test_a_helper_found_after_a_launch_that_was_not_recorded_gets_its_space_named(self):
+        self.launcher()
+        s = self.hc()
+        s["terms"]["t5"] = {"address": "t5", "state": "live", "status": "working", "turn": 1, "screen": "", "labels": {
+            "tempo-fleet": "K-1", "tempo-fleet-run": "run1", "herdr.space": "spX", "tempo-fleet-space": "spX"}}
+        put(self.fake / "hc.json", json.dumps(s))
+        kind, got = tempo_fleet.Hc().look(self.record())
+        self.assertEqual((kind, got["space"], got["name"]), ("found", "spX", "tempo: K-1"))
+        self.assertEqual(self.herdr()["renamed"], {"spX": "tempo: K-1"})
+
+    def test_the_login_shell_wraps_a_command_as_its_syntax_needs(self):
+        if os.name == "nt":
+            self.skipTest("POSIX only")
+        import pwd
+        for shell, ran, script in (("/x/fish", "/x/fish", "command $argv[2..]; exec $argv[1] -li"),
+                                   ("/bin/zsh", "/bin/zsh", '"$@"; exec "$0" -li'),
+                                   ("/x/nu", "/bin/sh", '"$@"; exec "$0" -li')):
+            with mock.patch.object(pwd, "getpwuid", lambda _: mock.Mock(pw_shell=shell)):
+                self.assertEqual(tempo_fleet.in_login_shell(["a b", "c"]), [ran, "-lic", script, ran, "a b", "c"])
 
     def test_a_launcher_that_is_not_live_is_no_parent(self):
         self.launcher(state="finished")
