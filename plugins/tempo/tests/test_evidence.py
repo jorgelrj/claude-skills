@@ -98,7 +98,7 @@ if a[0] == "api" and "/issues/" in " ".join(a) and "@json" in a[-1]:
     p = d / "comments.json"
     for c in json.loads(p.read_text()) if p.exists() else []:
         n = int(c["html_url"].partition("issuecomment-")[2] or 0)
-        print(json.dumps([n, f"IC_{n}", c["body"][:120]]))
+        print(json.dumps([n, f"IC_{n}", c["body"][:120]], ensure_ascii=False))   # as gojq's @json
     sys.exit(0)
 if a[0] == "api" and "/issues/" in " ".join(a):
     if (d / "comments.err").exists():
@@ -761,7 +761,7 @@ class Post(Base):
         self.assertEqual(now.splitlines()[1], first.splitlines()[1])   # one series
         self.assertNotEqual(now.splitlines()[0], first.splitlines()[0])   # two rounds
         series = first.splitlines()[1]
-        others = ["a person's comment", "> " + first, "<!-- agent-reply -->\n" + series,
+        others = ["pasted\u2028text\u2029with\u0085separators", "a person's comment", "> " + first, "<!-- agent-reply -->\n" + series,
                   first.replace(series, "<!-- qa-series 0000000000000000 -->"),
                   first.replace(series + "\n", "")]   # posted before the series line existed
         self.earlier(*others, first.replace("\n", "\r\n"), first)

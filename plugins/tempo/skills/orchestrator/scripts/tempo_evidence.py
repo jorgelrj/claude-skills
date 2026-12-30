@@ -729,7 +729,7 @@ def hide_older(repo, pr, url, body):
         if code != 0:
             raise Fail(err.strip()[:200])
         hidden, failed = 0, ""
-        for line in out.splitlines():
+        for line in filter(None, out.split("\n")):   # not splitlines: gh writes U+2028 in a string as it is
             number, node, start = json.loads(line)
             older = SERIES.match(start)
             if not older or older[1] != ours[1] or number >= int(new[2]):
