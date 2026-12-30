@@ -273,15 +273,18 @@ def runs_of(events):
 
 
 def decided_of(events, kind_of):
-    """`kind_of(file)`: the stop kind a waited-on file asks, None for a file that asks none."""
-    out, waited, accepted = {}, None, []
+    """`kind_of(file)`: the stop kind a waited-on file asks, None for a file that asks none. A wait for a pause or for
+    something outside asks nothing, so its clearing answers no stop."""
+    out, waited, waits_for, accepted = {}, None, None, []
     for i, e in enumerate(events):
         name = e.get("ev")
         by_jorge = {"position": i, "by": "jorge"}
         if name == "wait" and e.get("file"):
+            # the same file waited on again keeps what it was waited for (tempo_state.py wait)
+            waits_for = e.get("kind") or (waits_for if e["file"] == waited else None)
             waited = e["file"]
         elif name == "wait" and e.get("clear") and waited:
-            kind = kind_of(waited)
+            kind = None if waits_for in ("pause", "external") else kind_of(waited)
             if kind:
                 out[kind] = by_jorge
             waited = None

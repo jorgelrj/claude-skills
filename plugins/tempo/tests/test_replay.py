@@ -101,6 +101,20 @@ class Classes(unittest.TestCase):
                         start()], answer("AGENT triage"))
         self.assertEqual(got, Counter({("TRIAGE", "AGREES"): 1}))
 
+    def test_the_rows_of_one_agent_command_are_one_step(self):
+        def decide(state, facts):
+            if not state["agents"]:
+                return "AGENT scouts", [], "NIL", "why"
+            return "WAIT agents", [], "NIL", "why"
+
+        def row(action, aid):
+            return ev("agent", "EXPLORE/RUNNING", action=action, id=aid, label=f"scout-{aid}", output=f"explore/{aid}.md")
+
+        events = [init(), ev("log", "EXPLORE/RUNNING", stage="TRIAGE", artifact="task.md", result="PASS", to="EXPLORE"),
+                  row("start", "a1"), row("start", "a2"), row("done", "a1"), row("done", "a2")]
+        got = self.one(events, lambda s, f: decide(s, f) if s["stage"] == "EXPLORE" else None)
+        self.assertEqual(got, Counter({("EXPLORE", "AGREES"): 2}))
+
     def test_the_facts_and_the_state_at_each_step(self):
         seen = []
 

@@ -276,6 +276,18 @@ class Events(Base):
         (d / "esc-1.md").unlink()
         self.assertIsNone(self.gather(d)["decided"])
 
+    def test_a_cleared_pause_or_external_wait_answers_no_stop(self):
+        for kind in ("pause", "external"):
+            with self.subTest(kind):
+                d = self.task(tid=f"T-{kind}", events=[
+                    {"ev": "wait", "file": "spec.md", "kind": kind}, {"ev": "wait", "clear": True},
+                    {"ev": "wait", "file": "task.md", "kind": kind}, {"ev": "wait", "file": "task.md"},
+                    {"ev": "wait", "clear": True}])
+                self.assertEqual(self.gather(d)["decided"], {})
+        d = self.task(events=[{"ev": "wait", "file": "spec.md", "kind": "pause"}, {"ev": "wait", "clear": True},
+                              {"ev": "wait", "file": "spec.md", "kind": "question"}, {"ev": "wait", "clear": True}])
+        self.assertEqual(self.gather(d)["decided"], {"GATE-SPEC": {"position": 3, "by": "jorge"}})
+
     def test_events_that_cannot_be_read_are_unknown(self):
         d = self.task()
         with mock.patch.object(tempo_state, "stored_events", side_effect=tempo_state.StoreError("busy")):

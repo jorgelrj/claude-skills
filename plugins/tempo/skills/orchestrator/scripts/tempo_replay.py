@@ -265,6 +265,11 @@ def _assumed(answer, e, state, facts, ask, depth=0):
     return False
 
 
+def _same_command(before, e):
+    """Whether two events are rows of one `agent` command, which writes one per id: nothing is asked between them."""
+    return e.get("ev") == "agent" and all(before.get(k) == e.get(k) for k in ("ev", "action", "at", "state"))
+
+
 def replay(tasks, decide, stages=None, shapes=None):
     """Counter of (stage, class) over the steps of `tasks` ([{"folder", "events"}]) at which `decide(state, facts)`
     answers; a stage it answers None for is skipped. `stages`: only these. `shapes`: a list that gets one line per
@@ -277,7 +282,7 @@ def replay(tasks, decide, stages=None, shapes=None):
         synced = any(e.get("ev") == "synced" and e.get("event") == "start" for e in events)
         state = _new_state(events[0])
         for i, e in enumerate(events):
-            if i and e.get("ev") not in SILENT:
+            if i and e.get("ev") not in SILENT and not _same_command(events[i - 1], e):
                 stage = state["stage"]
                 if (stage in (stages or MOVED) and stage in MOVED and state["status"] == "RUNNING"
                         and not state.get("paused") and state.get("flow") not in REPORT_FLOWS):
