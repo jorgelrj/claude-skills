@@ -65,7 +65,7 @@ def facts(orders=None, git=None, task_head=TASK, **over):
     out = {
         "files": frozenset({"spec.md", "prompts/common.json"}), "card": {}, "repro": {}, "spec": {}, "split": [],
         "orders": {"WO-01": order()} if orders is None else orders, "reports": {}, "precheck": {}, "order_checks": {},
-        "decided": {}, "runs": [], "log": [], "holds": [], "fix_round": {},
+        "decided": {}, "judged": {}, "runs": [], "log": [], "holds": [], "fix_round": {},
         "limits": {"max_parallel_builders": 4, "order_check": True},
         "git": {"task_head": task_head, "orders": git or {}}, "integration": {}, "integrate_run": {},
         "sync_due": False,
@@ -115,7 +115,7 @@ class Build(unittest.TestCase):
     def test_a_parallel_wave_starts_in_one_step_with_one_line_per_order(self):
         a = build(state(), facts(TWO, task_head=""))
         self.assertEqual(a[0], "AGENT wave")
-        self.assertEqual(len(a[1]), 2)
+        self.assertEqual(len(a[1]), 3)  # a line per order, then the rules to read
         for k, line in zip(("01", "02"), a[1]):
             for words in (f"uv run /plug/config.py names --repo /repo --branch feat/x --wo {int(k)}",
                           f"git -C /repo worktree add /wt/T-001-wo-{k} -b <branch> {BASE}",
@@ -128,11 +128,11 @@ class Build(unittest.TestCase):
 
     def test_an_order_dependency_is_in_the_same_wave(self):
         a = build(state(), facts({"WO-01": order(), "WO-02": order(("WO-01", "order"))}, task_head=""))
-        self.assertEqual((a[0], len(a[1])), ("AGENT wave", 2))
+        self.assertEqual((a[0], len(a[1])), ("AGENT wave", 3))
 
     def test_a_start_dependency_waits_and_is_preflighted(self):
         a = build(state(), facts(CHAIN, task_head=""))
-        self.assertEqual(len(a[1]), 2)
+        self.assertEqual(len(a[1]), 3)
         self.assertIn("--mode BUILD --label builder-01", a[1][0])
         self.assertIn("--mode PREFLIGHT --label preflight-02 --output preflight-02.md", a[1][1])
         self.assertIn("'task branch=feat/x'", a[1][1])
@@ -140,12 +140,12 @@ class Build(unittest.TestCase):
 
     def test_preflight_stops_at_the_builder_limit_and_the_wave_does_not(self):
         a = build(state(), facts(CHAIN, task_head="", limits={"max_parallel_builders": 1, "order_check": True}))
-        self.assertEqual(len(a[1]), 1)
+        self.assertEqual(len(a[1]), 2)
 
     def test_an_unknown_builder_limit_changes_only_the_text(self):
         f = facts(CHAIN, task_head="", limits={"max_parallel_builders": None, "order_check": True})
         a = build(state(), f)
-        self.assertEqual((a[0], len(a[1])), ("AGENT wave", 2))
+        self.assertEqual((a[0], len(a[1])), ("AGENT wave", 3))
         self.assertIn("limits.max_parallel_builders from the config", a[2])
 
     def test_a_bug_starts_its_first_wave_at_the_repro_commit(self):
@@ -194,6 +194,8 @@ class Build(unittest.TestCase):
         self.assertEqual(a[0], "AGENT amend")
         self.assertIn("--role architect --mode AMEND", text(a))
         f["runs"].append({"label": "architect", "output": f"{DIR}/spec.md", "position": 4, "end": 5})
+        self.assertEqual(build(s, f)[0], "JUDGE plan")
+        s["judgements"]["plan:1"] = {"choice": "ok", "why": "w", "at": ""}
         self.assertEqual(build(s, f)[0], "AGENT wave")
 
     def test_a_blocked_preflight_goes_to_the_architect(self):
@@ -221,9 +223,11 @@ class Build(unittest.TestCase):
     def test_a_scope_judged_fix_or_amend_is_carried_out(self):
         for choice, action in (("fix", "AGENT fix"), ("amend", "AGENT amend")):
             s = state(orders={"WO-01": stored("WO-01")}, judged=[(f"scope:WO-01@{SEVEN['WO-01']}", choice)])
-            f = facts(git={"WO-01": built("WO-01")}, runs=[builder("WO-01", 1)])
+            f = facts(git={"WO-01": built("WO-01")}, runs=[builder("WO-01", 1)],
+                      judged={f"scope:WO-01@{SEVEN['WO-01']}": 3})
             self.assertEqual(build(s, f)[0], action)
         f["runs"].append({"label": "architect", "output": f"{DIR}/spec.md", "position": 4, "end": 5})
+        s["judgements"]["plan:1"] = {"choice": "ok", "why": "w", "at": ""}
         self.assertEqual(build(s, f)[0], "AGENT fix")
 
     def test_a_deviation_and_a_stale_doc_are_judged(self):
@@ -369,7 +373,7 @@ class Build(unittest.TestCase):
     def test_beside_a_builder_the_other_order_of_the_wave_starts_and_a_done_one_is_checked(self):
         s = state(orders={"WO-01": stored("WO-01", "ISSUED")}, agents={"x": agent("builder-01", "report-01.md")})
         a = beside(s, facts(TWO, task_head=""))
-        self.assertEqual((a[0], len(a[1])), ("AGENT wave", 1))
+        self.assertEqual((a[0], len(a[1])), ("AGENT wave", 2))
         self.assertIn("builder-02", a[1][0])
         s["work_orders"]["WO-02"] = stored("WO-02")
         self.assertEqual(beside(s, facts(TWO, git={"WO-02": built("WO-02")}))[0], "JUDGE scope")
@@ -433,6 +437,7 @@ class Build(unittest.TestCase):
             self.assertIn(f"read {SKILL}/SKILL.md §3.10 step 5.3", text(a))
             self.assertNotIn("build.md", text(a))
             f["runs"].append({"label": "architect", "output": f"{DIR}/spec.md", "position": 11, "end": 12})
+            s["judgements"]["plan:1"] = {"choice": "ok", "why": "w", "at": ""}
             self.assertEqual(build(s, f)[0], "AGENT fix", source)
 
     def test_a_round_is_never_done_while_a_fix_is_not_built(self):
@@ -491,26 +496,62 @@ def report_file(d, name, head, result="PASS", run=""):
 class Integrate(unittest.TestCase):
     def setUp(self):
         self.s = state("INTEGRATE", orders={"WO-01": stored("WO-01")})
+        self.positions = {}
 
     def facts(self, **over):
         over.setdefault("git", {"WO-01": built("WO-01")})
         over.setdefault("runs", [builder("WO-01", 1)])
+        over.setdefault("judged", self.positions)
         return facts(**over)
 
-    def judge(self, code, choice="none"):
+    def judge(self, code, choice="none", at=9):
+        self.positions[code] = at
         self.s["judgements"][code] = {"choice": choice, "why": "w", "at": ""}
 
     def drifted(self):
         self.judge(f"drift:{SEVEN['WO-01']}")
 
-    def run_(self, status, position=8):
-        return {"id": "r7", "status": status, "position": position}
+    def run_(self, status, position=8, started=0.0):
+        return {"id": "r7", "status": status, "position": position, "started": started}
 
-    def result(self, result="PASS", head=TASK, returned=()):
-        return {"file": "integration.md", "result": result, "head": head, "returned": list(returned)}
+    def result(self, result="PASS", head=TASK, returned=(), at=1000.0):
+        return {"file": "integration.md", "result": result, "head": head, "returned": list(returned), "at": at}
 
     def merged(self, **over):
         return self.facts(git={"WO-01": built("WO-01", in_task=True)}, **over)
+
+    def stale(self, result="FAIL", at=100.0, started=200.0, position=14, **over):
+        over.setdefault("integration", self.result(result, at=at))
+        return self.merged(integrate_run=self.run_("ended", position, started), runs=[builder("WO-01", 12)], **over)
+
+    def test_an_older_report_of_the_same_head_is_not_the_result_of_the_new_run(self):
+        self.drifted()
+        self.assertEqual(integrate(self.s, self.stale(position=8, started=90.0))[0], "RUN merge")
+        self.assertEqual(integrate(self.s, self.stale())[0], "RUN merge")  # the merge-only run ended
+        self.s["overlap"] = {"head": TASK}
+        self.assertEqual(integrate(self.s, self.stale())[0], "AGENT review-beside")
+
+    def test_a_new_report_of_the_same_head_is_taken(self):
+        self.drifted()
+        self.s["overlap"] = {"head": TASK}
+        self.assertEqual(integrate(self.s, self.stale(at=201.0))[0], "RUN integrate-fail")
+
+    def test_an_unknown_start_or_report_time_is_unplaced(self):
+        self.drifted()
+        self.s["overlap"] = {"head": TASK}
+        a = integrate(self.s, self.stale(started=None))
+        self.assertEqual(a[0], "READ unplaced")
+        self.assertIn("integrate_run.started", a[3])
+        self.assertEqual(integrate(self.s, self.stale(at=None))[0], "READ unplaced")
+
+    def test_a_judgement_of_an_earlier_round_on_the_same_head_is_void(self):
+        code = f"integrate:{SEVEN['WO-01']}"
+        self.drifted()
+        self.judge(code, "agent")
+        a = integrate(self.s, self.facts(integrate_run=self.run_("ended", 8), judged={code: 5}))
+        self.assertNotEqual(a[0], "AGENT integrator")
+        a = integrate(self.s, self.facts(integrate_run=self.run_("ended", 8), judged={code: 9}))
+        self.assertEqual(a[0], "AGENT integrator")
 
     def test_an_integrator_under_another_label_is_known_by_its_output(self):
         self.drifted()
@@ -531,7 +572,7 @@ class Integrate(unittest.TestCase):
 
     def test_with_no_integrate_run_an_integrator_after_the_last_build_counts(self):
         self.drifted()
-        self.judge(f"integrate:{SEVEN['WO-01']}", "agent")
+        self.judge(f"integrate:{SEVEN['WO-01']}", "agent", at=3)
         ran = {"label": "integrator", "output": f"{DIR}/integration.md", "position": 4, "end": 5}
         a = integrate(self.s, self.facts(runs=[builder("WO-01", 1), ran]))
         self.assertEqual(a[0], "RUN merge")
@@ -655,7 +696,7 @@ class Integrate(unittest.TestCase):
 
     def test_a_judged_agent_gets_the_integrator_once(self):
         self.drifted()
-        self.judge(f"integrate:{SEVEN['WO-01']}", "agent")
+        self.judge(f"integrate:{SEVEN['WO-01']}", "agent", at=3.5)
         a = integrate(self.s, self.facts(integrate_run=self.run_("ended", 3)))
         self.assertEqual(a[0], "AGENT integrator")
         self.assertIn(f"--role integrator --mode MERGE --label integrator-{SEVEN['WO-01']}", text(a))
@@ -729,8 +770,8 @@ class FastLane(unittest.TestCase):
         return integrate(self.s, facts(git={"WO-01": built("WO-01", in_task=True)}, task_head=head,
                                        runs=[builder("WO-01", 1)],
                                        integration={"file": "integration.md", "result": "PASS", "head": head,
-                                                    "returned": []},
-                                       integrate_run={"id": "r1", "status": "ended", "position": 5}))
+                                                    "returned": [], "at": 1000.0},
+                                       integrate_run={"id": "r1", "status": "ended", "position": 5, "started": 0.0}))
 
     def judge(self, choice, head=TASK):
         self.s["judgements"][f"lane-limits:{head[:7]}"] = {"choice": choice, "why": "size: 5 files", "at": ""}
@@ -816,6 +857,193 @@ class Brief(unittest.TestCase):
         self.assertNotIn("brief", text(build(without, facts({}))))
         wave = build(state(brief=brief), facts(task_head=""))
         self.assertNotIn("brief", text(wave))
+
+
+def order_check(position):
+    return {"label": "reviewer-order-01", "output": f"{DIR}/review/order-01.md", "position": position,
+            "end": position + 1}
+
+
+def architect(start, end="done"):
+    return {"label": "architect", "output": f"{DIR}/spec.md", "position": start,
+            "end": start + 1 if end == "done" else end}
+
+
+class Scope(unittest.TestCase):
+    """A scope judged `fix` or `amend` is carried out by the runs that started after the judgement."""
+    CODE = f"scope:WO-01@{SEVEN['WO-01']}"
+
+    def at(self, choice, *runs, pos=5, head=None, **more):
+        s = state(orders={"WO-01": stored("WO-01")}, judged=[(self.CODE, choice), ("plan:1", "ok")])
+        f = facts(git={"WO-01": built("WO-01", head=head)}, runs=[builder("WO-01", 1), *runs],
+                  judged={self.CODE: pos}, **more)
+        return s, f
+
+    def said(self, s, f):
+        return build(s, f)
+
+    def test_fix_is_owed_until_a_builder_run_after_the_judgement_ends(self):
+        self.assertEqual(build(*self.at("fix"))[0], "AGENT fix")
+        self.assertEqual(build(*self.at("fix", builder("WO-01", 6, end=None)))[0], "AGENT fix")  # killed on the way
+        a = build(*self.at("fix", builder("WO-01", 6)))
+        self.assertEqual(a[0], "JUDGE scope")
+        self.assertIn("judged `fix` before, and the rebuild made no commit", text(a))
+        self.assertEqual(build(*self.at("pass", builder("WO-01", 6)))[0], "RUN build-done")
+
+    def test_amend_owes_the_architect_then_the_builder_then_the_check_again(self):
+        self.assertEqual(build(*self.at("amend"))[0], "AGENT amend")
+        self.assertEqual(build(*self.at("amend", architect(6, end=None)))[0], "AGENT amend")  # killed on the way
+        self.assertEqual(build(*self.at("amend", architect(6)))[0], "AGENT fix")
+        early = builder("WO-01", 6)
+        self.assertEqual(build(*self.at("amend", early, architect(8)))[0], "AGENT fix")
+        self.assertEqual(build(*self.at("amend", architect(6), builder("WO-01", 8, end=None)))[0], "AGENT fix")
+        a = build(*self.at("amend", architect(6), builder("WO-01", 8)))
+        self.assertEqual(a[0], "JUDGE scope")
+        self.assertIn("judged `amend` before", text(a))
+        self.assertEqual(build(*self.at("pass", architect(6), builder("WO-01", 8)))[0], "RUN build-done")
+
+    def test_a_new_head_owes_its_own_check(self):
+        a = build(*self.at("amend", architect(6), builder("WO-01", 8), head="9" * 40))
+        self.assertEqual(a[0], "JUDGE scope")
+        self.assertNotIn("before", text(a))
+
+    def test_a_judgement_with_no_position_is_unplaced(self):
+        s, f = self.at("fix")
+        f["judged"] = {}
+        self.assertEqual(build(s, f)[0], "READ unplaced")
+
+
+class Chain(unittest.TestCase):
+    """`chain-rebase` moves the task branch, so it is printed only while that branch holds nothing but the chain."""
+
+    def waves(self, log=(), pr=None, fix_round=None):
+        orders = {"WO-01": order(), "WO-02": order(("WO-01", "start")), "WO-03": order(),
+                  "WO-04": order(("WO-03", "start"))}
+        git = {k: built(k, in_task=k != "WO-01") for k in orders}
+        s = state(lane="L", orders={k: stored(k, check="no") for k in orders},
+                  judged=passed(*orders), **({"pr": pr} if pr else {}))
+        runs = [builder("WO-01", 1), builder("WO-03", 1), builder("WO-02", 3), builder("WO-04", 3),
+                order_check(8), builder("WO-01", 20)]
+        return s, facts(orders, git=git, order_checks={"WO-01": {"blocking": 1}}, runs=runs, log=list(log),
+                        fix_round=fix_round or {})
+
+    def logged(self, position, result="PASS"):
+        return {"stage": "INTEGRATE", "result": result, "to": "REVIEW", "position": position,
+                "artifact": "integration.md"}
+
+    def test_a_review_fix_after_the_integrates_moves_no_branch(self):
+        fr = {"source": "REVIEW", "file": "findings-r1.md", "position": 15,
+              "orders": {"WO-01": {"small": True, "what": ["F-1: a thing"]}}}
+        for pr in (None, "https://example.invalid/pull/1"):
+            a = build(*self.waves([self.logged(10), self.logged(12)], pr=pr, fix_round=fr))
+            self.assertEqual(a[0], "RUN build-done", a)
+            self.assertNotIn("reset --hard", text(a) + a[2])
+            self.assertNotIn("branch -f", text(a) + a[2])
+
+    def chain(self, **over):
+        git = {"WO-01": built("WO-01"), "WO-02": built("WO-02", start=HEAD["WO-01"])}
+        s = state(lane="L", orders={"WO-01": stored("WO-01", check="no"), "WO-02": stored("WO-02", check="no")},
+                  judged=passed("WO-01", "WO-02"), **over.pop("state", {}))
+        return s, facts(over.pop("orders", CHAIN), git=over.pop("git", git), order_checks={"WO-01": {"blocking": 1}},
+                        runs=[builder("WO-01", 5), builder("WO-02", 7), order_check(8), builder("WO-01", 9)], **over)
+
+    def test_a_serial_chain_with_no_integrate_still_gets_the_step(self):
+        self.assertEqual(build(*self.chain())[0], "RUN chain-rebase")
+
+    def test_an_integrate_before_the_chain_started_does_not_stop_it(self):
+        self.assertEqual(build(*self.chain(log=[self.logged(2)]))[0], "RUN chain-rebase")
+
+    def test_each_condition_alone_stops_it(self):
+        fr = {"source": "REVIEW", "file": "f.md", "position": 8, "orders": {"WO-01": {"small": True, "what": []}}}
+        three = {**CHAIN, "WO-03": order()}
+        cases = {"an integrate since the first build, whatever its result": {"log": [self.logged(6, "FAIL")]},
+                 "a fix round": {"fix_round": fr},
+                 "a pr": {"state": {"pr": "https://example.invalid/pull/1"}},
+                 "more prs": {"state": {"prs": [{"url": "https://example.invalid/pull/2"}]}},
+                 "a wave that is not alone": {"orders": three}}
+        for name, over in cases.items():
+            with self.subTest(name):
+                self.assertNotEqual(build(*self.chain(**over))[0], "RUN chain-rebase")
+
+
+class Removed(unittest.TestCase):
+    """A fix whose worktree is gone: a branch with commits the task branch lacks is never moved."""
+
+    def fix(self, in_task):
+        s = state(orders={"WO-01": stored("WO-01")}, judged=passed("WO-01"))
+        fr = {"source": "INTEGRATE", "file": "integration.md", "position": 10,
+              "orders": {"WO-01": {"small": True, "what": ["a test"]}}}
+        f = facts(git={"WO-01": built("WO-01", in_task=in_task)}, fix_round=fr, runs=[builder("WO-01", 1)],
+                  holds=[11])
+        return build(s, f)
+
+    def test_unmerged_commits_keep_their_branch(self):
+        a = self.fix(False)
+        self.assertIn("git -C /repo worktree add /wt/T-001-wo-01 tempo/x-wo-01", text(a))
+        self.assertNotIn("-B", text(a))
+
+    def test_a_merged_branch_is_made_again_from_the_task_branch(self):
+        self.assertIn("worktree add /wt/T-001-wo-01 -B tempo/x-wo-01 feat/x", text(self.fix(True)))
+
+
+class PlanChecks(unittest.TestCase):
+    """The plan checks run after each architect call, in BUILD too."""
+
+    def at(self, lane="S", judged=(), runs=(), **more):
+        s = state(lane=lane, orders={"WO-01": stored("WO-01", "ISSUED")}, judged=list(judged), **more)
+        orders = {"WO-01": order(files=[f"src/{n}.py" for n in range(5)])}
+        return s, facts(orders, reports={"WO-01": report("BLOCKED")}, git={"WO-01": built("WO-01")},
+                        runs=[builder("WO-01", 1), *runs])
+
+    def test_an_amend_is_checked_before_the_builder_starts(self):
+        a = build(*self.at(runs=[architect(4)]))
+        self.assertEqual(a[0], "JUDGE plan")
+        for words in ("tempo_spec_slice.py", "--check", "tempo_cost.py", "src/4.py", "--lane M", "lane.md",
+                      "after-stage.md 2.4", "plan:1", "'<ok|raise|keep|return>'"):
+            self.assertIn(words, text(a) + a[2])
+        s, f = self.at(runs=[architect(4)])
+        self.assertEqual(beside(s, f)[0], "JUDGE plan")
+
+    def test_return_amends_and_the_new_call_is_judged(self):
+        a = build(*self.at(judged=[("plan:1", "return")], runs=[architect(4)]))
+        self.assertEqual(a[0], "AGENT amend")
+        self.assertIn("failed checks", text(a))
+        a = build(*self.at(judged=[("plan:1", "return")], runs=[architect(4), architect(6)]))
+        self.assertEqual(a[0], "JUDGE plan")
+        self.assertIn("plan:2", a[2])
+
+    def test_no_raise_past_lane_s_or_for_a_child(self):
+        for lane, parent in (("M", None), ("L", None), ("S", "/ws/.tempo/T-9")):
+            a = build(*self.at(lane, runs=[architect(4)], parent=parent))
+            self.assertIn("'<ok|keep|return>'", a[2])
+            self.assertNotIn("--lane", text(a))
+
+    def test_nothing_is_owed_after_handoff_or_with_no_architect_or_with_one_in_flight(self):
+        self.assertNotEqual(build(*self.at(judged=[("plan:1", "ok")], runs=[architect(4)]))[0], "JUDGE plan")
+        self.assertNotEqual(build(*self.at())[0], "JUDGE plan")
+        self.assertNotEqual(build(*self.at(runs=[architect(4)], agents={"a": agent("architect", "spec.md")}))[0],
+                            "JUDGE plan")
+
+    def test_an_amend_names_the_rule_for_a_missing_source(self):
+        a = build(*self.at())
+        self.assertEqual(a[0], "AGENT amend")
+        self.assertIn("after-stage.md, 2.4", text(a))
+
+
+class Wave(unittest.TestCase):
+    def start(self, blocking, files=("spec.md", "review/spec-precheck.md", "prompts/common.json")):
+        return build(state(), facts(task_head="", files=frozenset(files), precheck={"blocking": blocking}))
+
+    def test_the_low_notes_of_the_precheck_reach_each_builder(self):
+        a = self.start(0)
+        self.assertIn(f"--input {DIR}/review/spec-precheck.md", text(a))
+
+    def test_an_amended_precheck_is_not_passed(self):
+        self.assertNotIn("spec-precheck.md", text(self.start(2)))
+        self.assertNotIn("spec-precheck.md", text(self.start(0, ("spec.md", "prompts/common.json"))))
+
+    def test_the_wave_names_its_rules(self):
+        self.assertIn(f"{SKILL}/references/build.md, 3.8 steps 2, 3 and 4.1", self.start(0)[1][-1])
 
 
 class Hostile(unittest.TestCase):

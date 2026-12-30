@@ -21,8 +21,8 @@ import shlex
 import tempo_say
 from tempo_say import flat, one, rules
 
-NEEDS = {"BUILD": ("orders", "reports", "order_checks", "runs", "log", "holds", "fix_round", "git", "names"),
-         "INTEGRATE": ("orders", "reports", "runs", "log", "git", "integration", "integrate_run", "names")}
+NEEDS = {"BUILD": ("orders", "reports", "order_checks", "runs", "log", "holds", "fix_round", "git", "names", "judged"),
+         "INTEGRATE": ("orders", "reports", "runs", "log", "git", "integration", "integrate_run", "names", "judged")}
 
 
 class Unknown(Exception):
@@ -99,6 +99,13 @@ class Task:
 
     def why_judged(self, code):
         return ((self.state.get("judgements") or {}).get(code) or {}).get("why") or ""
+
+    def judged_at(self, code):
+        """The position of the newest judgement `code`."""
+        at = self.facts["judged"].get(code)
+        if at is None:
+            raise Unknown(f"judged.{code}")
+        return at
 
     def git(self, key):
         return self.facts["git"]["orders"].get(key)
@@ -284,6 +291,26 @@ def no_orders(t):
             "the stage is BUILD and no Work Order is there")
 
 
+def plan_call(t):
+    """The plan checks of the newest architect call, before any builder starts from its orders."""
+    n = len(tempo_say.architect_runs(t.facts["runs"]))
+    if not n or not t.orders or t.labelled("architect"):
+        return None
+    code = f"plan:{n}"
+    choice = t.judged(code)
+    if choice is None:
+        raise_to = "M" if t.state.get("lane") == "S" and not t.state.get("parent") else None
+        do, then = tempo_say.plan_checks(t.facts, t.orders, code, raise_to)
+        return "JUDGE plan", do, then, "the orders of this plan call are not checked"
+    if choice != "return":
+        return None
+    keys = [k for k in t.keys if not t.complete(k)] or t.keys
+    do = [t.architect([], keys),
+          f"failed checks: <the SLICE FAIL, cost and §5 lines that failed>; reason: {one(t.why_judged(code))}",
+          t.read("build.md", "3.8 step 7")]
+    return "AGENT amend", do, f"start it, then {t.started('architect')}", "the plan checks returned the orders"
+
+
 def count_fail(t):
     fix = t.facts["fix_round"]
     if fix.get("source") != "INTEGRATE" or any(h > fix["position"] for h in t.facts["holds"]):
@@ -338,7 +365,10 @@ def amend_findings(t):
 def _prepare_fix(t, fix, key):
     """The words that make the order's worktree ready for a fix (3.8 step 9)."""
     wt, branch, g = t.worktree(key), t.branch(key), t.git(key)
-    add = cmd(f"git -C {q(t.repo)} worktree add {q(wt)} -B {branch} {q(t.branch_name)}")
+    # a branch with commits the task branch lacks is checked out as it is: -B would move it off them
+    held = g and not g["in_task"] and branch != "<branch>"
+    at = f"{q(wt)} {branch}" if held else f"{q(wt)} -B {branch} {q(t.branch_name)}"
+    add = cmd(f"git -C {q(t.repo)} worktree add {at}")
     record = cmd(t.state_cmd("wo", key, "--worktree", q(wt), "--branch", branch))
     named = f"the branch is the line of {t.names_line(key)}; " if branch == "<branch>" else ""
     out = f"{named}when {wt} is gone: {add}, {t.setup_line(wt)}, {record}"
@@ -389,7 +419,8 @@ def wo_done(t):
 
 def _architect_step(t, keys, why):
     reports = [f"report-{_nn(k)}.md" for k in keys if t.report(k)]
-    do = [t.architect(reports, keys), t.read("build.md", "3.8 step 7")]
+    do = [t.architect(reports, keys), t.read("after-stage.md", "2.4") + ", for a source the architect reports missing",
+          t.read("build.md", "3.8 step 7")]
     return "AGENT amend", do, f"start it, then {t.started('architect')}", why
 
 
@@ -404,8 +435,19 @@ def _listed(items):
     return ", ".join(one(x) for x in items) or "none"
 
 
+def _carried_out(t, code, key, choice):
+    """What a `fix` or `amend` still owes of the order: "architect", "builder", or "" once its runs ended."""
+    since = t.judged_at(code)
+    if choice == "amend":
+        ends = [r["end"] for r in tempo_say.architect_runs(t.facts["runs"]) if r["position"] > since]
+        if not ends:
+            return "architect"
+        since = min(ends)
+    return "" if any(r["position"] > since and r["end"] is not None for r in t.builds(key)) else "builder"
+
+
 def scope(t):
-    owed, rework, redo = [], [], []
+    owed, rework, redo, before = [], [], [], {}
     for k in t.keys:
         if not t.open_for_check(k, "scope"):
             continue
@@ -413,10 +455,13 @@ def scope(t):
         choice = t.judged(code)
         if choice is None:
             owed.append((k, code))
-        elif choice == "fix":
-            rework.append(k)
-        elif choice == "amend":
-            (rework if t.amended(k) else redo).append(k)
+        elif choice in ("fix", "amend"):
+            left = _carried_out(t, code, k, choice)
+            if left:
+                (redo if left == "architect" else rework).append(k)
+            else:  # done, and the head is the one judged: it is checked again
+                owed.append((k, code))
+                before[k] = f". It was judged `{choice}` before, and the rebuild made no commit"
     if owed:
         do = []
         for k, code in owed:
@@ -424,6 +469,7 @@ def scope(t):
             found = {name: known(g.get(name), f"git.{k}.{name}") for name in ("outside", "keep_out", "local_ids")}
             line = (f"{k} at {head7(g)}: outside §3 IN: {_listed(found['outside'])}. Keep-out paths: "
                     f"{_listed(found['keep_out'])}. Local ids: {_listed(found['local_ids'])}")
+            line += before.get(k, "")
             guard = t.guard(t.branch(k))
             do.append(line + (f". The repro guard shall pass: {guard}" if guard else ""))
         do.append(t.read("build.md", "3.8 step 6"))
@@ -517,13 +563,23 @@ def order_fix(t):
     return "AGENT order-fix", do, then, "the order check found a HIGH or MEDIUM"
 
 
+def _chain_only(t, key, later):
+    """Whether the task branch holds nothing but the chain of `key` and `later`: no order beside them in a wave, and no
+    integrate since `key` was first built."""
+    alone = all([x for x in t.keys if t.depth[x] == t.depth[k]] == [k] for k in (key, *later))
+    since = min((r["position"] for r in t.builds(key)), default=-1)
+    return alone and not any(x["stage"] == "INTEGRATE" and x["position"] > since for x in t.facts["log"])
+
+
 def chain_rebase(t):
+    if t.facts["fix_round"] or t.state.get("pr") or t.state.get("prs"):
+        return None  # the fix goes in by the next integrate
     for k in t.keys:
         g = t.git(k)
         if not g or g["in_task"] or not (t.facts["order_checks"].get(k) or {}).get("blocking") or t.unfixed(k):
             continue
         later = [d for d in t.dependents(k) if t.done(d) and t.git(d)]
-        if not later or any(t.building(d) for d in later):
+        if not later or any(t.building(d) for d in later) or not _chain_only(t, k, later):
             continue
         do, before = [], k
         for d in later:  # the fork point comes from the reflog of the branch below, which holds its head from before
@@ -569,9 +625,20 @@ def _start_of(t, key):
     return q(t.repro_commit() if t.state.get("flow") == "BUG" else t.base())
 
 
+def _low_notes(t):
+    """The pre-check file, for the builders, when its notes were not amended into the plan."""
+    name = "review/spec-precheck.md"
+    if name not in (t.facts.get("files") or ()):
+        return []
+    found = t.facts.get("precheck")
+    if found is None:
+        raise Unknown("precheck")
+    return [] if found.get("blocking") else [name]
+
+
 def _wave_line(t, key):
     nn, wt = _nn(key), t.worktree(key)
-    inputs = [f"wo-{nn}.md", *t.spec_input()]
+    inputs = [f"wo-{nn}.md", *t.spec_input(), *_low_notes(t)]
     preflighted = bool(t.runs(f"preflight-{nn}.md"))
     fields = [("worktree", wt), ("branch", t.stored(key).get("branch") or "<branch>")]
     call = t.prompt("builder", f"builder-{nn}", f"report-{nn}.md", "BUILD", inputs, fields, again=preflighted)
@@ -608,6 +675,8 @@ def wave(t, alone=False):
     if not starting and not (alone and later):
         return None
     do = [_wave_line(t, k) for k in starting] + [_preflight_line(t, k) for k in later]
+    if starting:
+        do.append(t.read("build.md", "3.8 steps 2, 3 and 4.1"))
     labels = [f"builder-{_nn(k)}" for k in starting] + [f"preflight-{_nn(k)}" for k in later]
     then = f"start them all in one message, then {t.started(*labels)}"
     if "prompts/common.json" not in (t.facts.get("files") or ()):
@@ -636,9 +705,9 @@ def build_done(t):
             "every order of the wave has passed its checks")
 
 
-BUILD_STEPS = (no_orders, count_fail, loop_limit, amend_findings, fix, wo_done, amend, scope, deviation,
+BUILD_STEPS = (no_orders, count_fail, loop_limit, plan_call, amend_findings, fix, wo_done, amend, scope, deviation,
                order_check_owed, order_check, order_fix, chain_rebase, chain_forward, wave, build_done)
-BUILD_BESIDE = (amend_findings, fix, wo_done, amend, scope, deviation, order_check_owed, order_check, order_fix,
+BUILD_BESIDE = (plan_call, amend_findings, fix, wo_done, amend, scope, deviation, order_check_owed, order_check, order_fix,
                 chain_forward, lambda t: wave(t, alone=True))
 FIX_ROUND = (count_fail, loop_limit, amend_findings, fix)
 
@@ -719,23 +788,32 @@ def _integrator(agent):
 
 
 def _asked(t):
-    """The head whose integrate asked for the integrator, when it has not run for it yet; "" otherwise. It ran under
-    the printed label, or an integrator ended after this integrate's run (with no run, after the last build)."""
+    """The head whose integrate asked for the integrator, when it has not run for it yet; "" otherwise. The judgement
+    holds only while no integrate run started and no integrator ended after it."""
     head = _overlap(t)[:7] or _subject(t)
-    if t.judged(f"integrate:{head}") != "agent":
+    code = f"integrate:{head}"
+    if t.judged(code) != "agent":
         return ""
-    run, runs = t.facts["integrate_run"], t.facts["runs"]
-    since = run["position"] if run else max((t.built_at(k) for k in _taken(t)), default=-1)
-    ran = any(r.get("label") == f"integrator-{head}"
-              or _integrator(r) and r["end"] is not None and r["end"] > since for r in runs)
+    since, run = t.judged_at(code), t.facts["integrate_run"]
+    if run and run["position"] > since:
+        return ""
+    ran = any(_integrator(r) and r["end"] is not None and r["end"] > since for r in t.facts["runs"])
     return "" if ran else head
 
 
 def _may_be_new(t, report):
     """Whether the report can be what this integrate wrote: an earlier round's stays on disk under the same name, on the
-    same head when the newer run stopped before it merged."""
-    if t.facts["integrate_run"].get("status") in ("running", "dead") or t.integrating() or _asked(t):
+    same head when the newer run stopped before it merged or only merged."""
+    run = t.facts["integrate_run"]
+    if run.get("status") in ("running", "dead") or t.integrating() or _asked(t):
         return False
+    if run:
+        if run.get("started") is None:
+            raise Unknown("integrate_run.started")
+        if report.get("at") is None:
+            raise Unknown("integration.at")
+        if report["at"] < run["started"]:
+            return False
     returned = {x.split()[0].rstrip(":") for x in report.get("returned") or [] if x.split()}
     for k in _taken(t):
         if t.git(k)["in_task"]:
@@ -1114,6 +1192,14 @@ RULES = {
             (("3.9.1.6 Refused", "a report of another head is not logged as PASS"),)),
     **_checks("start_integrate",
               ("3.9.1 Resume", "after a crash, start no second integrate beside a running one")),
+    **_checks("scope", ("3.8.6 Again", "a fix or amendment with no new commit owes the scope check of the head again")),
+    **_checks("_may_be_new", ("3.9 Report age", "a report older than the newest integrate run is not its result")),
+    **_checks("_asked",
+              ("3.9 Judgement void", "a later integrate run or an ended integrator voids the call for the integrator")),
+    **_checks("_chain_only", ("3.8.8.1 Chain only", "the task branch moves only while it holds nothing but the chain")),
+    **_checks("_prepare_fix", ("3.8.9 Keep branch", "a branch with commits the task branch lacks is not moved by -B")),
+    **_checks("plan_call", ("3.7 Build checks", "each architect call has its plan checks before a builder starts")),
+    **_checks("_low_notes", ("3.6 LOW notes", "the builders get a pre-check whose notes were not amended in")),
     **_checks("lane_limits", ("3.1.1.4", "after each integrate of the fast lane, check its limits before the review")),
     **rules("AGENT", INTEGRATE_MD, (
         ("3.1.1.4 LANE: S", "go on; write the reasons of a kept lane to lane.md"),
