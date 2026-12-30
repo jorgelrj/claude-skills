@@ -180,6 +180,7 @@ class Clean(Base):
 class Output(Base):
     def test_a_regression_is_exit_1_with_its_shape_only(self):
         with mock.patch.object(tempo_replay, "decide", answer("AGENT triage")), \
+                mock.patch.object(tempo_replay, "EXPLAINED", {}), \
                 mock.patch.dict(os.environ, {"TEMPO_MACHINE_FILE": str(self.tmp / "machine.json")}), \
                 mock.patch("sys.stdout", new_callable=__import__("io").StringIO) as out:
             code = tempo_replay.main(["--store", str(self.store), "--shapes"])
@@ -203,6 +204,7 @@ class Output(Base):
     def test_a_task_whose_folder_is_gone_is_replayed(self):
         shutil.rmtree(self.tmp / "secret-repo")
         with mock.patch.object(tempo_replay, "decide", answer("AGENT triage")), \
+                mock.patch.object(tempo_replay, "EXPLAINED", {}), \
                 mock.patch.dict(os.environ, {"TEMPO_MACHINE_FILE": str(self.tmp / "machine.json")}), \
                 mock.patch("sys.stdout", new_callable=__import__("io").StringIO) as out:
             tempo_replay.main(["--store", str(self.store)])
