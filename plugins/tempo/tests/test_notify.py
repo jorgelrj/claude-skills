@@ -824,6 +824,8 @@ class Kinds(Base):
     def test_a_kind_with_alert_off_still_gets_its_ladder(self):
         self.notify["kinds"]["external"] = {"alert": False, "ladder": [240]}
         b = self.task("T-QAB", f="pr.md", text="# PR\n", since="2026-12-18 08:00", wait=False)
+        state_seed.seed_task(b.parent, b.name, {**self.state(b), "flow_rules": 2},  # no QA ran: not what this is about
+                             cache=self.state_env["TEMPO_CACHE"])
         self.st(b, "set", "--stage", "SHIP")
         self.st(b, "set", "--pr", "https://github.com/o/r/pull/1", "--stage", "CI-WAIT")
         self.st(b, "wait", "pr.md", now="2026-12-18 08:00")

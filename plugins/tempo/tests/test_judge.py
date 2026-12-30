@@ -22,7 +22,22 @@ JUDGES = {
     "search": ("found", "thin"), "external": ("yes", "no"), "local-ids": ("clean", "reworded"),
     "plan": ("ok", "raise", "keep", "return"), "scope": ("pass", "fix", "amend"),
     "deviation": ("none", "amended", "fixed"), "drift": ("none", "rebased", "skipped"),
-    "integrate": ("script", "agent"), "lane-limits": ("s", "m"), "repro-guard": ("pass", "fail")}
+    "integrate": ("script", "agent"), "lane-limits": ("s", "m"), "repro-guard": ("pass", "fail"),
+    "round-kind": ("full", "narrow"), "card-news": ("none", "stop", "handled"),
+    "loop-limit": ("round", "ship", "plan", "drop"), "fix-chain": ("plan", "cut", "ship"),
+    "reading": ("plan", "keep"), "gate-pr": ("ship", "round", "stop"), "known-risks": ("recorded",),
+    "docs-status": ("none", "owed"), "docs-fix": ("done", "left"), "docs-deliver": ("ok", "fallback", "failed"),
+    "audit": ("pass", "fix", "high", "stop", "accepted"), "ship-audit": ("pass", "fix", "high", "stop", "accepted"),
+    "fold": ("done", "skipped"), "pushed": ("yes", "local"), "qa-comment": ("posted", "failed", "off"),
+    "after-pr": ("done",), "ci-verdict": ("green", "merged", "closed", "stuck", "error", "conflict", "red", "review"),
+    "ci-round": ("done", "rerun", "stuck"), "children-watch": ("started",)}
+
+SUBJECTS = {
+    "round-kind": "2", "card-news": "r1", "loop-limit": "qa2", "fix-chain": "r3", "reading": "r1", "gate-pr": "r1",
+    "known-risks": "qa0", "docs-status": "r1.2@abc1234", "docs-fix": "r1", "docs-deliver": "r1.2",
+    "audit": "abc1234", "ship-audit": "abc1234", "fold": "abc1234", "pushed": "abc1234",
+    "qa-comment": "r1@abc1234", "after-pr": "abc1234", "ci-verdict": "42@abc1234", "ci-round": "1",
+    "children-watch": ""}
 
 
 class Judge(unittest.TestCase):
@@ -49,6 +64,18 @@ class Judge(unittest.TestCase):
 
     def test_the_choices_are_the_contract(self):
         self.assertEqual(tempo_say.JUDGES, JUDGES)
+
+    def test_each_later_code_takes_its_choices_and_no_other(self):
+        self.assertEqual(list(tempo_say.JUDGES)[10:], list(SUBJECTS))
+        for name, subject in SUBJECTS.items():
+            code = f"{name}:{subject}" if subject else name
+            with self.subTest(code):
+                for choice in JUDGES[name]:
+                    r = self.judge(code, choice, "--why", "seen")
+                    self.assertEqual(r.returncode, 0, r.stderr)
+                r = self.judge(code, "maybe", "--why", "x")
+                self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+                self.assertIn(", ".join(JUDGES[name]), r.stderr)
 
     def test_it_stores_the_judgement_and_one_event(self):
         r = self.judge("external", "no", "--why", "no service")

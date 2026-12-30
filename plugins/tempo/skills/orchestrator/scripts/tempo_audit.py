@@ -301,11 +301,9 @@ def qa_report(d, joint=False):
     return qa, text
 
 
-def check_qa(t):
+def held(t, qa, text):
+    """How the QA report `qa`, whose text is `text`, still holds for the head of `t`; Wrong when it does not."""
     tree = git(t.repo, "rev-parse", f"{t.head}^{{tree}}")
-    if any(tree.startswith(h) for h in accepted(t, "3") if h):
-        return "accepted by Jorge at the head's tree"
-    qa, text = qa_report(t.qa_dir, t.joint)
     heads = qa_heads(text)
     seen = next((h for h in heads if tempo_state.commit_of(t.repo, h)), None) if t.joint else (heads or [None])[0]
     if not seen:
@@ -318,6 +316,27 @@ def check_qa(t):
     if not doc_only(t, paths):
         raise Wrong(f"code moved since QA saw {seen[:12]}: {', '.join(paths[:5])}", qa)
     return f"{qa.name} PASS, and only docs moved since"
+
+
+def check_qa(t):
+    tree = git(t.repo, "rev-parse", f"{t.head}^{{tree}}")
+    if any(tree.startswith(h) for h in accepted(t, "3") if h):
+        return "accepted by Jorge at the head's tree"
+    return held(t, *qa_report(t.qa_dir, t.joint))
+
+
+def qa_miss(d, repo, head):
+    """Why check 3 of a task does not pass at `head`, or None. A check that cannot run is a reason too."""
+    d = Path(d)
+    t = argparse.Namespace(d=d, repo=repo, head=head, cfg=None, qa_dir=d, joint=False, accepts=())
+    try:
+        check_qa(t)
+    except (Wrong, Several) as e:
+        file = getattr(e, "file", None)
+        return f"{Path(file).name}: {e}" if file and Path(file) != d else str(e)
+    except (OSError, ValueError, SystemExit) as e:
+        return f"could not run: {e}"
+    return None
 
 
 def check_repro(t):

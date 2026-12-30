@@ -2021,7 +2021,7 @@ Inputs: review files · Issued by: {by}
     def test_an_older_task_keeps_the_lenses_it_started_with(self):
         self.sensitive_task()
         st = tempo_state.read(self.d)
-        self.assertEqual(st.pop("flow_rules"), 2)
+        self.assertEqual(st.pop("flow_rules"), 3)
         state_seed.seed_task(self.d.parent, self.d.name, st)
         self.full_round(1)
         self.assertIn("REVIEWS: OK", self.audit())
@@ -2241,6 +2241,179 @@ Inputs: review files · Issued by: {by}
         self.d = d
         self.state("init", "--task", "W-1", "--flow", "WORKSPACE", "--title", "t", "--base-branch", "main", "--base-commit", self.base)
         self.assertIn("REVIEWS: OK", self.audit())
+
+
+class ShipNeedsQa(Base):
+    """A move to SHIP needs a passing QA on the task branch (flow_rules 3)."""
+
+    REPORT = """# QA Report: T-001 / R{n}
+Inputs: wo-01.md, integration.md · Issued by: {by}
+
+## 1 Scope
+- Branch: feat/x at {head} (tree abc)
+- Criteria source: wo-01.md §2
+
+## 2 Environment
+- Stack started: NIL
+
+## 3 Criteria results
+{results}
+
+## 4 Regression check
+- Integrate at {head}: PASS. NIL
+
+## 5 Failures returned to build
+- NIL
+
+## 6 Result
+{result}
+
+## 7 Docs
+- NIL
+"""
+    LINE = "- {tag}: {result}. Method: LIVE-CLI. Steps: run. Observed: ok. Evidence: qa/{tag}.txt. Supporting: NIL"
+
+    def setUp(self):
+        super().setUp()
+        self.repo = self.tmp / "repo"
+        self.repo.mkdir()
+        self.git("init", "-q", "-b", "main")
+        self.base = self.commit("base", "app.py", "x = 1\n")
+        self.git("checkout", "-q", "-b", "feat/x")
+        self.head = self.commit("change", "app.py", "x = 2\n")
+
+    def git(self, *args):
+        return subprocess.run(["git", "-C", str(self.repo), "-c", "user.email=t@example.test", "-c", "user.name=t", *args],
+                              capture_output=True, text=True, check=True).stdout.strip()
+
+    def commit(self, message, name, text):
+        (self.repo / name).write_text(text)
+        self.git("add", "-f", name)
+        self.git("commit", "-q", "-m", message)
+        return self.git("rev-parse", "HEAD")
+
+    def tree(self, ref):
+        return self.git("rev-parse", f"{ref}^{{tree}}")
+
+    def start(self, *more, branch=("--task-branch", "feat/x")):
+        self.state("init", "--task", "T-001", "--flow", "FEATURE", "--title", "T", "--base-branch", "main",
+                   "--base-commit", self.base, *branch, *more)
+        self.state("set", "--lane", "S")
+        self.at_qa()
+        (self.d / "wo-01.md").write_text("# Work Order: T-001 / WO-01\n\n## 2 Criteria\n- [AC-1] a. Live: CLI x\n"
+                                         "- [AC-2] b. Live: CLI y\n\n## 3 Scope\n- DOCS: NIL\n")
+        (self.d / "qa").mkdir(exist_ok=True)
+        for tag in ("AC-1", "AC-2"):
+            (self.d / "qa" / f"{tag}.txt").write_text("ok\n")
+
+    def at_qa(self):
+        """Stored, not moved there: the refusal of QA for a missing review is not what these tests are about."""
+        state_seed.seed_task(self.d.parent, self.d.name, {**self.json(), "stage": "QA"})
+
+    def qa(self, result="PASS", head=None, n=1, tags=("AC-1", "AC-2"), line="PASS", by="qa"):
+        results = "\n".join(self.LINE.format(tag=t, result=line) for t in tags)
+        (self.d / f"qa-r{n}.md").write_text(self.REPORT.format(n=n, head=head or self.head, results=results,
+                                                               result=result, by=by))
+
+    def ran(self, *args):
+        return subprocess.run(self.cmd(*args), capture_output=True, text=True, env=self.env)
+
+    def refused(self, *words):
+        """Both commands are refused, say `words`, and write nothing."""
+        before = tempo_state.read_stored(self.d), tempo_state.stored_events(self.d)
+        for args in (("set", "--stage", "SHIP", "--next", "ship it"), ("log", "QA", "qa-r1.md", "PASS", "--to", "SHIP")):
+            r = self.ran(*args)
+            self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+            for word in (*words, "references/qa.md` 3.11", f"--accept-audit 3 --hash"):
+                self.assertIn(word, r.stderr)
+            self.assertEqual((tempo_state.read_stored(self.d), tempo_state.stored_events(self.d)), before)
+
+    def shipped(self, *args):
+        r = self.ran(*(args or ("set", "--stage", "SHIP")))
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertEqual(self.json()["stage"], "SHIP")
+        self.at_qa()
+
+    def test_no_report_a_fail_a_blocked_and_a_missing_criterion_are_refused(self):
+        self.start()
+        self.refused("no QA report")
+        self.qa(result="FAIL")
+        self.refused("qa-r1.md", "Result is not PASS")
+        self.qa(result="FAIL", line="BLOCKED")
+        self.refused("qa-r1.md", "Result is not PASS")
+        self.qa(tags=("AC-1",))
+        self.refused("no result for AC-2")
+
+    def test_a_pass_on_the_head_goes_through_by_both_commands(self):
+        self.start()
+        self.qa()
+        self.shipped()
+        self.shipped("log", "QA", "qa-r1.md", "PASS", "--to", "SHIP")
+
+    def test_a_code_commit_after_the_pass_is_refused_and_a_docs_one_is_not(self):
+        self.start()
+        self.qa()
+        self.commit("docs", "README.md", "text\n")
+        self.shipped()
+        self.commit("more", "app.py", "x = 3\n")
+        self.refused("code moved since QA saw", "app.py")
+
+    def test_the_stamp_moves_chain_leads_through(self):
+        self.start()
+        self.qa()
+        moved = self.commit("base update", "app.py", "x = 3\n")
+        self.refused("code moved since")
+        (self.d / "stamp-moves.txt").write_text(f"{self.head} {moved}\n")
+        self.shipped()
+
+    def test_an_accept_of_check_3_counts_at_that_head_only(self):
+        self.start()
+        self.state("decide", "--accept-audit", "3", "--hash", self.tree(self.base), "--gate", "yes")
+        self.refused("no QA report")
+        r = self.ran("set", "--stage", "SHIP")
+        self.assertIn(f"--hash {self.tree(self.head)} ", r.stderr)  # the printed way on is the one that works
+        self.state("decide", "--accept-audit", "3", "--hash", self.tree(self.head), "--gate", "yes")
+        self.shipped()
+
+    def test_the_report_of_the_criteria_script_counts(self):
+        self.start("--fast")
+        self.qa(by="tempo_criteria.py")
+        self.shipped()
+
+    def test_no_task_branch_or_none_in_the_repo_is_refused(self):
+        self.start(branch=())
+        r = self.ran("set", "--stage", "SHIP")
+        self.assertEqual(r.returncode, 1, r.stdout)
+        self.assertIn("names no task branch", r.stderr)
+        self.state("set", "--task-branch", "gone")
+        r = self.ran("set", "--stage", "SHIP")
+        self.assertEqual(r.returncode, 1, r.stdout)
+        self.assertIn("has no branch gone", r.stderr)
+
+    def test_the_state_as_the_same_write_leaves_it_is_judged(self):
+        self.start(branch=())
+        self.qa()
+        self.shipped("set", "--task-branch", "feat/x", "--stage", "SHIP")
+
+    def test_a_new_task_stores_flow_rules_3(self):
+        self.start()
+        self.assertEqual(self.json()["flow_rules"], 3)
+
+    def test_the_exempt_tasks_are_not_stopped(self):
+        self.start()
+        stored = self.json()
+        for name, change in (("older", {"flow_rules": 2}), ("no key", {"flow_rules": None}),
+                             ("workspace parent", {"flow": "WORKSPACE"}), ("plan only", {"mode": "PLAN-ONLY"})):
+            with self.subTest(name):
+                state_seed.seed_task(self.d.parent, self.d.name, {**stored, **change})
+                self.shipped()
+        for flow in ("QA", "INV"):  # they cannot reach SHIP at all: the refusal is not what stops them
+            with self.subTest(flow):
+                self.assertIsNone(tempo_state.ship_qa_miss(self.d, {**stored, "flow": flow}))
+
+    def test_a_log_of_ship_with_no_move_stays_free(self):
+        self.start()
+        self.state("log", "SHIP", "integration.md", "PASS")
 
 
 class Costly(Base):
@@ -2594,8 +2767,13 @@ class RunOptions(Base):
         self.assertNotIn("PR base:", md)
         self.assertNotIn("Draft PR:", md)
 
+    def before_the_ship_refusal(self):
+        """These runs are about the draft and the wait, not about the QA that SHIP now asks for."""
+        state_seed.seed_task(self.d.parent, self.d.name, {**self.json(), "flow_rules": 2})
+
     def test_a_draft_is_watched_and_done_names_the_command_for_a_later_change(self):
         self.init("--draft", "--ci-limit", "3")
+        self.before_the_ship_refusal()
         self.state("set", "--stage", "SHIP")
         self.state("set", "--pr", "https://github.com/o/r/pull/7", "--stage", "CI-WAIT")
         self.assertEqual((self.json()["stage"], self.json()["draft"]), ("CI-WAIT", True))
@@ -2604,6 +2782,7 @@ class RunOptions(Base):
 
     def test_a_gate_pr_an_older_version_left_never_ends_done_under_the_wait(self):
         self.init("--draft", "--ci-limit", "3")
+        self.before_the_ship_refusal()
         self.state("set", "--stage", "SHIP")
         self.state("set", "--pr", "https://github.com/o/r/pull/1")
         self.state("wait", "pr.md")  # as TEMPO 0.54.0 left a --draft run
