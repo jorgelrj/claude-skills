@@ -132,6 +132,15 @@ class Classes(unittest.TestCase):
         self.assertIsNone(seen[0][2])
         self.assertEqual(seen[0][5:7], (False, []))
 
+    def test_the_flow_and_the_judgements_come_from_the_events(self):
+        seen = []
+
+        def decide(state, facts):
+            seen.append((state["flow"], facts["judged"]))
+
+        self.one([init(), ev("set", flow="BUG"), ev("judge", code="external", choice="no"), ev("set", next="x")], decide)
+        self.assertEqual(seen, [("FEATURE", {}), ("BUG", {}), ("BUG", {"external": 2})])
+
     def test_the_default_decide_asks_the_engine(self):
         self.assertEqual(self.one([init(), start()], tempo_replay.decide), Counter({("TRIAGE", "AGREES"): 1}))
         busy = [init(), start(), ev("agent", action="done", id="a1")]
