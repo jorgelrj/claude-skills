@@ -7,6 +7,8 @@ The entries from 0.6.0 to 0.43.1 were moved here word for word from the README, 
 <!-- Every change adds its lines under Unreleased and leaves plugin.json alone. Promoting develop to main (scripts/promote.py) bumps the version and renames the heading. -->
 ## Unreleased
 
+- **`--brief` starts a run from a brief (#397).** A run read a brief only as request text, so it could ask again what you had settled, and it did not say which facts had gone stale. `/tempo:feature`, `/tempo:bug` and `/tempo:plan` take `--brief <path>`: a brief check runs before the task is claimed and lists the facts to read again, what you marked `[USER]` is not asked, and the `RUN:` line of `/tempo:brief` passes the flag. A brief's conflicts are now marked `[USER]` or `[OPEN]`.
+
 - **`tempo_next.py` prints the one next action of a task.** The main session had to remember where it was and find the rule for it in the skill. The script reads the stored state, writes nothing, and prints one action after the claim, on `/tempo:resume` and after a compaction. Stages keep their rules in the skill and are answered with the sections to read. A compaction between the claim and `init` no longer loses the task. The skill is smaller by the text that moved: the rules after the claim are in `references/start.md`, and the section on restarts is gone.
 
 ## A brief that carries a discussion into a fresh session, and fleet workers under the session that started them (0.56.0)
