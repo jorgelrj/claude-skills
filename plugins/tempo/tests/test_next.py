@@ -4,6 +4,7 @@ Run: python3 plugins/tempo/tests/run_tests.py test_next
 """
 import json
 import os
+import re
 import shlex
 import shutil
 import sqlite3
@@ -21,6 +22,7 @@ FIXTURE = Path(__file__).resolve().parent / "state_fixture.py"
 RELEASED = "7d2f873"  # the release of TEMPO 0.56.0
 sys.path.insert(0, str(SCRIPTS))
 import state_seed  # noqa: E402
+import tempo_flow  # noqa: E402
 import tempo_state  # noqa: E402
 
 AGENTS = {"agent-1": {"label": "scout-x", "output": "explore/x.md", "prompt": "prompts/scout-x.md"}}
@@ -71,7 +73,7 @@ class Prints(Base):
         self.assertIn(f"TASK: T-001  {d.as_posix()}\n", out)
         self.assertIn("STAGE: REVIEW\n", out)
         self.assertIn("ACTION: READ section\n", out)
-        for words in ("§3.10", "§2 and §4", '"REVIEW round 2"'):
+        for words in ("§3.10", "§3.10 and §4", '"REVIEW round 2"'):
             self.assertIn(words, out)
 
     def test_json_holds_the_same_answer(self):
@@ -140,8 +142,8 @@ class Claimed(Base):
         r = subprocess.run([sys.executable, *shlex.split(line)[1:]], capture_output=True, text=True)
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         after = self.answer(d)
-        self.assertIn("ACTION: READ section\n", after)
-        self.assertIn("§3.1", after)
+        self.assertIn("ACTION: AGENT triage\n", after)
+        self.assertIn("references/plan.md 3.1", after)
 
     def test_a_hostile_request_in_the_printed_command_runs_nothing(self):
         d = self.claimed()
@@ -247,6 +249,16 @@ class Killed(Base):
                 self.kill_and_compare(d)
 
 
+    def test_the_same_answer_after_a_kill_at_each_moved_stage(self):
+        for n, stage in enumerate(tempo_flow.STAGES, 1):
+            for tid, agents in ((f"T-{n:03d}", {}), (f"T-{100 + n}", AGENTS)):
+                with self.subTest(stage=stage, agents=bool(agents)):
+                    d = self.task(tid, stage, lane="M", agents=agents, next=f"the step of {stage}")
+                    self.kill_and_compare(d)
+                    if agents and stage not in ("BUILD", "INTEGRATE"):  # beside those two, a step may go on
+                        self.assertIn("ACTION: WAIT agents\n", self.answer(d))
+
+
 class WritesNothing(Base):
     def everything(self, d):
         con = sqlite3.connect(self.cache / "tempo.db")
@@ -295,9 +307,11 @@ class Released(Base):
         self.released("init", d, "--task", d.name, "--title", "Show the total", "--flow", "FEATURE",
                       "--base-branch", "develop", "--base-commit", "0000000")
         self.released("log", d, "TRIAGE", "task.md", "PASS", "--to", "SPEC", "--next", "Call architect")
-        out = self.answer(d)
-        for words in ("ACTION: READ section\n", "§3.6", '"Call architect"'):
+        out = self.answer(d)  # no lane was recorded: the engine quotes the stored step and guesses nothing
+        for words in ("ACTION: READ unplaced\n", '"Call architect"', "unknown fact(s): lane"):
             self.assertIn(words, out)
+        self.released("set", d, "--lane", "L")
+        self.assertIn("ACTION: AGENT architect\n", self.answer(d))
         self.assertIn("Show the total", self.released("show", d))
 
     def test_the_release_reads_a_task_with_a_brief(self):
@@ -313,5 +327,240 @@ class Released(Base):
         self.assertEqual(tempo_state.read_stored(d)["brief"], str(brief))
 
 
-if __name__ == "__main__":
-    unittest.main()
+CARD = """# Task Card: T-001
+Lane: M · Issued by: triage
+
+## 1 Request
+> Show the total
+
+## 2 Terms
+- Total: `src/total.py`
+
+## 3 Classification
+- Type: FEATURE
+- Size: M
+- Reason for size: two files, no new design, no data change
+- Critical: NO
+
+## 4 Clarity
+- Target: the total. Status: PRESENT
+- Outcome: the total is 2. Status: PRESENT
+- DW-1: the total is 2
+- Anchor: `src/total.py`. Status: PRESENT
+- Check: NIL. Status: ARCHITECT WILL DRAFT
+- Sources: NIL
+- Design: NIL
+
+## 5 Assumptions
+- NIL
+
+## 6 Questions for Jorge
+NIL
+
+## 7 Route
+- Next stages: Search, Spec with its Work Orders, Build, Integrate, Review, QA, PR
+- Spec gate: ONLY IF OPEN DECISIONS
+"""
+
+SPEC = """# Spec: T-001
+
+## 1 Assumptions and open decisions
+- Done-when map: DW-1 → AC-1
+
+## 3 Acceptance criteria
+- [AC-1] WHEN the total is read, the system shall give 2. Test: `test_total`. Live: NONE (docs: a constant)
+
+## 8 State model
+NIL
+"""
+
+WORK_ORDER = """# Work Order: T-001 / WO-01
+Lane: M · Depends on: NIL · Worktree: TBD · Branch: TBD
+
+## 1 Objective
+Make the total 2.
+
+## 2 Acceptance criteria
+- [AC-1] WHEN the total is read, the system shall give 2. Test: `test_total`. Live: NONE (docs: a constant)
+
+## 3 Scope
+- IN: `src/total.py`
+"""
+
+
+REPORT = """# Work Report: T-001 / WO-01
+Issued by: builder
+
+## 1 Summary
+- Result: PASS
+
+## 5 Deviations
+- NIL
+"""
+
+
+class Walk(Base):
+    """AC-18's seeded walk: a lane M feature goes from TRIAGE to REVIEW by doing each step tempo_next.py prints. The
+    session's own part is done as it would be: the agents' documents are written here, and the values that only the
+    session holds fill the <placeholders>. Every command that runs is one that was printed."""
+
+    def setUp(self):
+        super().setUp()
+        self.repo = self.root.parent
+        self.env = {**os.environ, "TEMPO_CACHE": str(self.cache), "TEMPO_OWNER": "0", "TEMPO_NOTIFY": "0",
+                    "TEMPO_SUBAGENTS": str(self.tmp / "none"), "GIT_AUTHOR_NAME": "t", "GIT_AUTHOR_EMAIL": "t@example.com",
+                    "GIT_COMMITTER_NAME": "t", "GIT_COMMITTER_EMAIL": "t@example.com", "GIT_CONFIG_NOSYSTEM": "1",
+                    "GIT_CONFIG_GLOBAL": os.devnull}
+        self.env.pop("TEMPO_FLEET", None)
+        self.git("init", "-q", "-b", "develop")
+        (self.repo / ".gitignore").write_text(".tempo/\n")
+        (self.repo / "src").mkdir()
+        (self.repo / "src" / "total.py").write_text("TOTAL = 1\n")
+        self.git("add", "-A")
+        self.git("commit", "-q", "-m", "start")
+        self.base = self.git("rev-parse", "HEAD")
+        (self.root / "config.yaml").write_text("version: 1\ncommands:\n  typecheck: 'true'\n")
+        self.env.update(TEMPO_LOCK_DIR=str(self.tmp / "locks"), TEMPO_HEAVY_MAX_LOAD="0")
+        self.d = self.root / self.state("claim", self.root).split("TASK:")[1].split()[0]
+        self.state("init", self.d, "--task", self.d.name, "--title", "Show the total", "--flow", "FEATURE",
+                   "--mode", "FULL", "--base-branch", "develop", "--base-commit", self.base, "--task-branch", "feat/x")
+
+    def git(self, *args, cwd=None):
+        r = subprocess.run(["git", "-C", str(cwd or self.repo), *map(str, args)], capture_output=True, text=True,
+                           env=self.env)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        return r.stdout.strip()
+
+    def state(self, *args):
+        r = subprocess.run([sys.executable, str(SCRIPTS / "tempo_state.py"), *map(str, args)], capture_output=True,
+                           text=True, env=self.env, cwd=self.repo)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        return r.stdout
+
+    def run_printed(self, command, **fill):
+        """Run a command as it was printed; `fill`: {placeholder without < >: the value the session holds}."""
+        for hole, value in fill.items():
+            command = command.replace(f"<{hole}>", value)
+        words = shlex.split(command)
+        if words[0] == "python3":
+            words[0] = sys.executable
+        r = subprocess.run(words, capture_output=True, text=True, env=self.env, cwd=self.repo)
+        thin = "tempo_search.py" in command and r.returncode == 3
+        self.assertTrue(r.returncode == 0 or thin, f"{command}\n{r.stdout}{r.stderr}")
+        return r.stdout
+
+    def commands(self, answer, verb=None):
+        """The printed commands: a DO line or THEN that is one, and each command between backticks."""
+        out = []
+        for line in [*answer["do"], answer["then"]]:
+            found = re.findall(r"`((?:python3|git|uv) [^`]*)`", line)
+            if not found and line.startswith(("python3 ", "git ", "uv ")):
+                found = [x for x in line.split(", then ") if x.startswith(("python3 ", "git ", "uv "))]
+            out += found
+        return [x for x in out if not verb or re.search(rf"\b{verb}\b", x)]
+
+    def write(self, name, text):
+        path = self.d / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(text, encoding="utf-8")
+
+    def test_a_task_walks_from_triage_to_review(self):
+        seen = []
+        for _ in range(60):
+            a = json.loads(self.answer(self.d, "--json", env=self.env))
+            seen.append(f"{a['stage']} {a['action']}")
+            if a["stage"] == "REVIEW":
+                break
+            self.act(a)
+        if os.environ.get("WALK_DEBUG"):
+            print("\n".join(seen), a, file=sys.stderr)
+        self.assertEqual(a["stage"], "REVIEW", "\n".join(seen))
+
+    def act(self, a):
+        kind, _, step = a["action"].partition(" ")
+        if step == "review-beside":  # the reviewers are stage 3.10's, not a step the engine prints: the run goes on
+            for command in self.commands({"do": a["do"], "then": ""}):
+                self.filled(command)
+        elif kind == "AGENT":
+            self.agents(a)
+        elif kind == "JUDGE":
+            self.judge(a, step)
+        elif kind == "RUN":
+            self.do_run(a, step)
+        else:
+            self.fail(f"the walk cannot do {a['action']}: {a}")
+
+    def agents(self, a):
+        """The prompts, the start, then each agent's work as it would leave it, then its end."""
+        labels, branch = [], None
+        for command in self.commands(a):
+            if branch:
+                command = command.replace("<branch>", branch)
+            if "tempo_config.py names " in command:
+                branch = re.search(r"work\S*\s*\W*(tempo/[\w./-]+)|(tempo/[\w./-]+)", self.filled(command))
+                branch = branch[1] or branch[2]
+            elif command.startswith(("git ", "uv ")) and "tempo_config.py setup" not in command:
+                self.filled(command)
+            elif "tempo_config.py setup" in command:
+                for line in self.filled(command).splitlines():
+                    subprocess.run(line, shell=True, check=True, env=self.env, cwd=self.repo, capture_output=True)
+            elif "tempo_state.py wo " in command:
+                self.filled(command)
+            elif "tempo_prompt.py common" in command:
+                missing = re.search(r"NOT SET: (.*)", self.filled(command))
+                if missing:
+                    self.filled(command + "".join(f" --set {shlex.quote(x.strip() + '=en')}"
+                                                  for x in missing[1].split(",")))
+            elif "tempo_prompt.py make" in command:
+                self.filled(command)
+            elif "tempo_state.py agent" in command and " start " in command:
+                command = re.sub(r"'?([\w.-]+)=<(?:agent )?id>'?", r"\1=id-\1", command)
+                labels = [x.split("=")[0] for x in shlex.split(command.split(" start ")[1])]
+                self.filled(command)
+        self.assertTrue(labels, a)
+        for label in labels:
+            self.work(label)
+            self.state("agent", self.d, "done", f"id-{label}")
+
+    def work(self, label):
+        """What the agent `label` leaves behind."""
+        if label == "triage":
+            self.write("task.md", CARD)
+        elif label == "architect":
+            self.write("spec.md", SPEC)
+            self.write("wo-01.md", WORK_ORDER)
+        elif label == "builder-01":
+            tree = self.repo / ".tempo" / "worktrees" / f"{self.d.name}-wo-01"
+            (tree / "src" / "total.py").write_text("TOTAL = 2\n")
+            self.git("commit", "-q", "-am", "feat: show the total", cwd=tree)
+            self.write("report-01.md", REPORT)
+        else:
+            self.fail(f"the walk has no agent {label}")
+
+    def do_run(self, a, step):
+        """Every command of DO, then those of THEN. No remote is there: a fetch, what compares with it and the rebase
+        it could lead to are left out, as is what only an `INTEGRATE: AGENT` calls for."""
+        head = None
+        done = self.commands({"do": a["do"], "then": ""})
+        for command in done:
+            if "origin" in command or "--kind REBASE" in command or command.endswith(" names"):  # names: what options take
+                continue
+            found = re.search(r"\bHEAD: ([0-9a-f]{7,40})", self.filled(command))
+            head = found[1] if found else head
+        for command in self.commands({"do": [], "then": a["then"].split("On INTEGRATE")[0]}):
+            if " judge " in command:
+                self.judge(a, step)
+            elif command not in done:
+                self.filled(command.replace("<H>", head or "<H>"))
+
+    def filled(self, command):
+        """Run a printed command with each value the session would hold put in place of its <placeholder>."""
+        return self.run_printed(re.sub(r"<[^<>]+>", "x", command))
+
+    def judge(self, a, step):
+        """Record the judgement that THEN asks for."""
+        command = self.commands({"do": [], "then": a["then"]}, "judge")[0].split(", ")[0].split("; ")[0]
+        name = shlex.split(command)[4].split(":")[0]
+        choice = {"search": "found", "external": "no", "plan": "ok", "scope": "pass", "drift": "none"}[name]
+        # the two modules quote their placeholders differently
+        self.filled(re.sub(r"'?<[^<>'\"]*\|[^<>'\"]*>'?", choice, command).replace("<reason>", "seen"))

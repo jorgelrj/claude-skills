@@ -3,7 +3,8 @@ import unittest
 from pathlib import Path
 
 PLUGIN = Path(__file__).resolve().parents[1]
-ORCH = PLUGIN / "skills" / "orchestrator" / "SKILL.md"
+ORCH = PLUGIN / "skills" / "orchestrator" / "references" / "bug.md"
+INTEGRATE = PLUGIN / "skills" / "orchestrator" / "references" / "integrate.md"
 STATE = PLUGIN / "skills" / "orchestrator" / "scripts" / "tempo_state.py"
 REVIEWER = PLUGIN / "agents" / "reviewer.md"
 REPRODUCER = PLUGIN / "agents" / "reproducer.md"
@@ -43,7 +44,7 @@ class ReproRulesTest(unittest.TestCase):
         self.assertIn("a script repro (Test blob and Test source NIL) has no guard", g)
 
     def test_orchestrator_baseline_update_moves_both_hashes(self):
-        t = text(ORCH)
+        t = text(INTEGRATE)
         self.assertIn("set §2 Test source and Test blob to its SOURCE and BLOB", t)
 
     def test_reproducer_step_7_records_the_source_hash(self):
