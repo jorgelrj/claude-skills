@@ -160,6 +160,36 @@ class Heavy(Base):
         self.assertEqual(tempo_run.decide_pool(["python3", "/x/tempo_branches.py", "fold", "d", "--check", "tsc"], False, {}), "check")
         self.assertIsNone(tempo_run.decide_pool(["python3 /x/tempo_branches.py fold d"], True, {}))
 
+    def test_workspace_flags_launchers_and_shell_options(self):
+        pool = lambda cmd: tempo_run.decide_pool([cmd], False, {}, str(self.tmp))
+        for cmd in ("npm run typecheck -w app", "npm run lint -w packages/a", "npm -w web run lint", "pnpm -r --parallel run typecheck",
+                    "npm exec tsc -- --noEmit", "npm exec -- tsc", "npx --no-install tsc", "bash -o pipefail -c 'npm run lint'"):
+            self.assertEqual(pool(cmd), "check", cmd)
+        for cmd in ("npm run build -w web", "npm run build -w=web", "pnpm build -w", "npm run -w web build", "pnpm run -r build",
+                    "npm --workspace=web run build", "bun run --filter web build", "pnpm turbo build", "yarn turbo run build",
+                    "pnpm next build", "pnpm vite build", "pnpm nx run-many -t build", "timeout -k 5 600 npm run build",
+                    "env -u FOO npm run build", "env -i time -p npm run build", "bash -euo pipefail -c 'npm run build'"):
+            self.assertEqual(pool(cmd), "heavy", cmd)
+        for cmd in ("tsc -w", "pnpm tsc -w", "pnpm vite build -w", "pnpm -w add eslint"):
+            self.assertIsNone(pool(cmd), cmd)
+
+    def test_a_heredoc_body_is_not_read_as_commands(self):
+        pool = lambda cmd: tempo_run.decide_pool([cmd], False, {}, str(self.tmp))
+        (self.tmp / "all.sh").write_text("set -e\ncat > n.txt <<EOF\nit's generated\nEOF\nnpm run build\n")
+        for cmd in ("bash all.sh", "cat <<EOF\ndon't\nEOF\nnpm run build", "cat <<-'END' > x\n\tit's\n\tEND\nnpm run build",
+                    "bash <<EOF\nnpm run build\nEOF", "grep '<<' x\nnpm run build"):
+            self.assertEqual(pool(cmd), "heavy", cmd)
+        self.assertIsNone(pool("cat > x.sh <<EOF\nnpm run build\nEOF"))
+
+    def test_a_script_as_a_config_command(self):
+        (self.tmp / "scripts").mkdir()
+        (self.tmp / "scripts" / "test.sh").write_text("flutter test\n")
+        (self.tmp / "scripts" / "lint.sh").write_text("custom-linter .\n")
+        cfg = {"commands": {"test": "./scripts/test.sh", "lint": "bash scripts/lint.sh"}}
+        pool = lambda cmd, flag=False: tempo_run.decide_pool([cmd], flag, cfg, str(self.tmp))
+        self.assertEqual([pool("./scripts/test.sh"), pool("bash scripts/lint.sh"), pool("bash scripts/lint.sh", True)],
+                         ["heavy", "check", "check"])
+
     def test_check_slots_count_memory(self):
         with mock.patch.object(tempo_run.os, "cpu_count", return_value=12):
             for mb, want in ((16384, 1), (36864, 3), (131072, 3), (4096, 1), (None, 3)):

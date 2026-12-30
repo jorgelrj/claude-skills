@@ -185,8 +185,9 @@ def whole_folder(part, line):
     return bool(m) and not any(names_a_file(a) for a in m.group("tests").split())
 
 
-PM = (r"(?:npm|pnpm|yarn|bun)(?: (?:(?:-C|--dir|--prefix|--filter|-F|--cwd|--workspace|workspace) \S+|--filter=\S+|-r|-w|"
-      r"--recursive|--silent|--if-present))*(?: run)?")
+PM_OPT = (r"(?:(?:-C|--dir|--prefix|--filter|-F|--cwd|--workspace|workspace) \S+|-w \S+(?= run )|-w|--[\w-]+=\S+|-r|"
+          r"--recursive|--parallel|--silent|--if-present)")
+PM = rf"(?:npm|pnpm|yarn|bun)(?: {PM_OPT})*(?: run(?: (?:{PM_OPT}|-w \S+))*)?"
 MANY = r"(?:turbo|nx (?:run-many|affected))(?: \S+)*?[ =,]"  # turbo run lint build, nx run-many -t lint,build
 
 
@@ -203,11 +204,11 @@ CHECKS = tools(r"tsc|vue-tsc|tsgo|eslint|knip|mypy|pyright|golangci-lint", r"bio
                r"nx run \S+:(?:lint|typecheck)(?::\S+)?", MANY + r"(?:lint|typecheck|type-check|check-types)",
                r"melos (?:run )?(?:analyze|lint|typecheck)(?::\S+)?", r"make (?:\S*[-_:])?(?:lint|typecheck|type-check|analyze|check)(?:[-_:]\S*)?",
                r"mvnw?(?: \S+)*? (?:compile|test-compile)", r"gradlew?(?: \S+)*? (?:\S*:)?(?:lint\w*|compile\w*)")
-IDLE = re.compile(r" (?:--version|--help|--watch(?:All)?|-w)(?=[ =])")  # nothing to queue for: it does no work, or never ends
+IDLE = re.compile(r" (?:--version|--help|--watch(?:All)?|(?P<w>-w))(?=[ =])")  # nothing to queue for: it does no work, or never ends
 # what comes before the program that runs
-PREFIX = re.compile(r"^(?:(?:if|then|else|elif|do|while|until|!|\{|exec|command|nohup|sudo|time|env|corepack|npx|bunx|--yes|-y|[A-Za-z_]\w*=\S*|"
-                    r"fvm(?: exec)?|pnpm (?:exec|dlx)|yarn (?:exec|dlx)|uv run(?: --\S+)*|poetry run|pipenv run|bundle exec|rbenv exec|"
-                    r"timeout(?: -\S+)* \S+|nice(?: -n \S+| -\S+)?|node(?: -\S+)*|melos exec(?: \S+)*? --) )+")
+PREFIX = re.compile(r"^(?:(?:if|then|else|elif|do|while|until|!|\{|exec|command|nohup|sudo|time(?: -p)?|env(?: -u \S+| -\S+)*|corepack|npx|bunx|--yes|-y|[A-Za-z_]\w*=\S*|"
+                    r"fvm(?: exec)?|npm exec(?: --)?|--no-install|--no|(?:(?:pnpm|yarn)(?: run)?|bun run)(?= (?:turbo|nx|next|vite) )|pnpm (?:exec|dlx)|yarn (?:exec|dlx)|uv run(?: --\S+)*|poetry run|pipenv run|bundle exec|rbenv exec|"
+                    r"timeout(?: -[ks] \S+| -\S+)* \S+|nice(?: -n \S+| -\S+)?|node(?: -\S+)*|melos exec(?: \S+)*? --) )+")
 
 
 def lines(text):
@@ -215,9 +216,10 @@ def lines(text):
     text = text.replace("\\\n", " ")
     if tempo_os.WINDOWS:
         text = text.replace("\\", "/")  # C:\x\tsc.cmd: posix shlex would eat the separators
-    held = ""
-    for line in text.split("\n"):
-        held += line + "\n"
+    held, rows, at = "", text.split("\n"), 0
+    while at < len(rows):
+        held += rows[at] + "\n"
+        at += 1
         lexer = shlex.shlex(held, posix=True, punctuation_chars=";&|()<>")
         lexer.whitespace_split = True
         try:
@@ -226,6 +228,12 @@ def lines(text):
             continue
         held = ""
         yield words
+        if {"sh", "bash", "zsh"} & set(words):  # a shell runs its heredoc: read it
+            continue
+        for i, w in enumerate(words):  # anything else takes it as data: skip to its end, when it has one
+            if w == "<<":
+                end = next((x.lstrip("-") for x in words[i + 1:i + 3] if x.lstrip("-")), None)
+                at = next((j + 1 for j in range(at, len(rows)) if rows[j].strip() == end), at)
 
 
 def commands(text, folder=None, depth=0):
@@ -257,7 +265,8 @@ def commands(text, folder=None, depth=0):
                 if program in ("export", "set", "tail", "head", "tee"):
                     continue
                 if program in ("sh", "bash", "zsh"):
-                    at = next((i for i, a in enumerate(args) if not a.startswith("-")), None)
+                    at = next((i for i, a in enumerate(args)  # `-o pipefail`: the value of an option is no script
+                               if not a.startswith(("-", "+")) and not (i and re.fullmatch(r"[-+]\w*[oO]", args[i - 1]))), None)
                     if at is not None and any(re.fullmatch(r"-\w*c\w*", a) for a in args[:at]):
                         if depth < 3:
                             out += commands(args[at].replace("\x01", " "), folder, depth + 1)
@@ -295,7 +304,11 @@ def kind_of(command):
     """"heavy" for a known build, "check" for a known typecheck, lint or analyze, else None."""
     for kind, known in (("heavy", BUILDS), ("check", CHECKS)):
         m = known.match(command + " ")
-        if m and not m.group().endswith(":watch") and not IDLE.search(command + " ", m.end()):
+        if not m or m.group().endswith(":watch"):
+            continue
+        idle = IDLE.search(command + " ", m.end())
+        # to a package manager -w names a workspace; to tsc and the bundlers it is watch
+        if not idle or idle["w"] and re.match(r"(?:npm|pnpm|yarn|bun) (?!.*(?:tsc|tsgo)$)", m.group()):
             return kind
     return None
 
@@ -306,6 +319,7 @@ def decide_pool(cmd, flag, cfg, where=None):
     arguments; a fold's --check runs directly, so it queues as a check."""
     line = cmd[0] if len(cmd) == 1 else shlex.join(cmd)
     seen = commands(line, where or os.getcwd())
+    named = commands(line)  # no script read: a config command that is a script matches by its name
     for words in (x.split() for x in seen):
         script = next((os.path.basename(w) for w in words[:3] if os.path.basename(w) in ("tempo_integrate.py", "tempo_branches.py")), None)
         if script:
@@ -319,16 +333,16 @@ def decide_pool(cmd, flag, cfg, where=None):
     wholes = [w for w in wholes if w not in [t[-1] for t in checks]]
     scoped = [x for x in [c.get("test_one"), c.get("test_local")] + [t.get("scoped_command") for t in targets] if x]
     kinds = {kind_of(x) for x in seen}
-    if "heavy" in kinds or any(fits(x, w) for x in seen for w in wholes) or any(whole_folder(p, x) for p in every for x in scoped):
+    if "heavy" in kinds or any(fits(x, w) for x in seen + named for w in wholes) or any(whole_folder(p, x) for p in every for x in scoped):
         return "heavy"
-    configured = any(len(t) == len(seen) and all(map(fits, seen, t)) for t in checks)
+    configured = any(len(t) == len(x) and all(map(fits, x, t)) for x in (seen, named) for t in checks)
     one = re.split(r"(\{[a-z_]+\})", last_part(c.get("test_one")))  # placeholders land on the odd indexes
     rx = "".join((f"(?P<tests>{TESTS})" if x == "{tests}" else r"\S+") if i % 2 else re.escape(x) for i, x in enumerate(one))
     m = "{tests}" in one and re.fullmatch(rx, part)
     files_only = m and all(names_a_file(a) for a in m.group("tests").split())  # a folder among them runs all it holds
     if flag and not configured and not files_only:
         return "heavy"
-    return "check" if configured or "check" in kinds or any(fits(x, t[-1]) for x in seen for t in checks) else None
+    return "check" if configured or "check" in kinds or any(fits(x, t[-1]) for x in seen + named for t in checks) else None
 
 
 def git_dirs(cwd):
