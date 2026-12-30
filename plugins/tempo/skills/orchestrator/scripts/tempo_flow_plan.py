@@ -177,6 +177,21 @@ def _clarify(state, facts):
     return last, got, waits
 
 
+def _accept_owed(state, facts):
+    """The questions autopilot accepts that have no decide yet since the newest triage run."""
+    if not state.get("autopilot") or not fact(facts, "card"):
+        return []
+    _, got, _ = _clarify(state, facts)
+    others = _questions(facts)[3]
+    if not got:
+        return others
+    if got["by"] == "jorge":
+        return []
+    done = {one(x.get("question") or "") for x in state.get("decisions") or []
+            if str(x.get("kind")).upper() == "GATE-CLARIFY"}
+    return [x for x in others if one(x) not in done]
+
+
 def triage_agent(state, facts):
     card = fact(facts, "card")
     rewrite = bool(card.get("fast_author"))
@@ -184,12 +199,15 @@ def triage_agent(state, facts):
         _, got, waits = _clarify(state, facts)
         asked, _, costly, _ = _questions(facts)
         only_costly = state.get("autopilot") and asked and len(costly) == len(asked)
-        if not (got and not waits or only_costly):
+        if not (got and not waits or only_costly) or _accept_owed(state, facts):
             return None
     again = bool(card) and not rewrite
     inputs = ["task.md"] if card else []
-    fields = [] if again else [("request", "<Jorge's request, verbatim>"),
+    override = state.get("lane") if state.get("keep_lane") else None
+    answers = "<each answer of Jorge and each recommendation autopilot took, with its Q-n>"
+    fields = [("answers", answers)] if again else [("request", "<Jorge's request, verbatim>"),
                                ("flow hint", "bug" if state.get("flow") == "BUG" else "feature"),
+                               ("lane override", override or "<the lane of --lane or --quick in the request, or NIL>"),
                                ("sources", "<the FOUND and MISSING lines, or NIL>"),
                                ("ticket", "<the ticket body, or NIL>"),
                                ("autopilot", "ON" if state.get("autopilot") else "OFF")]
@@ -203,14 +221,11 @@ def triage_agent(state, facts):
 
 
 def clarify_accept(state, facts):
-    if not state.get("autopilot") or not fact(facts, "card"):
-        return None
-    _, got, _ = _clarify(state, facts)
-    others = _questions(facts)[3]
-    if got or not others:
+    others = _accept_owed(state, facts)
+    if not others:
         return None
     do = [f"one decide per question, with its recommended option ({facts['skill']}/SKILL.md §4.5.2); one it refuses "
-          "as critical is Jorge's"]
+          "as critical is Jorge's: end its line in task.md §6 with NEEDS-JORGE"]
     for line in others:
         do.append(cmd(facts, "decide", "GATE-CLARIFY", "--question", q(one(line)), "--choice",
                       q("<the recommended option>"), "--why", q("<its reason>"), "--from", "task.md"))
@@ -242,7 +257,7 @@ def critical_on(state, facts):
 
 def triage_done(state, facts):
     card = fact(facts, "card")
-    lane = card.get("lane") or lane_of(state)
+    lane = (state.get("lane") if state.get("keep_lane") else None) or card.get("lane") or lane_of(state)
     if state.get("flow") == "BUG":
         to = "INVESTIGATE" if card.get("feedback") else "REPRODUCE"
     else:
@@ -335,7 +350,7 @@ def explore_done(state, facts):
 
 # ---------- INVESTIGATE, REPRODUCE, ROOT-CAUSE ----------
 
-def _reproducer(state, facts, mode="BUG", step="reproducer", why="the document of the stage is not there"):
+def _reproducer(state, facts, mode="BUG", step="reproducer", why="the document of the stage is not there", extra=()):
     files = fact(facts, "files")
     inputs = [x for x in ("task.md", "hypotheses.md", "repro.md") if x in files]
     fields = [("base", state.get("base_commit") or "<base commit>"), ("repro branch", "<the repro branch name>"),
@@ -344,6 +359,7 @@ def _reproducer(state, facts, mode="BUG", step="reproducer", why="the document o
     if mode == "BUG" and state.get("stage") == "INVESTIGATE" and "hypotheses.md" not in files:
         plugin = PurePosixPath(facts["skill"]).parents[1]
         fields.append(("investigator instructions", f"{plugin}/agents/investigator.md"))
+    fields += extra
     call = make(facts, "reproducer", "reproducer", "repro.md", mode=mode, inputs=inputs, fields=fields)
     return agents(facts, step, why, [call], ["reproducer"], [f"what it is given: {ref(facts, 'bug.md', '3.4')}"])
 
@@ -411,7 +427,8 @@ def investigator(state, facts):
 def rerun_reproducer(state, facts):
     if not _not_reproduced(facts) or not _no_repro_answer(facts):
         return None
-    return _reproducer(state, facts, why="NO-REPRO is answered and no reproducer ran since")
+    return _reproducer(state, facts, why="NO-REPRO is answered and no reproducer ran since",
+                       extra=[("reporter", "<the reporter's words, Jorge's NO-REPRO answer, verbatim>")])
 
 
 def _commit(facts):
@@ -477,6 +494,50 @@ def root_cause_done(state, facts):
     return "RUN root-cause-done", [check(facts, "repro.md"), move], move, "the root cause is written and accepted"
 
 
+# ---------- an answer that may change the plan ----------
+
+def _judged(state, facts, got, subject):
+    """(the judgement code of this answer, its choice or None). `ok`: it approves; `return`: it asks for a change."""
+    code = f"plan:{subject}@{got['position']}"
+    return code, ((state.get("judgements") or {}).get(code) or {}).get("choice")
+
+
+def _judge_answer(facts, code, stop):
+    do = [f"does Jorge's answer to {stop} approve what was asked, or ask for a change?",
+          "ok: it approves. return: it asks for a change, which is made before anything moves"]
+    return "JUDGE answer", do, judge(facts, code, ("ok", "return")), "the answer is not judged"
+
+
+def _answer_to(state, facts, stop, subject, agent_label):
+    """(code, choice) of Jorge's answer to `stop` that no run of `agent_label` came after, else (None, None)."""
+    got = answered(facts, stop, newest(runs_of(facts, label=agent_label)))
+    if not got or got["by"] != "jorge":
+        return None, None
+    return _judged(state, facts, got, subject)
+
+
+def judge_answer(state, facts):
+    for stop, subject in (("GATE-SPEC", "gate-spec"), ("COSTLY", "costly")):
+        code, choice = _answer_to(state, facts, stop, subject, "architect")
+        if code and not choice:
+            return _judge_answer(facts, code, stop)
+        if choice == "return":
+            return _amend(state, facts, [], f"Jorge's answer to {stop} asks for a change",
+                          [("answer", "<Jorge's answer, verbatim>")])
+    return None
+
+
+def judge_behaviour(state, facts):
+    code, choice = _answer_to(state, facts, "BEHAVIOUR-CHANGE", "behaviour", "reproducer")
+    if code and not choice:
+        return _judge_answer(facts, code, "BEHAVIOUR-CHANGE")
+    if choice != "return":
+        return None
+    return _reproducer(state, facts, mode="ROOT-CAUSE", step="root-cause",
+                       why="Jorge's answer to BEHAVIOUR-CHANGE asks for another fix",
+                       extra=[("answer", "<Jorge's answer, verbatim>")])
+
+
 # ---------- the explanation ----------
 
 def _write_explanation(state, facts):
@@ -503,12 +564,23 @@ def explain_ask(state, facts):
         return None
     if "explain.md" not in fact(facts, "files"):
         return explain_write(state, facts)
-    last = newest(runs_of(facts, label="architect") + runs_of(facts, label="reproducer"))
     gate = fact(facts, "decided").get("GATE-SPEC")
-    if answered(facts, "GATE-EXPLAIN", last) or gate and gate["by"] == "jorge":
+    if gate and gate["by"] == "jorge":
         return _record_explanation(facts)
-    do = [f"raise GATE-EXPLAIN: send explain.md §1 to §3 ({ref(facts, 'explain.md', '4.4.1')}); only Jorge's own "
-          "reply answers it, never a dialog"]
+    last = newest([r for label in ("architect", "reproducer", "triage") for r in runs_of(facts, label=label)])
+    got = answered(facts, "GATE-EXPLAIN")
+    changed = []
+    if got and (last is None or got["position"] > last):
+        code, choice = _judged(state, facts, got, "explain")
+        if not choice:
+            return _judge_answer(facts, code, "GATE-EXPLAIN")
+        if choice == "ok":
+            return _record_explanation(facts)
+        changed = [f"make the change he asked for first, when it is not made yet ({ref(facts, 'explain.md', '3.6.1')})"]
+    if got:
+        changed.append("rewrite explain.md §1 to §3 from what changed, and keep §4")
+    do = [*changed, f"raise GATE-EXPLAIN: send explain.md §1 to §3 ({ref(facts, 'explain.md', '4.4.1')}); only "
+          "Jorge's own reply answers it, never a dialog"]
     action, do, then, why = wait_for(facts, "explain", "explain.md", "Explain is pending", do)
     return action, do, f"{then}; on his yes: {cmd(facts, 'set', '--explain off')}", why
 
@@ -568,11 +640,11 @@ def _architect(state, facts, mode, why):
     return agents(facts, "architect", why, [call], ["architect"], notes)
 
 
-def _amend(state, facts, inputs, why):
+def _amend(state, facts, inputs, why, fields=()):
     files = fact(facts, "files")
     inputs = inputs + [x for x in ("spec.md", "task.md") if x in files]
     call = make(facts, "architect", "architect", "spec.md" if "spec.md" in files else "wo-01.md", mode="AMEND",
-                inputs=inputs, again=True)
+                inputs=inputs, fields=fields, again=True)
     notes = [f"continue the same architect, a new one when it cannot be reached ({ref(facts, 'plan.md', '3.6')})"]
     return agents(facts, "amend", why, [call], ["architect"], notes)
 
@@ -616,9 +688,12 @@ def judge_plan(state, facts):
 
 
 def plan_return(state, facts):
-    if not fact(facts, "orders") or (_plan_judged(state, facts) or {}).get("choice") != "return":
+    judged = _plan_judged(state, facts) or {}
+    if not fact(facts, "orders") or judged.get("choice") != "return":
         return None
-    return _amend(state, facts, [], "the plan checks returned the plan")
+    fields = [("failed checks", "<the SLICE FAIL, cost and §5 lines that failed>"),
+              ("reason", judged.get("why") or "<why the plan was returned>")]
+    return _amend(state, facts, [], "the plan checks returned the plan", fields)
 
 
 def _owes_precheck(state, facts):
@@ -707,7 +782,8 @@ def plan_md(state, facts):
 
 
 def costly(state, facts):
-    if state.get("fast") or not (state.get("flow") == "BUG" or lane_of(state) == "S"):
+    # a plan with no Spec has no GATE-SPEC: a bug, and an S feature also once its lane was raised (3.7)
+    if state.get("fast") or not (state.get("flow") == "BUG" or "spec.md" not in fact(facts, "files")):
         return None
     if not (fact(facts, "orders").get("WO-01") or {}).get("costly"):
         return None
@@ -823,7 +899,7 @@ NEEDS = {
 
 _EXPLAIN = (explain_write, explain_ask)
 _PLAN = (explain_first, architect_plan, judge_plan, plan_return, precheck, precheck_amend, spec_explain_write,
-         gate_spec, spec_explain_ask, architect_orders)
+         gate_spec, judge_answer, spec_explain_ask, architect_orders)
 
 STAGES = {
     "TRIAGE": _stage("TRIAGE", ticket_sync, triage_agent, clarify_accept, ask_clarify, critical_on, triage_done,
@@ -833,7 +909,7 @@ STAGES = {
     "REPRODUCE": _stage("REPRODUCE", reproducer, leave_fast, no_repro, investigator, rerun_reproducer, local_ids,
                         repro_done),
     "ROOT-CAUSE": _stage("ROOT-CAUSE", reproducer, leave_fast, no_repro, investigator, rerun_reproducer,
-                         root_cause_agent, behaviour_change, *_EXPLAIN, root_cause_done),
+                         root_cause_agent, behaviour_change, judge_behaviour, *_EXPLAIN, root_cause_done),
     "SPEC": _stage("SPEC", *_PLAN, ticket_sync, spec_done, fast=(explain_first, write_order, ticket_sync, handoff_done)),
     "HANDOFF": _stage("HANDOFF", *_PLAN, plan_md, costly, ticket_sync, handoff_done,
                       fast=(explain_first, write_order, ticket_sync, handoff_done)),
@@ -952,6 +1028,12 @@ RULES = {
     )),
     **rules("CHECK", f"{_HERE}.precheck_amend", (("3.6 Pre-check AMEND", "a HIGH or MEDIUM is amended once"),)),
     **rules("CHECK", f"{_HERE}.gate_spec", (("3.6 Gate", "lane L always, lane M with an open decision"),)),
+    **rules("JUDGE", f"{_HERE}.judge_answer", (
+        ("3.6 Gate answer", "an answer that changes the plan goes to the architect in AMEND mode"),
+    )),
+    **rules("JUDGE", f"{_HERE}.judge_behaviour", (
+        ("3.5 Behaviour answer", "an answer that asks for another fix reruns the root cause"),
+    )),
     **rules("CHECK", f"{_HERE}._pattern", (("3.6 Pattern task", "a SIBLING: plan in lane M is a pattern task"),)),
     **rules("CHECK", f"{_HERE}.handoff_done", (
         ("3.7 Written", "a feature's plan call wrote the orders"),

@@ -114,14 +114,16 @@ class Triage(Case):
         self.assertNotIn("Q-2", body(a))
         self.assertNotIn("Q-3", body(a))
         f["decided"] = said("GATE-CLARIFY", 5, "autopilot")
-        self.says(task("TRIAGE", autopilot=True), f, "ASK clarify", "Q-2")
+        accepted = [{"kind": "GATE-CLARIFY", "question": "Q-1: which? Recommended: a"}]
+        self.says(task("TRIAGE", autopilot=True, decisions=accepted), f, "ASK clarify", "Q-2")
         f["decided"] = said("GATE-CLARIFY", 9)
         self.says(task("TRIAGE", autopilot=True), f, "AGENT triage")
 
     def test_autopilot_sends_the_accepted_answers_back(self):
         f = facts("task.md", card=card(questions=["Q-1: which?"]), runs=[run("triage", "task.md", 2)],
                   decided=said("GATE-CLARIFY", 5, "autopilot"))
-        self.says(task("TRIAGE", autopilot=True), f, "AGENT triage")
+        accepted = [{"kind": "GATE-CLARIFY", "question": "Q-1: which?"}]
+        self.says(task("TRIAGE", autopilot=True, decisions=accepted), f, "AGENT triage")
 
     def test_autopilot_sends_costly_questions_to_triage_undecided(self):
         f = facts("task.md", card=card(questions=["Q-1: keep? COSTLY: DATA"]), runs=[run("triage", "task.md", 2)])
@@ -234,6 +236,7 @@ class Bug(Case):
                             runs=[run("reproducer", "repro.md", 3)])
         self.says(state, f, "ASK behaviour-change", "BEHAVIOUR-CHANGE")
         f["decided"] = said("BEHAVIOUR-CHANGE", 6)
+        state["judgements"] = judgement("plan:behaviour@6", "ok")
         self.says(state, f, "RUN root-cause-done", f"log {DIR} ROOT-CAUSE repro.md PASS --to HANDOFF")
 
     def test_the_explanation_comes_before_handoff(self):
@@ -242,6 +245,7 @@ class Bug(Case):
         f["files"] |= {"explain.md"}
         self.says(state, f, "ASK explain", "explain.md", "--explain off")
         f["decided"] = said("GATE-EXPLAIN", 6)
+        state["judgements"] = judgement("plan:explain@6", "ok")
         self.says(state, f, "RUN explain", "--explain off")
 
 
@@ -288,7 +292,8 @@ class Plan(Case):
         done = {"precheck": {"blocking": 0}}
         self.says(*self.checked("L", "review/spec-precheck.md", **done), "ASK gate-spec", "spec.md")
         self.says(*self.checked("M", spec=spec(open_decisions=1)), "ASK gate-spec")
-        self.says(*self.checked("L", "review/spec-precheck.md", decided=said("GATE-SPEC", 8), **done),
+        ok = {"judgements": {"plan:1": {"choice": "ok"}, **judgement("plan:gate-spec@8", "ok")}}
+        self.says(*self.checked("L", "review/spec-precheck.md", state=ok, decided=said("GATE-SPEC", 8), **done),
                   "RUN spec-done", f"log {DIR} SPEC spec.md PASS --to HANDOFF")
 
     def test_the_explanation_is_written_before_the_gate(self):
@@ -298,7 +303,9 @@ class Plan(Case):
                   "explain.md")
 
     def test_jorge_at_the_gate_settles_both(self):
-        self.says(*self.checked("M", "explain.md", spec=spec(open_decisions=1), state={"explain": True},
+        state = {"explain": True,
+                 "judgements": {"plan:1": {"choice": "ok"}, **judgement("plan:gate-spec@8", "ok")}}
+        self.says(*self.checked("M", "explain.md", spec=spec(open_decisions=1), state=state,
                                 decided=said("GATE-SPEC", 8)), "RUN explain", "--explain off")
 
     def test_autopilot_at_the_gate_still_asks_the_explanation(self):
@@ -313,6 +320,7 @@ class Plan(Case):
         state, f = self.at("SPEC", "M", "spec.md", spec=spec(open_decisions=1), runs=runs)
         self.says(state, f, "ASK gate-spec")
         f["decided"] = said("GATE-SPEC", 8)
+        state["judgements"] = judgement("plan:gate-spec@8", "ok")
         self.says(state, f, "AGENT architect", "--mode HANDOFF")
 
     def test_ticket_sync_before_spec_done(self):
@@ -379,6 +387,7 @@ class Handoff(Case):
             state, f = self.checked(lane, flow=flow, orders=orders(costly=True))
             self.says(state, f, "ASK costly", "COSTLY")
             f["decided"] = said("COSTLY", 8)
+            state["judgements"].update(judgement("plan:costly@8", "ok"))
             self.says(state, f, "RUN handoff-done")
 
     def test_lane_s_feature_explains_before_the_plan_call(self):
@@ -463,6 +472,111 @@ class FastLane(Case):
         self.assertEqual(plan.fast_steps(task("REVIEW"), facts()), [])
 
 
+def judgement(code, choice):
+    return {code: {"choice": choice, "why": "w", "at": ""}}
+
+
+class AnswersThatChangeThePlan(Case):
+    """An answer to a gate is judged before anything moves: it approves, or it asks for a change."""
+
+    def gate(self, choice=None):
+        state, f = Plan("test_the_gate").checked("L", "review/spec-precheck.md", precheck={"blocking": 0},
+                                                 decided=said("GATE-SPEC", 8))
+        if choice:
+            state["judgements"].update(judgement("plan:gate-spec@8", choice))
+        return state, f
+
+    def test_an_answer_at_gate_spec_is_judged_then_amends_or_moves(self):
+        self.says(*self.gate(), "JUDGE answer", f"judge {DIR} plan:gate-spec@8")
+        self.says(*self.gate("ok"), "RUN spec-done")
+        self.says(*self.gate("return"), "AGENT amend", "--mode AMEND", "answer=")
+        state, f = self.gate("return")
+        f["runs"] = [*f["runs"], run("architect", "spec.md", 12)]
+        self.says(state, f, "JUDGE plan", "plan:2")
+
+    def test_an_answer_to_costly_is_judged_then_amends_or_moves(self):
+        state, f = Handoff("test_the_move_to_build").checked("S", orders=orders(costly=True),
+                                                             decided=said("COSTLY", 8))
+        self.says(state, f, "JUDGE answer", "plan:costly@8")
+        state["judgements"].update(judgement("plan:costly@8", "return"))
+        self.says(state, f, "AGENT amend", "--output wo-01.md", "answer=")
+
+    def test_autopilot_accepts_need_no_judgement(self):
+        state, f = self.gate()
+        f["decided"] = said("GATE-SPEC", 8, "autopilot")
+        self.says(state, f, "RUN spec-done")
+
+    def test_an_answer_to_behaviour_change_is_judged(self):
+        state, f = Bug("test_hypotheses_done").bug("ROOT-CAUSE", "repro.md", repro=repro(behaviour_change=True),
+                                                   runs=[run("reproducer", "repro.md", 3)],
+                                                   decided=said("BEHAVIOUR-CHANGE", 6))
+        self.says(state, f, "JUDGE answer", "plan:behaviour@6")
+        state["judgements"] = judgement("plan:behaviour@6", "return")
+        self.says(state, f, "AGENT root-cause", "--mode ROOT-CAUSE", "answer=")
+        state["judgements"] = judgement("plan:behaviour@6", "ok")
+        self.says(state, f, "RUN root-cause-done")
+
+
+class OrderCheck(Case):
+    def test_a_lane_s_feature_raised_to_m_still_asks_costly(self):
+        state, f = Handoff("test_the_move_to_build").checked("M", orders=orders(costly=True))
+        state["judgements"] = judgement("plan:1", "raise")
+        self.says(state, f, "ASK costly")
+
+    def test_triage_is_given_the_lane_override_and_a_kept_lane_stays(self):
+        self.says(task("TRIAGE", lane="S", keep_lane=True), facts(), "AGENT triage", "'lane override=S'")
+        self.says(task("TRIAGE", lane=None), facts(), "AGENT triage", "lane override=<")
+        f = facts("task.md", card=card(lane="M"))
+        self.says(task("TRIAGE", lane="S", keep_lane=True), f, "RUN triage-done", f"set {DIR} --lane S",
+                  "--to HANDOFF")
+
+    def test_continuations_carry_what_changed(self):
+        f = facts("task.md", card=card(questions=["Q-1: which?"]), runs=[run("triage", "task.md", 2)],
+                  decided=said("GATE-CLARIFY", 5))
+        self.says(task("TRIAGE"), f, "AGENT triage", "--again", "answers=")
+        state, f = Plan("test_the_gate").checked(choice="return")
+        state["judgements"]["plan:1"]["why"] = "MISSING AC-2"
+        self.says(state, f, "AGENT amend", "failed checks=", "MISSING AC-2")
+
+    def test_the_rerun_after_no_repro_is_given_the_reporters_words(self):
+        state, f = Bug("test_hypotheses_done").bug("REPRODUCE", "repro.md", repro=repro(result="NOT REPRODUCED"),
+                                                   runs=[run("reproducer", "repro.md", 3)],
+                                                   decided=said("NO-REPRO", 6))
+        self.says(state, f, "AGENT reproducer", "reporter=")
+
+    def explained(self, choice=None, *runs, lane="S", **state):
+        got = Handoff("test_the_move_to_build").at(lane, "explain.md", "context.md",
+                                                   state={"explain": True, **state},
+                                                   decided=said("GATE-EXPLAIN", 6), runs=list(runs))
+        if choice:
+            got[0]["judgements"] = judgement("plan:explain@6", choice)
+        return got
+
+    def test_a_changed_explanation_is_raised_again(self):
+        self.says(*self.explained(), "JUDGE answer", "plan:explain@6")
+        self.says(*self.explained("ok"), "RUN explain", "--explain off")
+        self.says(*self.explained("return"), "ASK explain", "explain.md §1 to §3", f"wait {DIR} explain.md")
+        self.says(*self.explained(None, run("triage", "task.md", 8)), "ASK explain")
+        a = self.says(*self.explained("return", fast=True), "ASK explain")
+        self.assertNotIn("architect", body(a))
+
+    def clarify(self, *decided, **more):
+        state = task("TRIAGE", autopilot=True,
+                     decisions=[{"kind": "GATE-CLARIFY", "question": x} for x in decided])
+        f = facts("task.md", card=card(questions=["Q-1: which?", "Q-2: who?"]), runs=[run("triage", "task.md", 2)],
+                  **more)
+        return state, f
+
+    def test_every_question_gets_its_decide(self):
+        a = self.says(*self.clarify("Q-1: which?", decided=said("GATE-CLARIFY", 5, "autopilot")),
+                      "RUN clarify-accept", "Q-2")
+        self.assertNotIn("Q-1", body(a))
+        self.says(*self.clarify("Q-1: which?", "Q-2: who?", decided=said("GATE-CLARIFY", 6, "autopilot")),
+                  "AGENT triage")
+        a = self.says(*self.clarify("Q-1: which?", "Q-2: who?"), "RUN clarify-accept")
+        self.assertIn("Q-1", body(a))
+
+
 def each_step():
     """One made-up (state, facts) per step of the module."""
     plan_at = Plan("test_the_plan_call")
@@ -508,6 +622,10 @@ def each_step():
         hand.checked(orders=orders(costly=True)),
         hand.checked("M", state={"mode": "PLAN-ONLY"}),
         (fast("HANDOFF"), facts("task.md")),
+        AnswersThatChangeThePlan("test_autopilot_accepts_need_no_judgement").gate(),
+        AnswersThatChangeThePlan("test_autopilot_accepts_need_no_judgement").gate("return"),
+        OrderCheck("test_every_question_gets_its_decide").explained(),
+        OrderCheck("test_every_question_gets_its_decide").explained("return"),
     ]
 
 
