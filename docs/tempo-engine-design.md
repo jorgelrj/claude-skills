@@ -1,6 +1,6 @@
 # TEMPO engine design
 
-The design of the TEMPO engine (the plan's part 4: N22, N23, N24, N25, and #397, called `brief-source` here), and what a main session costs before it. Nothing here is built yet. `docs/tempo-v2-plan.md` is older input on the same idea and is not followed.
+The design of the TEMPO engine (the plan's part 4: N22, N23, N24, N25, and #397, called `brief-source` here), and what a main session costs before it. N22 is built; the rest is not. `docs/tempo-v2-plan.md` is older input on the same idea and is not followed.
 
 ## 1 Goal and limits
 
@@ -109,8 +109,8 @@ One example per kind. `AGENT` and `JUDGE` are what a moved stage prints (N23 and
 TASK: <id>  <dir>
 STAGE: NIL
 ACTION: RUN init
-DO: python3 <orch>/scripts/tempo_state.py init <dir> --task <id> --flow <FEATURE|BUG> --title "<request>" --base-branch <base> --base-commit <head>
-THEN: the command records itself
+DO: python3 <orch>/scripts/tempo_state.py init <dir> --task <id> --flow <FEATURE|BUG> --mode <FULL|PLAN-ONLY> --title '<request, one line>' --base-branch <base branch> --base-commit <the HEAD line of the base sync> --task-branch <task branch> --review-limit <limits.review_rounds> --review-extensions <limits.review_extensions> --qa-limit <limits.qa_rounds>
+THEN: the command records itself; then do 1.9.1 and 1.9.2 of references/start.md
 WHY: the folder is claimed and holds no state. Take the flags from the request.
 ```
 
@@ -176,16 +176,16 @@ WHY: the status is DONE.
 
 Order of precedence. The first that holds answers:
 
-1. The status is ended (DONE, FAILED, ABORTED, DROPPED): `DONE`, with the status in lower case as the code. A FAILED or ABORTED task names `/tempo:resume` as the way back.
+1. The status is ended (DONE, FAILED, ABORTED, DROPPED): `DONE`, with the status in lower case as the code. A FAILED or ABORTED task names `/tempo:resume` as the way back. One exception: a DONE task with a ready follow-up answers `READ followup`.
 2. Paused: `WAIT paused`.
 3. Waiting on the user (status WAITING-ON-JORGE): `ASK`, with the stored file. One exception, as `commands/resume.md` step 4.2 makes it: a CI-WAIT task that TEMPO 0.54.0 or older left waiting on `pr.md` has no question open. The engine clears nothing itself; it answers `RUN wait-clear`, with `tempo_state.py wait <dir> --clear` as the command and watching the PR as the next step.
-4. Agents in flight: the stage rule is asked first for any step the skill allows beside a running agent, whatever its kind, and that step is the answer. `WAIT agents` is the answer only when there is none. Known cases: the next order of a serial chain beside an order check (3.8 step 8); the preflights of later waves as places free up, and a blocked preflight while a wave builds (3.8 steps 4, 4.1 and 7); the integrator on `INTEGRATE: AGENT` while the reviewers run (3.9.1 step 3); QA while an integrator still runs (3.9.1 step 4); the set-aside rulings and the stop of a void QA (3.9.1 step 5).
+4. Agents in flight: the stage rule is asked first for any step the skill allows beside a running agent, whatever its kind, and that step is the answer. `WAIT agents` is the answer only when there is none. An unmoved stage has no rule to ask: it answers `WAIT agents` with its sections. Known cases: the next order of a serial chain beside an order check (3.8 step 8); the preflights of later waves as places free up, and a blocked preflight while a wave builds (3.8 steps 4, 4.1 and 7); the integrator on `INTEGRATE: AGENT` while the reviewers run (3.9.1 step 3); QA while an integrator still runs (3.9.1 step 4); the set-aside rulings and the stop of a void QA (3.9.1 step 5).
 5. A pending explanation that is due: the stored `explain` is on and the task is about to leave the last stage before anything is built.
 6. The stage rule.
 
 A judgement. Where the rules need the model, the answer is `JUDGE` with named choices and the state command that records each. The command is an existing one where it records the result (`set --critical on`, `set --lane M --fast off`). Where today the ruling lives only in the conversation or in an artifact line, `tempo_state.py judge <dir> <code> <choice>` is added, stored in a new optional field. Either way no decision lives only in memory.
 
-An unmoved stage answers `READ`. Its sections are the map `SECTIONS` (and `FLOW_SECTIONS` for the report-only flows) that is in `hooks/reorient.py` today, with the same additions (review and QA beside an integrate, a pending explanation, plan-only, autopilot) and the same `references/` files. The map moves into `tempo_flow.py` and the hook imports it, so the two cannot differ. The answer quotes the stored Next action as it is.
+An unmoved stage answers `READ`. Its sections are the map `SECTIONS` (and `FLOW_SECTIONS` for the report-only flows) in `tempo_flow.py`, with the additions the task's state calls for (review and QA beside an integrate, a pending explanation, plan-only, autopilot) and the `references/` files that go with them. `hooks/reorient.py` imports the map from there and holds no copy, so the two cannot differ. The answer quotes the stored Next action on one line.
 
 A moved stage never parses that free text. It rebuilds the step from the stage, the counters, the orders, the agents, the stored fields and the artifacts. Where `commands/resume.md` reads a prefix of the Next action today, the engine reads facts:
 
@@ -220,7 +220,7 @@ Each rule of a section that a piece removes gets exactly one kind:
 | DROP | gone, with the reason written down |
 
 - Many sentences mix a condition a script can check with a judgement. Such a sentence is split into two rules first.
-- A moved rule keeps its number as its id, in a `RULES` registry in `tempo_flow.py`: number, kind, where it now is. `plugins/tempo/tests/test_skill_refs.py` accepts a cited number that it finds there, so existing citations stay valid. Its floor on the number of citations in the skill (more than 700) is lowered as text leaves.
+- A moved rule keeps its number as its id, in a `RULES` registry in `tempo_flow.py`: number, kind, where it now is, and the rule's words in short. The registry is so the ledger. `plugins/tempo/tests/test_skill_refs.py` accepts a cited number that it finds there, so existing citations stay valid. Its floor on the number of citations in the skill (more than 700) is lowered as text leaves.
 - A piece deletes a section only with a ledger row for every rule in it: the rule's number, its words, its kind and the test or place that holds it. The inventory below lists the main rules per section; it is not that ledger.
 - N24 adds a `tempo_state.py` refusal of the move to SHIP without a passing QA, if a test first shows that nothing refuses it. Today the move to QA and SHIP is checked for the fast lane's limits, and only the move to QA for missing reviews (`tempo_state.py`, `_prepare`, near line 4990).
 
@@ -331,7 +331,7 @@ Every section of the orchestrator skill has one owner. Characters are counted at
 | 12 | N25 | 159 | AGENT |
 | 13 | N25 | 187 | AGENT |
 
-Sections 1 and 7, which N22 owns, hold 32,239 characters today, before the start block is written. About 18,400 characters of section 1 come before the claim: N22 keeps them as the start block, and N25 cuts that block to its cap.
+Sections 1 and 7, which N22 owns, hold 32,239 characters today, before the start block is written. The rules after the claim went to `references/start.md`, but 1.6.1 and 1.6.4, which stay. About 18,400 characters of section 1 come before the claim: N22 keeps them as the start block, and N25 cuts that block to its cap.
 
 N25's budget for what stays, to keep the skill under 20,000 characters:
 
