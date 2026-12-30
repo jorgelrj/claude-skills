@@ -183,6 +183,16 @@ class Task:
 
     # ---- paths and commands ----
 
+    def ceiling(self):
+        """In a Fix round, the last wave of the orders it names: a later one waits, the task branch is red until the
+        round is integrated or reviewed again. None outside a round."""
+        named = (self.facts["fix_round"] or {}).get("orders") or {}
+        return max((self.depth[k] for k in named if k in self.depth), default=None)
+
+    def held_back(self, key):
+        top = self.ceiling()
+        return top is not None and self.depth[key] > top
+
     def worktree(self, key):
         return self.stored(key).get("worktree") or f"{self.root}/{self.id}-wo-{_nn(key)}"
 
@@ -328,7 +338,8 @@ def _prepare_fix(t, fix, key):
     named = f"the branch is the line of {t.names_line(key)}; " if branch == "<branch>" else ""
     out = f"{named}when {wt} is gone: {add}, {t.setup_line(wt)}, {record}"
     started = any(r["position"] > fix["position"] for r in t.builds(key))
-    if g and not g["in_task"] and not started:
+    # only work an integrate took in is held by the task branch: an order it did not merge keeps its commits
+    if g and not g["in_task"] and not started and t.taken(key, "PASS"):
         out += f"; its branch is no longer in the task branch: {cmd(f'git -C {q(wt)} reset --hard {q(t.branch_name)}')}"
     return one(out)
 
@@ -449,6 +460,16 @@ def _checkable(t):
     return [k for k in t.keys if t.open_for_check(k, "scope") and t.dependents(k, None)]
 
 
+def _check_start(t, key):
+    """Where the order's own commits begin. Once it is in the task branch `start` is its head, so the head of the order
+    of the wave before it, else the base commit."""
+    g = t.git(key)
+    if g["start"] != g["head"]:
+        return g["start"]
+    before = [d for d, _ in t.orders[key]["depends"] if t.depth.get(d) == t.depth[key] - 1 and t.git(d)]
+    return t.git(before[-1])["head"] if before else t.base()
+
+
 def order_check_owed(t):
     keys = [k for k in _checkable(t) if not t.stored(k).get("check")]
     if not keys:
@@ -456,7 +477,7 @@ def order_check_owed(t):
     do, then = [], []
     for k in keys:
         g = t.git(k)
-        sens = (f"{tempo_say.script(t.facts, 'tempo_sensitive.py')} --repo {q(t.repo)} --base {q(g['start'])} "
+        sens = (f"{tempo_say.script(t.facts, 'tempo_sensitive.py')} --repo {q(t.repo)} --base {q(_check_start(t, k))} "
                 f"--head {q(g['head'])}")
         do.append(f"{k}: {cmd(sens)}: owed on `SENSITIVE: YES` or exit 2, else no")
         then.append(cmd(t.state_cmd("wo", k, "--check", "<owed|no>")))
@@ -470,10 +491,9 @@ def order_check(t):
         return None
     do = []
     for k in keys:
-        g = t.git(k)
         do.append(f"{k}: " + t.prompt("reviewer", f"reviewer-order-{_nn(k)}", f"review/order-{_nn(k)}.md",
                                       inputs=[f"wo-{_nn(k)}.md", f"report-{_nn(k)}.md"],
-                                      fields=[("lens", "ORDER"), ("start", g["start"]),
+                                      fields=[("lens", "ORDER"), ("start", _check_start(t, k)),
                                               ("branch", t.stored(k).get("branch") or "<branch>"),
                                               ("sensitive", "<the SENSITIVE: lines>")]))
     do.append(t.read("build.md", "3.8 step 6.2"))
@@ -500,16 +520,16 @@ def chain_rebase(t):
         later = [d for d in t.dependents(k) if t.done(d) and t.git(d)]
         if not later or any(t.building(d) for d in later):
             continue
-        do, onto, old = [], q(g["head"]), q(t.git(later[0])["start"])
-        for d in later:
-            wt = t.worktree(d)
-            rebase = cmd(f"git -C {q(wt)} rebase --onto {onto} {old}")
-            do.append(f"{d}: {rebase}, unless its branch holds that head already; then continue its builder to run "
-                      "§5 again")
-            onto, old = f"<new head of {d}>", q(t.git(d)["head"])
-        do.append(f"then move the task branch to the last new head: {cmd(f'git -C {q(t.int_tree())} reset --hard <head>')}"
+        do, before = [], k
+        for d in later:  # the fork point comes from the reflog of the branch below, which holds its head from before
+            onto = t.branch(before)
+            rebase = cmd(f"git -C {q(t.worktree(d))} rebase --fork-point --onto {onto} {onto}")
+            do.append(f"{d}: {rebase}; then continue its builder to run §5 again")
+            before = d
+        last = t.branch(before)
+        do.append(f"then move the task branch to the last of them: {cmd(f'git -C {q(t.int_tree())} reset --hard {last}')}"
                   f" when that worktree has it checked out and is clean, else "
-                  f"{cmd(f'git -C {q(t.repo)} branch -f {q(t.branch_name)} <head>')}")
+                  f"{cmd(f'git -C {q(t.repo)} branch -f {q(t.branch_name)} {last}')}")
         do.append(t.read("build.md", "3.8 step 8.1 (a conflict, a red run)"))
         then = f"record each builder you continue: {t.started(*(f'builder-{_nn(d)}' for d in later))}"
         return "RUN chain-rebase", do, then, f"the fix of {k} came after later orders were built on it"
@@ -569,7 +589,7 @@ def _preflight_line(t, key):
 def wave(t, alone=False):
     """The orders that can start, then preflights of later ones. `alone`: preflights with nothing to start."""
     held = {d for k in t.keys if t.unfixed(k) for d in t.dependents(k)}
-    starting = [k for k in t.keys if not t.done(k) and not t.building(k) and k not in held
+    starting = [k for k in t.keys if not t.done(k) and not t.building(k) and k not in held and not t.held_back(k)
                 and (not t.report(k) or t.failed(k))
                 and (not t.failed(k) or t.amended(k))
                 and all(t.complete(d) for d, kind in t.orders[k]["depends"] if kind == "start" and d in t.depth)]
@@ -600,6 +620,8 @@ def wave(t, alone=False):
 def build_done(t):
     waiting = [k for k in t.keys if not t.done(k)]
     current = min((t.depth[k] for k in t.keys if not t.complete(k)), default=None)
+    if any(t.held_back(k) for k in waiting):  # a round's fix with no commit goes to INTEGRATE, not to the next wave
+        current = t.ceiling() if current is None else min(current, t.ceiling())
     if any(current is None or t.depth[k] <= current for k in waiting):
         return None
     last = [k for k in t.keys if t.done(k) and (current is None or t.depth[k] <= current)]
@@ -656,16 +678,21 @@ def _same(a, b):
     return bool(a and b) and (a.startswith(b) or b.startswith(a))
 
 
-def _call(t, merge_only=False, beside=False):
+def _call(t, merge_only=False, beside=False, rebase=False):
     """The full tempo_integrate.py call, through tempo_run.py."""
     run = t.facts["integrate_run"]
     where = t.int_tree() if run or t.facts["integration"] else t.repo
+    kind = [_kind(t)]
+    if rebase:  # on unmerged work the target is the `ONTO:` commit that `<base> below` printed (1.0.9.1)
+        base = known(t.facts["names"].get("base_branch"), "names.base_branch")
+        kind = ["REBASE", "--onto", "<ONTO commit>" if t.state.get("below") else q(f"origin/{base}")]
     words = [tempo_say.script(t.facts, "tempo_run.py"), "--task", q(t.dir), "--in", q(where), "--label integrate",
              *(["--max 5"] if beside else []), "--", tempo_say.script(t.facts, "tempo_integrate.py"), q(t.dir),
-             "--kind", _kind(t), "--cfg", q(t.cfg), "--repo", q(t.repo), "--worktree", q(t.int_tree()),
+             "--kind", *kind, "--cfg", q(t.cfg), "--repo", q(t.repo), "--worktree", q(t.int_tree()),
              "--task-branch", q(t.branch_name), "--base", q(t.base()), "--base-branch",
              q(known(t.facts["names"].get("base_branch"), "names.base_branch"))]
-    words += [f"--order {q(f'{k}={t.stored(k)['branch']}')}" for k in _taken(t)]
+    orders = [f"{k}={t.stored(k)['branch']}" for k in _taken(t)]
+    words += [f"--order {q(x)}" for x in orders]
     if t.state.get("flow") == "BUG":
         repro = known(t.facts.get("repro"), "repro")
         words += ["--start", q(t.repro_commit())] if not t.task_head else []
@@ -680,11 +707,35 @@ def _options(t):
             f"(`{t.cfg} names`), --extra per command of a standing decision; first the dupes check (1.7.0)")
 
 
+def _asked(t):
+    """The head whose integrate asked for the integrator, when it has not run for it yet; "" otherwise."""
+    head = _overlap(t)[:7] or _subject(t)
+    ran = any(r.get("label") == f"integrator-{head}" for r in t.facts["runs"])
+    return head if t.judged(f"integrate:{head}") == "agent" and not ran else ""
+
+
+def _may_be_new(t, report):
+    """Whether the report can be what this integrate wrote: an earlier round's stays on disk under the same name, on the
+    same head when the newer run stopped before it merged."""
+    if t.facts["integrate_run"].get("status") in ("running", "dead") or t.labelled("integrator") or _asked(t):
+        return False
+    returned = {x.split()[0].rstrip(":") for x in report.get("returned") or [] if x.split()}
+    for k in _taken(t):
+        if t.git(k)["in_task"]:
+            continue
+        # not merged: only the integrator returns such an order, after the order's last build
+        if report["result"] != "FAIL" or k not in returned or not any(
+                str(r.get("label") or "").startswith("integrator") and r["position"] > t.built_at(k)
+                and r["end"] is not None for r in t.facts["runs"]):
+            return False
+    return True
+
+
 def _accepted(t):
     """The newest integration report, when it is the result of this integrate."""
     report, run = t.facts["integration"], t.facts["integrate_run"]
     head = report.get("head")
-    if not head or run.get("status") == "running" or t.labelled("integrator"):
+    if not head or not _may_be_new(t, report):
         return None
     if _overlap(t):
         return report if _same(head, _overlap(t)) else None
@@ -696,8 +747,8 @@ def overlap_moved(t):
     """A result on a head the integrate moved to after the overlap was recorded (3.9.1 step 6)."""
     report, run = t.facts["integration"], t.facts["integrate_run"]
     head = report.get("head")
-    if (not _overlap(t) or run.get("status") != "ended" or t.labelled("integrator") or _same(head, _overlap(t))
-            or not _same(head, t.task_head)):
+    if (not _overlap(t) or run.get("status") != "ended" or _same(head, _overlap(t)) or not _same(head, t.task_head)
+            or not _may_be_new(t, report)):
         return None
     return ("RUN overlap", [f"stop what runs on {_overlap(t)[:7]}: it voids its review and QA"],
             cmd(t.state_cmd("overlap", "--head", q(head))), "the integrate ended on another head than the overlap's")
@@ -807,7 +858,7 @@ def base_drift(t):
     do.append(f"{fetch}, then {moved}. The task's paths: {', '.join(paths)}")
     if t.state.get("below"):
         do.append("the task builds on unmerged work: `<base> below` in place of the fetch (1.0.9.1)")
-    do.append("IF a path is in both, THEN the same `tempo_integrate.py` call with --kind REBASE --onto first. "
+    do.append(f"IF a path is in both, THEN rebase first: {_call(t, rebase=True)}. "
               + t.read("integrate.md", "3.9 Base drift"))
     then = (f"{t.judge(f'drift:{subject}')}; after a rebase, set --base-commit and judge the new head "
             "`rebased`")
@@ -832,10 +883,9 @@ def repro_guard(t):
 
 
 def integrator(t):
-    head = _overlap(t)[:7] or _subject(t)
+    head = _asked(t)
     label = f"integrator-{head}"
-    if (t.judged(f"integrate:{head}") != "agent" or t.labelled("integrator")
-            or any(r.get("label") == label for r in t.facts["runs"])):
+    if not head or t.labelled("integrator"):
         return None
     fields = [("reason", "<the INTEGRATE: AGENT reason>"), ("integrate call", "<the integrate call it ended>"),
               ("task branch", t.branch_name), ("base", t.base()), ("integration worktree", t.int_tree())]

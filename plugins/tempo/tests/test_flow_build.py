@@ -7,6 +7,7 @@ import re
 import subprocess
 import sys
 import tempfile
+import tokenize
 import unittest
 from pathlib import Path
 
@@ -292,8 +293,69 @@ class Build(unittest.TestCase):
         f["runs"].append(builder("WO-01", 9))
         a = build(s, f)
         self.assertEqual(a[0], "RUN chain-rebase")
-        self.assertIn(f"git -C /wt/T-001-wo-02 rebase --onto {HEAD['WO-01']} {'9' * 40}", text(a))
+        self.assertIn("git -C /wt/T-001-wo-02 rebase --fork-point --onto tempo/x-wo-01 tempo/x-wo-01", text(a))
         self.assertIn("8.1", text(a))
+
+    def test_the_printed_rebase_of_a_chain_of_three_keeps_every_commit(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp).resolve() / "repo"
+            env = {**os.environ, "GIT_AUTHOR_NAME": "a", "GIT_AUTHOR_EMAIL": "a@b.c", "GIT_COMMITTER_NAME": "a",
+                   "GIT_COMMITTER_EMAIL": "a@b.c", "GIT_CONFIG_GLOBAL": os.devnull}
+
+            def git(*args, where=repo):
+                return subprocess.run(["git", "-C", str(where), *args], env=env, check=True, capture_output=True,
+                                      text=True).stdout.strip()
+
+            def commit(where, name):
+                (where / name).write_text(name)
+                git("add", name, where=where)
+                git("commit", "-qm", name, where=where)
+                return git("rev-parse", "HEAD", where=where)
+
+            repo.mkdir()
+            git("init", "-q", "-b", "main")
+            base = commit(repo, "base")
+            trees, heads, below = {}, {}, "main"
+            for n in (1, 2, 3):
+                k = f"WO-0{n}"
+                trees[k] = repo.parent / f"wo-{n}"
+                git("worktree", "add", "-q", str(trees[k]), "-b", f"tempo/x-wo-0{n}", below)
+                heads[k], below = commit(trees[k], f"f{n}"), f"tempo/x-wo-0{n}"
+            git("worktree", "add", "-q", str(repo.parent / "T-001-int"), "-b", "feat/x", "tempo/x-wo-02")
+            fixed = commit(trees["WO-01"], "fix1")
+            three = {**CHAIN, "WO-03": order(("WO-02", "start"))}
+            s = state(lane="L", judged=[(f"scope:{k}@{v[:7]}", "pass") for k, v in {**heads, "WO-01": fixed}.items()],
+                      orders={k: stored(k, check="owed" if k == "WO-01" else "no", worktree=str(trees[k]))
+                              for k in three})
+            git_facts = {"WO-01": built("WO-01", head=fixed, start=base),
+                         "WO-02": built("WO-02", head=heads["WO-02"], start=heads["WO-02"], in_task=True),
+                         "WO-03": built("WO-03", head=heads["WO-03"], start=heads["WO-02"])}
+            check = {"label": "reviewer-order-01", "output": f"{DIR}/review/order-01.md", "position": 6, "end": 7}
+            names = facts()["names"] | {"repo": str(repo), "worktree_root": str(repo.parent)}
+            a = build(s, facts(three, git=git_facts, names=names, order_checks={"WO-01": {"blocking": 1}},
+                               runs=[builder("WO-01", 1), check, builder("WO-01", 9)]))
+            self.assertEqual(a[0], "RUN chain-rebase")
+            for command in re.findall(r"`(git [^`]* rebase [^`]*)`", text(a)) * 2:  # twice: a killed session asks again
+                subprocess.run(command, shell=True, env=env, check=True, capture_output=True)
+            last = re.search(r"`git -C \S+ reset --hard (\S+)`", text(a)).group(1)
+            git("reset", "-q", "--hard", last, where=repo.parent / "T-001-int")
+            self.assertEqual(sorted(git("log", "--format=%s", "feat/x").split()),
+                             ["base", "f1", "f2", "f3", "fix1"])
+
+    def test_a_check_asked_after_the_forward_starts_before_the_order(self):
+        s = state(lane="L", orders={"WO-01": stored("WO-01", check="owed")}, judged=passed("WO-01"))
+        forwarded = built("WO-01", in_task=True, start=HEAD["WO-01"])
+        a = build(s, facts(CHAIN, git={"WO-01": forwarded}, runs=[builder("WO-01", 1)]))
+        self.assertEqual(a[0], "AGENT order-check")
+        self.assertIn(f"start={BASE}", text(a))
+        three = {**CHAIN, "WO-03": order(("WO-02", "start"))}
+        s["work_orders"] = {"WO-01": stored("WO-01", check="no"), "WO-02": stored("WO-02", check="owed")}
+        s["judgements"] = state(judged=passed("WO-01", "WO-02"))["judgements"]
+        git = {"WO-01": built("WO-01", in_task=True, start=HEAD["WO-01"]),
+               "WO-02": built("WO-02", in_task=True, start=HEAD["WO-02"])}
+        a = build(s, facts(three, git=git, runs=[builder("WO-01", 1), builder("WO-02", 3)]))
+        self.assertEqual(a[0], "AGENT order-check")
+        self.assertIn(f"start={HEAD['WO-01']}", text(a))
 
     def test_no_further_order_of_the_chain_starts_while_a_finding_is_open(self):
         s = state(lane="L", orders={"WO-01": stored("WO-01", check="owed")}, judged=passed("WO-01"),
@@ -388,6 +450,24 @@ class Build(unittest.TestCase):
         f["git"]["orders"] = {}
         self.assertIn("worktree add /wt/T-001-wo-01 -B tempo/x-wo-01 feat/x", text(build(s, f)))
 
+    def test_no_later_wave_starts_on_a_red_task_branch(self):
+        s, f = self.round("INTEGRATE", runs=[builder("WO-01", 11, end=None)])
+        s["agents"] = {"x": agent("builder-01", "report-01.md")}
+        f["orders"], f["holds"] = CHAIN, [11]
+        self.assertNotIn("builder-02", "\n".join((beside(s, f) or ("", []))[1]))  # a preflight reads, no more
+        s["agents"], f["runs"][-1] = {}, builder("WO-01", 11)
+        self.assertEqual(build(s, f)[0], "RUN build-done")  # a fix with no commit is integrated again first
+
+    def test_an_order_the_failed_integrate_did_not_merge_is_not_reset(self):
+        s, f = self.round("INTEGRATE")
+        f["holds"] = [11]
+        f["log"] = [{"stage": "INTEGRATE", "result": "FAIL", "to": "BUILD", "position": 10,
+                     "artifact": "integration.md"}]
+        f["git"]["orders"]["WO-01"] = built("WO-01", in_task=False)
+        a = build(s, f)
+        self.assertEqual(a[0], "AGENT fix")
+        self.assertNotIn("reset --hard", text(a))
+
     def test_a_reopened_task_is_unplaced(self):
         s, f = self.round("REOPEN")
         f["fix_round"]["orders"] = None
@@ -424,8 +504,42 @@ class Integrate(unittest.TestCase):
     def run_(self, status, position=8):
         return {"id": "r7", "status": status, "position": position}
 
-    def result(self, result="PASS", head=TASK):
-        return {"file": "integration.md", "result": result, "head": head, "returned": []}
+    def result(self, result="PASS", head=TASK, returned=()):
+        return {"file": "integration.md", "result": result, "head": head, "returned": list(returned)}
+
+    def merged(self, **over):
+        return self.facts(git={"WO-01": built("WO-01", in_task=True)}, **over)
+
+    def test_an_old_report_is_not_the_result_of_a_run_that_merged_nothing(self):
+        self.drifted()
+        for result in ("PASS", "FAIL"):
+            old = self.facts(integration=self.result(result, returned=["WO-01: a test"] if result == "FAIL" else ()),
+                             integrate_run=self.run_("ended"))
+            self.assertEqual(integrate(self.s, old)[0], "RUN merge", result)
+        self.judge(f"integrate:{SEVEN['WO-01']}", "agent")
+        self.assertEqual(integrate(self.s, old)[0], "AGENT integrator")
+
+    def test_an_old_report_is_not_the_result_of_a_dead_run_or_of_an_asked_integrator(self):
+        self.drifted()
+        report = self.result("FAIL")
+        dead = self.merged(integration=report, integrate_run=self.run_("dead"))
+        self.assertEqual(integrate(self.s, dead)[0], "RUN merge")
+        self.judge(f"integrate:{SEVEN['WO-01']}", "agent")
+        asked = self.merged(integration=report, integrate_run=self.run_("ended"))
+        self.assertEqual(integrate(self.s, asked)[0], "AGENT integrator")
+
+    def test_an_order_the_integrator_returned_unmerged_is_a_fail(self):
+        ran = {"label": f"integrator-{SEVEN['WO-01']}", "output": f"{DIR}/integration.md", "position": 4, "end": 5}
+        a = integrate(self.s, self.facts(integration=self.result("FAIL", returned=["WO-01: conflict in a.py"]),
+                                         integrate_run=self.run_("ended"), runs=[builder("WO-01", 1), ran]))
+        self.assertEqual(a[0], "RUN integrate-fail")
+
+    def test_base_drift_prints_the_rebase_call(self):
+        a = integrate(self.s, self.facts())
+        line = next(x for x in a[1] if "--kind REBASE" in x)
+        for words in ("tempo_run.py", "tempo_integrate.py", "--kind REBASE --onto origin/develop",
+                      f"--base {BASE}", "--order WO-01=tempo/x-wo-01"):
+            self.assertIn(words, line)
 
     def test_base_drift_comes_first(self):
         a = integrate(self.s, self.facts())
@@ -527,33 +641,33 @@ class Integrate(unittest.TestCase):
 
     def test_a_pass_of_the_overlap_head_is_logged(self):
         self.s["overlap"] = {"head": TASK[:12], "files": {}, "took": "new"}
-        a = integrate(self.s, self.facts(integration=self.result(), integrate_run=self.run_("ended")))
+        a = integrate(self.s, self.merged(integration=self.result(), integrate_run=self.run_("ended")))
         self.assertEqual(a[0], "RUN integrate-pass")
         self.assertIn(f"log {DIR} INTEGRATE integration.md PASS --to REVIEW", a[2])
 
     def test_a_pass_on_another_head_moves_the_overlap_first(self):
         self.s["overlap"] = {"head": "d" * 40, "files": {}, "took": "new"}
-        a = integrate(self.s, self.facts(integration=self.result(), integrate_run=self.run_("ended")))
+        a = integrate(self.s, self.merged(integration=self.result(), integrate_run=self.run_("ended")))
         self.assertEqual(a[0], "RUN overlap")
         self.assertIn(f"overlap {DIR} --head {TASK}", a[2])
 
     def test_a_wave_pass_goes_back_to_build(self):
         orders = {"WO-01": order(), "WO-02": order(("WO-01", "start"))}
-        a = integrate(self.s, self.facts(orders=orders, integration=self.result(), integrate_run=self.run_("ended")))
+        a = integrate(self.s, self.merged(orders=orders, integration=self.result(), integrate_run=self.run_("ended")))
         self.assertIn(f"log {DIR} INTEGRATE integration.md PASS --to BUILD", a[2])
 
     def test_a_docs_only_fix_is_read_from_its_report(self):
         with tempfile.TemporaryDirectory() as tmp:
             report_file(Path(tmp), "integration-docs-1.md", TASK)
             got = tempo_facts._integration(Path(tmp))
-        a = integrate(self.s, self.facts(integration=got, integrate_run=self.run_("ended")))
+        a = integrate(self.s, self.merged(integration=got, integrate_run=self.run_("ended")))
         self.assertEqual(a[0], "RUN integrate-pass")
         self.assertIn("INTEGRATE integration-docs-1.md PASS", a[2])
 
     def test_a_fail_stops_what_runs_then_logs(self):
         self.s["overlap"] = {"head": TASK, "files": {}, "took": "new"}
         self.s["agents"] = {"ag1": agent("reviewer-spec", "review/spec-r1.md")}
-        f = self.facts(integration=self.result("FAIL"), integrate_run=self.run_("ended"))
+        f = self.merged(integration=self.result("FAIL"), integrate_run=self.run_("ended"))
         for a in (integrate(self.s, f), beside(self.s, f)):
             self.assertEqual(a[0], "RUN integrate-fail")
             order_ = [text(a).index(x) for x in ("TaskStop ag1", "tempo_run.py", f"agent {DIR} done ag1",
@@ -690,6 +804,24 @@ class Hostile(unittest.TestCase):
                     ran += 1
                 self.assertFalse((Path(tmp) / "PWNED").exists(), a)
             self.assertGreater(ran, 20)
+
+
+class Python39(unittest.TestCase):
+    def test_no_f_string_holds_the_quote_that_encloses_it(self):
+        """Python 3.9 to 3.11 cannot read it; TEMPO runs on 3.9 and later."""
+        if not hasattr(tokenize, "FSTRING_START"):  # before 3.12 the imports above already failed on such a line
+            return
+        for name in ("tempo_flow_build.py", "tempo_facts.py", "tempo_integrate.py"):
+            open_ = []
+            with open(PLUGIN / "skills" / "orchestrator" / "scripts" / name, "rb") as f:
+                for t in tokenize.tokenize(f.readline):
+                    if t.type == tokenize.FSTRING_END:
+                        open_.pop()
+                    elif t.type in (tokenize.STRING, tokenize.FSTRING_START):
+                        quote = t.string.lstrip("rRbBuUfF")[:1]
+                        self.assertNotIn(quote, open_, f"{name}:{t.start[0]}")
+                        if t.type == tokenize.FSTRING_START:
+                            open_.append(quote)
 
 
 class Ledger(unittest.TestCase):
