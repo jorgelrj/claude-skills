@@ -290,9 +290,15 @@ def path_pattern(path):
     return re.compile(lead + sep.join(parts) + r"(?![\w.-])", re.I)
 
 
-def redact(text, paths=()):
+def redact_secrets(text):
+    """`text` with secrets taken out; paths stay (tempo_brief.py refuses a file this changes)."""
     for pat, repl in REDACTIONS:
         text = pat.sub(repl, text)
+    return text
+
+
+def redact(text, paths=()):
+    text = redact_secrets(text)
     for path, name in sorted(paths, key=lambda x: -len(str(x[0]))):
         pat = path_pattern(path)
         if pat:
