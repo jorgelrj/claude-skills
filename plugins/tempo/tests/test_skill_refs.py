@@ -109,6 +109,9 @@ test_flow_plan.Plan.jorge_at_the_gate_settles_both: 3.6.1 GATE-SPEC
 test_flow_plan.Plan.autopilot_at_the_gate_still_asks_the_explanation: 3.6.1 GATE-EXPLAIN
 test_flow_plan.OrderCheck.a_changed_explanation_is_raised_again: 3.6.1 Done
 test_flow_plan.FastLane.not_reproduced_or_a_behaviour_change_leaves_the_lane: 3.1.1 Move at repro
+test_flow_plan.Triage.a_slice_goes_to_build_by_any_of_its_three_names_and_is_never_triaged: 3.1 Slice
+test_flow_plan.Triage.a_workspace_child_is_placed_by_the_parent_plan_and_triaged_only_when_large_or_open: 3.1 Child lane
+test_flow_plan.Triage.a_child_keeps_the_lane_the_plan_gave_it: 3.1 Child size
 test_state.TicketSync.a_planned_task_syncs_before_build: 3.7 Entering BUILD
 test_flow_build.Build.a_parallel_wave_starts_in_one_step_with_one_line_per_order: 3.8.4
 test_flow_build.Build.build_done_moves_to_integrate: 3.8.5 Log BUILD
@@ -156,6 +159,23 @@ def holds(text, key):
         return False
     section = re.split(r"(?m)^#{2,4} ", text[start.end():])[0]
     return bool(re.search(rf"(?m)^{lead}{re.escape(words)}[ .:,]", section))
+
+
+def step_held(text, number, step):
+    """Whether step `step` is under rule `number`: a line with its whole number, or its parts as a nested list."""
+    start = re.search(rf"(?m)^(?:#{{2,4}} )?{re.escape(number)}[ .]", text)
+    if not start:
+        return False
+    major = number.partition(".")[0]
+    block = re.split(rf"(?m)^(?:#{{2,4}} |{major}\.\d+ )", text[start.end():])[0]
+    if re.search(rf"(?m)^ *(?:- )?{re.escape(step)}[ .]", block):
+        return True
+    for part in step.split("."):
+        found = re.search(rf"(?m)^( *)(?:- )?(?:{re.escape(step)}|{part})\.? ", block)
+        if not found:
+            return False
+        block = re.split(rf"(?m)^{found[1]}\d+\. ", block[found.end():])[0]
+    return True
 
 
 def cited(text):
@@ -278,13 +298,26 @@ class Ledger(unittest.TestCase):
                 keys = [number]
             for key in keys:
                 seen += 1
-                if key == "3.10.5.3":  # a rule of a section the skill still holds: the file says where
-                    self.assertIn("3.10", text)
-                    continue
                 with self.subTest(f"{name} {key}"):
                     head = key.partition(" ")[0]
                     self.assertTrue(holds(text, key) or head == key and re.search(rf"(?m)^#{{2,4}} {re.escape(head)} ", text))
         self.assertGreater(seen, 30)
+
+    def test_every_file_and_rule_a_step_names_in_its_text_is_there(self):
+        """Also the places a step writes without `ref` or `read`: `SKILL.md §4.2 step 1.1.3`, `split-tasks.md 9.3`."""
+        named = []
+        for module in ("tempo_flow_plan.py", "tempo_flow_build.py"):
+            lines = (ORCH / "scripts" / module).read_text(encoding="utf-8").split("# ---------- the ledger ----------")[0]
+            for name, number, step in re.findall(
+                    r"(SKILL\.md|[a-z-]+\.md)`?,? \(?§?(\d+(?:\.\d+)+)(?: steps? (\d+(?:\.\d+)*))?", lines):
+                named.append((name, number, step))
+        self.assertGreater(len(named), 5)
+        for name, number, step in named:
+            with self.subTest(f"{name} {number} {step}"):
+                path = ORCH / name if name == "SKILL.md" else REFERENCES / name
+                text = path.read_text(encoding="utf-8")
+                self.assertTrue(step_held(text, number, step) if step else holds(text, number)
+                                or re.search(rf"(?m)^#{{2,4}} {re.escape(number)} ", text))
 
     def test_each_check_and_refusal_names_its_test(self):
         rules = {**tempo_flow.tempo_flow_plan.RULES, **tempo_flow.tempo_flow_build.RULES}
