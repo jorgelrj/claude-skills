@@ -23,7 +23,7 @@ OTHERS = re.compile(r"(?:rubric|review-rules|document-standard|skill|config|qa|r
                     r"triage|campaign|fleet|HANDOFF|SPEC|AMEND|PLAN|MERGE|before|TEMPO|older than)(?: step)?s?,? *§? *$")
 NUMBER = re.compile(r"(?<![\w.#/-])(\d+(?:\.\d+)+)(?![\w%])")
 LIMIT = 153_000
-FLOOR = 881  # 20 below the citations counted after the sections left the skill
+FLOOR = 888  # 20 below the citations counted after the sections left the skill
 
 # Every rule of each section that left SKILL.md (§2, §3, 3.1 to 3.9.1, 3.13, 3.14, §9) and of the four files under
 # references/ that were trimmed with them: a numbered rule by its number, a bullet by its section and first words, a

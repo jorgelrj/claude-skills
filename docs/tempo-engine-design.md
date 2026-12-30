@@ -306,7 +306,7 @@ On a copy of one machine's store (69 tasks), by stage, after the rows of `tempo_
 | BUILD (NOT SHOWN) | 583 | 0 | 237 | 0 | 1005 |
 | INTEGRATE (NOT SHOWN) | 262 | 0 | 100 | 0 | 497 |
 
-- The 28 left in TRIAGE have one shape (`TRIAGE triage set`), and it holds a fault: for a slice of a split task that has not been moved to BUILD yet (`references/split-tasks.md` 9.3), the TRIAGE rule answers `AGENT triage`. It is open.
+- The 28 left in TRIAGE have one shape (`TRIAGE triage set`), and it holds a fault: for a slice of a split task that has not been moved to BUILD yet (`references/split-tasks.md` 9.3), the TRIAGE rule answers `AGENT triage`. It is open. The shape also holds 8 steps of runs that set the lane before the log that closed triage, which a row would explain; the shape gets no row because of the fault.
 - The replay did not check the stages marked NOT SHOWN. A log holds no git state and no document, so their rules answer `READ unplaced` or the log cannot show what they read. In BUILD and INTEGRATE the steps that agree are all `WAIT agents` beside a running agent: no rule that reads git was tried. What checks those two is `plugins/tempo/tests/test_flow_build.py`, the seeded walk of `plugins/tempo/tests/test_next.py` and the real runs of one task per lane that reached a passing integrate. EXPLORE, ROOT-CAUSE and SPEC are checked by `test_flow_plan.py` and, where the walk and the real runs pass through them, by those.
 
 ## 7 Which piece removes each section
