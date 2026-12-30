@@ -190,6 +190,25 @@ class Heavy(Base):
         self.assertEqual([pool("./scripts/test.sh"), pool("bash scripts/lint.sh"), pool("bash scripts/lint.sh", True)],
                          ["heavy", "check", "check"])
 
+    def test_review_leftovers(self):
+        pool = lambda cmd, cfg={}: tempo_run.decide_pool([cmd], False, cfg, str(self.tmp))
+        for cmd in ("npm run build -w web --watch", "npm run build -w app -- --watch", "npm run build -- -w",
+                    "npm run lint -w app --help"):
+            self.assertIsNone(pool(cmd), cmd)
+        for cmd in ("/bin/bash <<EOF\nnpm run build\nEOF", "pnpm --filter web exec vite build", "pnpm --filter web vite build",
+                    "yarn workspaces foreach -A run build", """git commit -m "$(cat <<'EOF'\nuse 6" pipe\nEOF\n)" && npm run build""",
+                    "echo $'it\\'s' && npm run build", 'echo "never closed\nnpm run build'):
+            self.assertEqual(pool(cmd), "heavy", cmd)
+        for cmd in ("pnpm -r exec tsc --noEmit", "pnpm --filter web exec tsc --noEmit", "pnpm -r exec eslint .", "npm exec -w web -- tsc"):
+            self.assertEqual(pool(cmd), "check", cmd)
+        (self.tmp / "scripts").mkdir()
+        (self.tmp / "scripts" / "test.sh").write_text("flutter test\n")
+        self.assertEqual(pool("bash scripts/test.sh", {"commands": {"test": "./scripts/test.sh"}}), "heavy")
+        (self.tmp / "big.sh").write_text('node -e "\n' + "const value = 'some text';\n" * 2000 + '"\nnpm run build\n')
+        start = time.monotonic()
+        self.assertEqual(pool("bash big.sh"), "heavy")  # one pass over a long quoted argument
+        self.assertLess(time.monotonic() - start, 5)
+
     def test_check_slots_count_memory(self):
         with mock.patch.object(tempo_run.os, "cpu_count", return_value=12):
             for mb, want in ((16384, 1), (36864, 3), (131072, 3), (4096, 1), (None, 3)):

@@ -187,7 +187,8 @@ def whole_folder(part, line):
 
 PM_OPT = (r"(?:(?:-C|--dir|--prefix|--filter|-F|--cwd|--workspace|workspace) \S+|-w \S+(?= run )|-w|--[\w-]+=\S+|-r|"
           r"--recursive|--parallel|--silent|--if-present)")
-PM = rf"(?:npm|pnpm|yarn|bun)(?: {PM_OPT})*(?: run(?: (?:{PM_OPT}|-w \S+))*)?"
+FOREACH = r"(?: workspaces foreach(?: -\S+(?: (?!run |exec )[^-\s]\S*)?)*)?"  # yarn's, with its flags
+PM = rf"(?:npm|pnpm|yarn|bun){FOREACH}(?: {PM_OPT})*(?: run(?: (?:{PM_OPT}|-w \S+))*)?"
 MANY = r"(?:turbo|nx (?:run-many|affected))(?: \S+)*?[ =,]"  # turbo run lint build, nx run-many -t lint,build
 
 
@@ -207,8 +208,23 @@ CHECKS = tools(r"tsc|vue-tsc|tsgo|eslint|knip|mypy|pyright|golangci-lint", r"bio
 IDLE = re.compile(r" (?:--version|--help|--watch(?:All)?|(?P<w>-w))(?=[ =])")  # nothing to queue for: it does no work, or never ends
 # what comes before the program that runs
 PREFIX = re.compile(r"^(?:(?:if|then|else|elif|do|while|until|!|\{|exec|command|nohup|sudo|time(?: -p)?|env(?: -u \S+| -\S+)*|corepack|npx|bunx|--yes|-y|[A-Za-z_]\w*=\S*|"
-                    r"fvm(?: exec)?|npm exec(?: --)?|--no-install|--no|(?:(?:pnpm|yarn)(?: run)?|bun run)(?= (?:turbo|nx|next|vite) )|pnpm (?:exec|dlx)|yarn (?:exec|dlx)|uv run(?: --\S+)*|poetry run|pipenv run|bundle exec|rbenv exec|"
+                    r"fvm(?: exec)?|--no-install|--no|"
+                    rf"(?:(?:pnpm|yarn)(?: {PM_OPT})*(?: run)?|bun run)(?= (?:turbo|nx|next|vite) )|"
+                    rf"(?:npm|pnpm|yarn){FOREACH}(?: (?:-w [^-\s]\S*|{PM_OPT}))* (?:exec|dlx)(?: (?:-w [^-\s]\S*|{PM_OPT}))*(?: --)?|"
+                    r"uv run(?: --\S+)*|poetry run|pipenv run|bundle exec|rbenv exec|"
                     r"timeout(?: -[ks] \S+| -\S+)* \S+|nice(?: -n \S+| -\S+)?|node(?: -\S+)*|melos exec(?: \S+)*? --) )+")
+
+
+# what matters for the quotes, by the quote that is open; group 1: the end word of a heredoc
+QUOTING = {"": re.compile(r"""\\.|(?<!<)<<(?!<)-?[ \t]*\\?["']?([\w.-]+)|(?<![^\s;&|()])#.*|["']"""),
+           '"': re.compile(r"""\\.|\$\(cat <<-?[ \t]*\\?["']?([\w.-]+)|\""""), "'": re.compile("'")}
+SHELL = re.compile(r"(?<![^\s;&|(/])(?:ba|z)?sh(?![\w.-])")
+
+
+def lex(text):
+    lexer = shlex.shlex(text, posix=True, punctuation_chars=";&|()<>")
+    lexer.whitespace_split = True
+    return list(lexer)
 
 
 def lines(text):
@@ -216,24 +232,34 @@ def lines(text):
     text = text.replace("\\\n", " ")
     if tempo_os.WINDOWS:
         text = text.replace("\\", "/")  # C:\x\tsc.cmd: posix shlex would eat the separators
-    held, rows, at = "", text.split("\n"), 0
+    # $'it\'s' as a plain quoted word: shlex does not know the form
+    text = re.sub(r"\$'((?:\\.|[^'\\\n])*)'", lambda m: "'" + re.sub(r"\\.", " ", m[1]) + "'", text)
+    held, quote, rows, at = "", "", text.split("\n"), 0
     while at < len(rows):
-        held += rows[at] + "\n"
+        row, pos, ends = rows[at], 0, []
+        held += row + "\n"
         at += 1
-        lexer = shlex.shlex(held, posix=True, punctuation_chars=";&|()<>")
-        lexer.whitespace_split = True
-        try:
-            words = list(lexer)
-        except ValueError:  # a quote still open: it ends on a later line
-            continue
-        held = ""
-        yield words
-        if {"sh", "bash", "zsh"} & set(words):  # a shell runs its heredoc: read it
-            continue
-        for i, w in enumerate(words):  # anything else takes it as data: skip to its end, when it has one
-            if w == "<<":
-                end = next((x.lstrip("-") for x in words[i + 1:i + 3] if x.lstrip("-")), None)
+        while m := QUOTING[quote].search(row, pos):  # each line once: shlex waits for the quote to close
+            pos = m.end()
+            if m.lastindex:
+                ends.append(m[1])
+            elif m[0] in ('"', "'"):
+                quote = "" if quote else m[0]
+        if not SHELL.search(row):  # a shell runs its heredoc: read it; anything else takes it as data
+            for end in ends:  # skip to its end, when it has one
                 at = next((j + 1 for j in range(at, len(rows)) if rows[j].strip() == end), at)
+        if not quote:
+            try:
+                words = lex(held)
+            except ValueError:
+                continue
+            held = ""
+            yield words
+    for row in held.split("\n"):  # a quote never closed: line by line, rather than drop what follows
+        try:
+            yield lex(row)
+        except ValueError:
+            pass
 
 
 def commands(text, folder=None, depth=0):
@@ -276,6 +302,10 @@ def commands(text, folder=None, depth=0):
                     script = args[0] if args else None
                 elif line[0].endswith(".sh"):
                     script = line[0]
+                if script and folder is None and program in ("sh", "bash", "zsh", "source", "."):
+                    # no script read: `bash x.sh` is named as ./x.sh is
+                    out.append(" ".join([re.split(r"[/\\]", script)[-1], *args[args.index(script) + 1:]]))
+                    continue
                 if script and folder is not None and depth < 3:
                     path = script.replace("\x01", " ")
                     if tempo_os.WINDOWS:
@@ -306,9 +336,9 @@ def kind_of(command):
         m = known.match(command + " ")
         if not m or m.group().endswith(":watch"):
             continue
-        idle = IDLE.search(command + " ", m.end())
-        # to a package manager -w names a workspace; to tsc and the bundlers it is watch
-        if not idle or idle["w"] and re.match(r"(?:npm|pnpm|yarn|bun) (?!.*(?:tsc|tsgo)$)", m.group()):
+        # to a package manager -w (before any `--`) names a workspace; to tsc and the bundlers it is watch
+        manager = re.match(r"(?:npm|pnpm|yarn|bun) (?!.*(?:tsc|tsgo)$)", m.group())
+        if all(i["w"] and manager and " -- " not in command[m.end():i.start() + 1] for i in IDLE.finditer(command + " ", m.end())):
             return kind
     return None
 
