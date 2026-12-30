@@ -300,6 +300,18 @@ class Released(Base):
             self.assertIn(words, out)
         self.assertIn("Show the total", self.released("show", d))
 
+    def test_the_release_reads_a_task_with_a_brief(self):
+        brief = self.tmp / "repo" / "brief.md"
+        brief.write_text("x\n", encoding="utf-8")
+        d = self.root / self.released("claim", self.root).split("TASK:")[1].split()[0]
+        r = subprocess.run([sys.executable, str(SCRIPTS / "tempo_state.py"), "init", str(d), "--task", d.name, "--title",
+                            "Show the total", "--flow", "FEATURE", "--base-branch", "develop", "--base-commit", "0000000",
+                            "--brief", str(brief)], capture_output=True, text=True, cwd=self.tmp / "repo")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.released("log", d, "TRIAGE", "task.md", "PASS", "--to", "SPEC", "--next", "Call architect")
+        self.assertIn("Show the total", self.released("show", d))
+        self.assertEqual(tempo_state.read_stored(d)["brief"], str(brief))
+
 
 if __name__ == "__main__":
     unittest.main()

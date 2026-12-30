@@ -21,6 +21,7 @@ Usage: tempo_state.py <command> <task-dir> [args]
             [--task-branch NAME] [--mode FULL|PLAN-ONLY] [--parent DIR] [--review-limit N] [--qa-limit N]
             [--review-extensions N] [--autopilot] [--ci-limit N] [--explain]
             [--pr-base B] [--below COMMIT:BRANCH:URL]... [--draft] [--from ID] [--fast [--keep-lane]]
+            [--brief PATH]
                                                  (--pr-base: this run's PR base (`--base`, orchestrator 1.0.5), shown
                                                   by `show` in §1; unset, SHIP uses the config's pr.base. --draft: the
                                                   PR opens as a draft and the task never enters CI-WAIT (1.0.6); refused on
@@ -28,6 +29,8 @@ Usage: tempo_state.py <command> <task-dir> [args]
                                                   --below: unmerged work the task builds on, shown in §1 as
                                                   `Builds on:`; the options tempo_base.py pick prints (1.0.9).
                                                   --from: the investigation task this one builds on (1.0.8).
+                                                  --brief: the brief.md, or its folder, the task was started from;
+                                                  stored absolute, shown in §1 as `Brief:`, refused like --from.
                                                   --fast: the task runs the fast lane (1.0.10), one repo, never a
                                                   child task or plan-only; --keep-lane: Jorge set lane S himself.
                                                   Flow QA (/tempo:qa) starts at stage QA and flow INV
@@ -712,6 +715,7 @@ def render(s):
          for x in s.get("below") or []]
       + (["Draft PR: yes (watched as a draft; Jorge marks it ready)"] if s.get("draft") else [])
       + ([f"From: {s['from']}"] if s.get("from") else [])
+      + ([f"Brief: {s['brief']}"] if s.get("brief") else [])
       + ([f"Pull request: {shown_pr(s)}"] if shown_pr(s) else [])
       + [pr_line(e) for e in s.get("prs", []) if e["url"] != shown_pr(s)]
       + [f"Follow-up {f['id']} [{f['status']}]{pr_after(f)}: {f['text']}" + (f" (dropped: {f['why']})" if f.get("why") else "") for f in s.get("followups", [])]
@@ -5744,6 +5748,7 @@ def _run(argv, importing):
     i.add_argument("--fast", action="store_true", help="the fast lane (orchestrator 1.0.10)")
     i.add_argument("--keep-lane", action="store_true", help="with --fast: Jorge set lane S himself, so no limit raises it")
     i.add_argument("--from", dest="from_task", help="the investigation task this one builds on (orchestrator 1.0.8)")
+    i.add_argument("--brief", help="the brief.md, or its folder, this task was started from")
     i.add_argument("--mode", default="FULL", choices=["FULL", "PLAN-ONLY"])
     i.add_argument("--task-branch"); i.add_argument("--parent")
     i.add_argument("--review-limit", type=int, default=3); i.add_argument("--qa-limit", type=int, default=3)
@@ -5904,8 +5909,15 @@ def _run(argv, importing):
                        a.parent, a.review_limit, a.qa_limit, a.review_extensions, a.autopilot, a.ci_limit)
         st["next"] = f"Run {st['stage']}"
         st["flow_rules"] = FLOW_RULES
-        if a.flow in REPORT_FLOWS and (a.parent or a.mode != "FULL" or a.explain or a.draft or a.pr_base or a.from_task):
-            sys.exit(f"tempo_state: flow {a.flow} reports only: no --parent, --mode PLAN-ONLY, --explain, --draft, --pr-base or --from")
+        if a.flow in REPORT_FLOWS and (a.parent or a.mode != "FULL" or a.explain or a.draft or a.pr_base or a.from_task or a.brief):
+            sys.exit(f"tempo_state: flow {a.flow} reports only: no --parent, --mode PLAN-ONLY, --explain, --draft, --pr-base, --from or --brief")
+        if a.brief:
+            brief = Path(a.brief).resolve()
+            if brief.is_dir():
+                brief = brief / "brief.md"
+            if not brief.is_file():
+                sys.exit(f"tempo_state: --brief {a.brief}: no such file: {brief}")
+            st["brief"] = a.brief = str(brief)
         if a.draft and (a.parent or a.flow == "WORKSPACE"):
             sys.exit(WORKSPACE_DRAFT)
         if a.keep_lane and not a.fast:

@@ -14,11 +14,16 @@ branch and fetches nothing.
                  [--auto|--no-auto] [--explain|--no-explain] [--draft] [--base B] [--needs B] [--lane S|M|L]
   tempo_brief.py check <brief folder> --command fleet|campaign --item "..." [--item "..."] [--draft] [--base B] [--lane L]
       Prints PROBLEM: lines (exit 1), else BRIEF: OK and one RUN: line, the shell command to paste.
+  tempo_brief.py read <brief.md|folder> --repo <repo> --head <commit>
+      For a run started from the brief; writes nothing. Prints BRIEF: <brief.md> OK, or BRIEF: NOT-READY | lines
+      (exit 3). Then BASE: <repo> FRESH, STALE or UNKNOWN against the commits the brief records, STALE: and
+      UNCHECKED: lines for the facts to read again, and SETTLED:, ASSUMED: and NOT-SETTLED: lines.
 Exit 2 on a usage error or a folder that cannot be used.
 """
 import argparse
 import datetime as dt
 import json
+import os
 import re
 import shlex
 import shutil
@@ -51,7 +56,7 @@ SECTIONS = (
     ("Limits", "what must not be called, changed or published, and what is allowed, or NIL"),
     ("Deliverables", "what is wanted besides the PR (docs, ticket comments, QA notes), or NIL"),
     ("Done when", "one bullet for each thing that must be true at the end"),
-    ("Conflicts", "where this brief disagrees with a standing decision, saved rule, CLAUDE.md, REVIEW.md or project doc: both sides and what the user said, or NIL"),
+    ("Conflicts", "where this brief disagrees with a standing decision, saved rule, CLAUDE.md, REVIEW.md or project doc: one bullet each, starting [USER] (the user settled it: both sides and what they said) or [OPEN], or NIL"),
 )
 HOW_TO_READ = (
     "Written from a discussion, for a session that cannot see it. [USER] is the user's decision. [ASSUMED] is the "
@@ -74,7 +79,9 @@ class Unusable(Exception):
 def git(folder, *args):
     """What git prints, or None when it fails."""
     try:
-        out = subprocess.run(["git", "-C", str(folder), *args], capture_output=True, text=True, timeout=30)
+        # surrogateescape: a file name is bytes, and one that is not UTF-8 is read all the same
+        out = subprocess.run(["git", "-C", str(folder), *args], capture_output=True, encoding="utf-8",
+                             errors="surrogateescape", timeout=30)
     except (OSError, subprocess.SubprocessError):
         return None
     return out.stdout.strip() if out.returncode == 0 else None
@@ -408,6 +415,16 @@ def brief_problems(folder):
     return out
 
 
+def entries(body, title):
+    """The text of each bullet of a heading, on one line; NIL is none."""
+    return [" ".join(x.split()) for x in bullets(body.get(title) or [])[0] if x.rstrip(".").upper() != "NIL"]
+
+
+def loose_lines(body, title):
+    """The text of each line of a heading that no bullet holds; NIL is none."""
+    return [" ".join(x.split()) for x in bullets(body.get(title) or [])[1] if x.rstrip(".").upper() != "NIL"]
+
+
 def request_problems(words, what, listed):
     out = []
     if not words.strip():
@@ -457,6 +474,11 @@ def cmd_check(a):
     brief = folder / "brief.md"
     listed = a.command in ("fleet", "campaign")
     problems = brief_problems(folder)
+    body, _ = split_brief(brief.read_text(encoding="utf-8", errors="replace"))
+    problems += [f"## Conflicts: starts neither [USER] nor [OPEN]: {x[:80]}" for x in entries(body, "Conflicts")
+                 if not x.startswith(("[USER]", "[OPEN]", TODO))]
+    problems += [f"## Conflicts: a line outside a bullet: {x[:80]}" for x in loose_lines(body, "Conflicts")
+                 if not x.startswith(TODO)]
     in_git = (root / ".git").exists()
     flags = []
     if listed:
@@ -475,6 +497,7 @@ def cmd_check(a):
         for one, other in (("auto", "no_auto"), ("explain", "no_explain")):
             if getattr(a, one) and getattr(a, other):
                 problems.append(f"--{one} and --{other.replace('_', '-')} together")
+        flags += ["--brief", str(brief)]
         flags += [f for on, f in ((a.auto, "--auto"), (a.no_auto, "--no-auto"), (a.explain, "--explain"),
                                   (a.no_explain, "--no-explain")) if on]
     # a list's workers take these from their own item
@@ -543,6 +566,189 @@ def cmd_check(a):
     return 0
 
 
+URL = re.compile(r"\bhttps?://\S+")
+
+
+def recorded(body):
+    """The `## Code` lines: (name, path, base commit) of each repo, and (folder, commit, mark of uncommitted changes
+    or None) of each `read in`."""
+    repos, read_in = [], []
+    for line in body.get("Code") or []:
+        repo = re.match(r"- repo (.+?) at (.+) \| base .+ at (NOT FOUND|\S+) \(", line)
+        seen = re.match(r"- read in (.+) on \S+ at ([^\s,]+)(, with uncommitted changes)?", line)
+        if repo:
+            repos.append(repo.groups())
+        elif seen:
+            read_in.append(seen.groups())
+    return repos, read_in
+
+
+def main_checkout(folder):
+    try:
+        return find_root(folder)[0]
+    except Unusable:  # a worktree that is gone
+        return Path(folder).resolve()
+
+
+def listed_paths(root, *args):
+    """The paths a `git ... -z` command prints, or None when it fails."""
+    out = git(root, *args)
+    return None if out is None else {p for p in out.split("\0") if p}
+
+
+def changes(root, commits, head):
+    """(paths changed between a recorded commit and `head`, files of those commits and `head`, why not known)."""
+    changed, files = set(), listed_paths(root, "ls-tree", "-r", "--name-only", "-z", head)
+    for commit in dict.fromkeys(commits):
+        if commit == "NOT FOUND":
+            return None, files, "the brief records its base as NOT FOUND"
+        # hex only: the brief's text never reaches git as an option or a revision expression
+        known = re.fullmatch(r"[0-9a-fA-F]{7,64}", commit) and git(root, "rev-parse", "--verify", "-q", f"{commit}^{{commit}}")
+        diff = listed_paths(root, "diff", "--no-renames", "--name-only", "-z", commit, head) if known else None
+        there = listed_paths(root, "ls-tree", "-r", "--name-only", "-z", commit) if known else None
+        if diff is None or there is None:
+            return None, files, f"{commit[:10]} is not in the repo"
+        changed |= diff
+        files |= there
+    return changed, files, None
+
+
+# A cited name does not count where the text continues the path: a letter or digit, a `/`, or a `.`, `-` or `_` with a
+# letter or digit on its other side, right before the name (BEFORE) or right after it (AFTER). Anything else ends it.
+BEFORE = r"(?<![^\W_])(?<!/)(?<![^\W_][._-])"
+AFTER = r"(?![^\W_]|/|[._-][^\W_])"
+
+
+def names_of(files):
+    """(name: the files it names, name: the folders it names) of every way to write a path of `files`."""
+    named, folders = {}, {}
+    for path in files:
+        parts = path.split("/")
+        for i in range(len(parts)):
+            named.setdefault("/".join(parts[i:]), set()).add(path)
+            for j in range(i + 1, len(parts)):
+                name, prefix = "/".join(parts[i:j]), "/".join(parts[:j]) + "/"
+                folders.setdefault(name + "/", set()).add(prefix)
+                if "/" in name:  # a folder counts only when written with a `/`
+                    folders.setdefault(name, set()).add(prefix)
+    return named, folders
+
+
+def plain(text, folders):
+    """A fact without its URLs and evidence/ files, each path under one of the checkouts `folders` made relative."""
+    text = URL.sub("\0", text).replace("\\", "/")
+    prefixes = sorted({f.replace("\\", "/").rstrip("/") + "/" for f in folders}, key=len, reverse=True)
+    for prefix in prefixes:
+        text = text.replace(prefix, "")
+
+    def relative(m):  # written through a link, as /var is on macOS
+        real = os.path.realpath(m.group(0)).replace("\\", "/") + ("/" if m.group(0).endswith("/") else "")
+        return next((real[len(x):] for x in prefixes if real.startswith(x)), m.group(0))
+
+    text = re.sub(BEFORE + r"/[^\s'\"`,;\0]+", relative, text)
+    text = re.sub(BEFORE + r"(?<!\.)(?:\./)+", "", text)  # a `../` stays as written
+    return re.sub(BEFORE + r"evidence/[^\s'\"`,;)]*", "\0", text)
+
+
+def cited(text, names, files, folders):
+    """The files a fact names: by full path, path suffix, file name or a folder over them. The repo's own names are
+    looked for in the text, so a path counts whatever it holds. `folders` are the checkouts a path may be under."""
+    named, over = names
+    text = plain(text, folders)
+    starts = [m.start() for m in re.finditer(BEFORE, text)]
+    ends = [m.start() for m in re.finditer(AFTER, text)]
+    found = [(i, j) for i in starts for j in ends if i < j and (text[i:j] in named or text[i:j] in over)]
+    out, prefixes, taken = set(), set(), []
+    for i, j in sorted(found, key=lambda x: (x[0] - x[1], x[0])):  # the longest first
+        name = text[i:j]
+        if any(i < y and x < j for x, y in taken):
+            continue
+        # a lower case word that happens to be a file's name is no citation
+        if "/" not in name and "." not in name and name == name.lower() and not (
+                text[:i].endswith("`") and re.match(r"(?::\d+)*(?:#[^`\s]*)?`", text[j:])):
+            continue
+        taken.append((i, j))
+        out |= named.get(name, set())
+        prefixes |= over.get(name, set())
+    return out | {p for p in files if p.startswith(tuple(prefixes))}
+
+
+def shown(value):
+    """`value` on one line: a character that is not printable is written as an escape, so that no file name or text
+    can pass for a line of the output."""
+    return "".join(c if c.isprintable() else ascii(c)[1:-1] for c in str(value))
+
+
+def say(line):
+    print(shown(line))
+
+
+def not_ready(problems):
+    for p in problems:
+        say(f"BRIEF: NOT-READY | {p}")
+    return 3
+
+
+def cmd_read(a):
+    try:
+        folder = brief_folder(a.folder)
+    except Unusable as e:
+        return not_ready([str(e)])
+    problems = brief_problems(folder)
+    if problems:
+        return not_ready(problems)
+    root, in_git, _ = find_root(a.repo)
+    if not in_git:
+        raise Unusable(f"--repo {a.repo}: not a git repository")
+    head = git(root, "rev-parse", "--verify", "-q", "--end-of-options", f"{a.head}^{{commit}}")
+    if not head:
+        raise Unusable(f"--head {a.head}: not a commit of {root}")
+    body, _ = split_brief((folder / "brief.md").read_text(encoding="utf-8", errors="replace"))
+    facts = entries(body, "Facts")
+    repos, read_in = recorded(body)
+    mine = repos if len(repos) == 1 else [r for r in repos if Path(r[1]).resolve() == root]
+    name, changed, files, why = root.name, None, set(), "no `## Code` line is for this repo"
+    if mine:
+        name, path, base = mine[0]
+        if len(repos) > 1:
+            read_in = [r for r in read_in if main_checkout(r[0]) == root]
+        changed, files, why = changes(root, [base, *[c for _, c, _ in read_in]], head)
+        if not why and any(dirty for _, _, dirty in read_in):
+            why = "the facts were read with uncommitted changes"
+
+    say(f"BRIEF: {folder / 'brief.md'} OK")
+    if why:
+        say(f"BASE: {name} UNKNOWN {why}")
+        for k in range(1, len(facts) + 1):
+            say(f"UNCHECKED: fact {k} | the base is not known")
+    elif not changed:
+        say(f"BASE: {name} FRESH {head[:10]}")
+    else:
+        say(f"BASE: {name} STALE {base[:10]}..{head[:10]}")
+        folders = [str(root), path, *[f for f, _, _ in read_in]]
+        names = names_of(files)
+        unchecked = []
+        for k, fact in enumerate(facts, 1):
+            named = cited(fact, names, files, folders)
+            for p in sorted(named & changed):
+                say(f"STALE: fact {k} | {p}")
+            if not named:
+                unchecked.append(k)
+        for k in unchecked:
+            say(f"UNCHECKED: fact {k} | cites no file of the repo")
+    for title in ("Decisions", "Conflicts"):
+        for item in entries(body, title):
+            if item.startswith("[USER]"):
+                say(f"SETTLED: {item}")
+            elif title == "Conflicts":
+                say(f"NOT-SETTLED: {item}")
+            else:
+                say(f"ASSUMED: {item}")
+    for line in loose_lines(body, "Conflicts"):
+        say(f"NOT-SETTLED: {line}")
+    return 0
+
+
 def main(argv=None):
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = p.add_subparsers(dest="cmd", required=True)
@@ -566,9 +772,13 @@ def main(argv=None):
     c.add_argument("--base")
     c.add_argument("--needs")
     c.add_argument("--lane", choices=("S", "M", "L"))
+    r = sub.add_parser("read")
+    r.add_argument("folder")
+    r.add_argument("--repo", required=True)
+    r.add_argument("--head", required=True)
     a = p.parse_args(argv)
     try:
-        return {"open": cmd_open, "add": cmd_add, "check": cmd_check}[a.cmd](a)
+        return {"open": cmd_open, "add": cmd_add, "check": cmd_check, "read": cmd_read}[a.cmd](a)
     except (Unusable, OSError) as e:
         print(f"BRIEF: UNUSABLE | {e}")
         return 2

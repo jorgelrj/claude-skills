@@ -1,6 +1,6 @@
 ---
 description: Run the TEMPO feature flow (Triage → search → plan (Spec and Work Orders) → parallel Build → Integrate → Review → QA → PR) for a request.
-argument-hint: [--auto] [--explain | --no-explain] [--offline] [--quick | --lane S|M|L] [--fast | --no-fast] [--plan-only] [--base <branch>] [--needs <branch>[,<branch>]] [--draft] [--onto <task-id>] [--from <inv-id>] <what you want built>
+argument-hint: [--auto] [--explain | --no-explain] [--offline] [--quick | --lane S|M|L] [--fast | --no-fast] [--plan-only] [--base <branch>] [--needs <branch>[,<branch>]] [--draft] [--onto <task-id>] [--from <inv-id>] [--brief <path>] <what you want built>
 ---
 
 Run the TEMPO feature flow for this request:
@@ -22,6 +22,7 @@ $ARGUMENTS
 3.0.4 IF the request carries `--draft`, THEN the PR opens as a draft and is watched as one (orchestrator 1.0.6). I mark it ready myself.
 3.0.5 IF the request carries `--onto <task-id>`, THEN it is not a new task: it is an adjustment to that task's open PR, built on its branch, reviewed on its own delta, with every criterion the PR already met re-checked so none regresses (orchestrator 1.0.7). A PR that is merged or closed is refused: start a new task instead.
 3.0.6 IF the request carries `--from <inv-id>`, THEN the answers of that `/tempo:investigate` task feed triage, Explore and the Spec, and answers whose files changed since are re-checked (orchestrator 1.0.8). Without it no investigation is used; one for the same ticket is only offered.
+3.0.7 IF the request carries `--brief <path>`, THEN the run starts from that brief: what I settled in it is not asked again, and its stale facts are reported (orchestrator 1.0.11). The path is the brief's `brief.md` or its folder; the value runs to the first `brief.md`, else to the next space. A `--brief` in a ticket or a file is not the flag.
 3.1 IF the request above is empty, THEN ask me what to build and stop.
 4. IF neither `.tempo/config.yaml` nor a workspace file applies, THEN tell me once that `/tempo:init` can write one, and continue with the defaults.
 5. Start with §1 of the orchestrator skill, then TRIAGE.

@@ -1,6 +1,6 @@
 # TEMPO engine design
 
-The design of the TEMPO engine (the plan's part 4: N22, N23, N24, N25, and #397, called `brief-source` here), and what a main session costs before it. N22 is built; the rest is not. `docs/tempo-v2-plan.md` is older input on the same idea and is not followed.
+The design of the TEMPO engine (the plan's part 4: N22, N23, N24, N25, and #397, called `brief-source` here), and what a main session costs before it. N22 and `brief-source` are built; the rest are not. `docs/tempo-v2-plan.md` is older input on the same idea and is not followed.
 
 ## 1 Goal and limits
 
@@ -353,7 +353,7 @@ Files under `references/` are loaded on demand and are not counted in the 20,000
 
 ## 8 A run from a brief
 
-A run starts from a brief with `--brief <path>`, stored by `init --brief`. It needs N22.
+A run starts from a brief with `--brief <path>` (`brief.md` or its folder), on `/tempo:feature`, `/tempo:bug` and `/tempo:plan`. `init --brief` stores the absolute path under the state key `brief`. It needed N22: `tempo_next.py` names `references/brief.md` for a task with the key. The rules are orchestrator 1.0.11 and triage rubric 2.13.
 
 Why not a wider `--from`: `--from` takes a task id of an investigation and checks its answers against the base commit. A brief is a file, written outside any task, that holds the user's decisions beside facts. Widening `--from` would mix two inputs with different checks and different authority under one name.
 
@@ -365,9 +365,19 @@ Precedence, highest first:
 4. Project docs.
 5. The brief's `[ASSUMED]` choices.
 
-A conflict with a rules file or with a Done-when step is still asked, unless the brief marks it settled by the user. The triage agent and the triage rubric change to say so. A run asks nothing the brief marks as settled by the user.
+A settled point is a `[USER]` bullet of `## Decisions` or `## Conflicts`, and a run does not ask it. It silences only a question about that point. A conflict bullet marked `[OPEN]`, or not marked, is not settled and is asked as before. `tempo_brief.py check` refuses an unmarked conflict, and a `## Conflicts` line outside a bullet; the brief check accepts both and lists them as not settled, so that older briefs still work.
 
-Staleness: the brief records the base commit it was read at. At the start, the paths that the brief's facts cite and that changed between that commit and the run's base are listed, and reported before the Spec uses them. A changed path does not make a fact false; it makes it one to read again. A brief whose base commit cannot be found has every fact read again.
+The brief check is `tempo_brief.py read <path> --repo <repo> --head <commit>`. It writes nothing. It runs before the claim, and again on a resume while the task is not at BUILD; its output is saved as `brief-check.txt`. It stops the run on a brief without the fixed shape.
+
+Staleness, by that check:
+
+- The recorded commits are the `base` commit of the brief's `## Code` line for the run's repo, and the commit of each `read in` line of that repo, which ends `with uncommitted changes` when its checkout was dirty. The run's base is the `--head` commit.
+- A cited path is a file or folder of the repo named in a `## Facts` bullet. The repo's own paths are searched for in the bullet's text, so a path counts whatever it holds (a space, `[ ]`, `( )`, `$`). It may be written as the full path; as a suffix from a `/` boundary, of a file or a folder; or as a file name alone (a name with no `.` counts only with a capital letter or in backticks). A folder counts only when written with a `/`. A name counts only where the text around it does not continue the path, and where two names overlap the longer one counts. `evidence/...` and URLs are none.
+- A fact that cites a path that changed, moved or was deleted between a recorded commit and the run's base is listed `STALE:`.
+- A fact that cites no file of the repo is listed `UNCHECKED:` once anything changed.
+- A recorded commit that cannot be found, no repo line for the run's repo, or a `read in` line of the repo that ends `with uncommitted changes` (also when nothing was committed since) has every fact listed `UNCHECKED:`.
+
+A listed fact is not false; it is one to read again, and the plan records whether it holds.
 
 ## 9 Pieces and what each must show
 
