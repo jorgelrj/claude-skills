@@ -660,6 +660,68 @@ def each_step():
     ]
 
 
+BRIEF = "/b r/brief.md"
+
+
+class Brief(unittest.TestCase):
+    """A run from a brief (state `brief`) passes brief.md and brief-check.txt to the agents of rule 1.0.11.3."""
+
+    def calls(self, role):
+        """(state, facts, the --input values) of each printed prompt call of `role`, in a run from a brief."""
+        out = []
+        for state, f in each_step():
+            state = {**state, "brief": BRIEF}
+            for line in ask(state, f)[1]:
+                words = shlex.split(line) if " make " in line and "tempo_prompt.py" in line else []
+                if words and words[words.index("--role") + 1] == role:
+                    out.append((state, f, [words[i + 1] for i, x in enumerate(words) if x == "--input"]))
+        self.assertTrue(out, role)
+        return out
+
+    def passed(self, role):
+        for state, f, inputs in self.calls(role):
+            with self.subTest(state["stage"]):
+                self.assertIn(BRIEF, inputs)
+                self.assertIn(f"{f['dir']}/brief-check.txt", inputs)
+
+    def test_triage_is_given_the_brief(self):
+        self.passed("triage")
+
+    def test_each_scout_is_given_the_brief(self):
+        self.passed("scout")
+
+    def test_the_investigator_is_given_the_brief(self):
+        self.passed("investigator")
+
+    def test_the_reproducer_is_given_the_brief(self):
+        self.passed("reproducer")
+
+    def test_the_architect_is_given_the_brief(self):
+        self.passed("architect")
+
+    def test_the_precheck_reviewer_is_not(self):
+        for _, _, inputs in self.calls("reviewer"):
+            self.assertNotIn(BRIEF, inputs)
+
+    def test_a_run_with_no_brief_names_none(self):
+        for state, f in each_step():
+            self.assertNotIn("brief", body(ask(state, f)), state["stage"])
+
+    def test_the_fast_lane_follows_the_rubric_and_tells_the_stale_facts(self):
+        state = fast("TRIAGE", brief=BRIEF)
+        self.says(state, facts(), "JUDGE fit", "triage-rubric 2.13", "brief.md 1.0.11.4", BRIEF)
+        state = fast("HANDOFF", brief=BRIEF)
+        self.says(state, facts("task.md"), "RUN write-order", "triage-rubric 2.13", "`STALE:`", "`UNCHECKED:`",
+                  "`BASE: <repo> UNKNOWN`", "before the first Work Order", "`Assumptions:`", "brief.md 1.0.11.5",
+                  f"{DIR}/brief-check.txt")
+
+    def says(self, state, f, action, *words):
+        answer = ask(state, f)
+        self.assertEqual(answer[0], action, answer)
+        for word in words:
+            self.assertIn(word, body(answer))
+
+
 class Unknown(unittest.TestCase):
     def test_every_need_of_every_stage_is_unplaced(self):
         for state, f in each_step():
@@ -696,7 +758,7 @@ class Hostile(unittest.TestCase):
     def test_every_step_stays_on_one_line_and_quotes_stored_text(self):
         folder = f"/re po/{chr(39)}$(id)/.tempo/T-001"
         for state, f in each_step():
-            state = {**state, "title": self.BAD, "next": self.BAD}
+            state = {**state, "title": self.BAD, "next": self.BAD, "brief": self.BAD}
             if state.get("parent"):
                 state["parent"] = self.BAD
             path = self.BAD.replace("\n", " ")  # a path fact: next_action flattens what holds one

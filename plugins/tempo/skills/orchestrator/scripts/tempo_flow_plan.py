@@ -16,6 +16,8 @@ from tempo_say import in_task, one, rules, script, state_cmd, to_lane_m, unplace
 
 q = shlex.quote
 
+BRIEFED = ("triage", "scout", "investigator", "reproducer", "architect")  # given the brief (orchestrator 1.0.11.3)
+
 
 class Unknown(Exception):
     """A fact that a step needs is unknown; args name it."""
@@ -71,6 +73,8 @@ def make(facts, role, label, output, mode=None, inputs=(), fields=(), again=Fals
     words += ["--label", label, "--output", q(output)]
     for path in inputs:
         words += ["--input", q(path if path.startswith("/") else f"{facts['dir']}/{path}")]
+    if role in BRIEFED and facts.get("brief"):  # the state's brief.md is an absolute path, as this machine writes it
+        words += ["--input", q(one(facts["brief"])), "--input", q(f"{facts['dir']}/brief-check.txt")]
     for name, value in fields:
         words += ["--field", q(f"{name}={one(value)}")]
     return " ".join(words + (["--again"] if again else []))
@@ -142,6 +146,12 @@ def ticket_sync(state, facts):
     return "RUN ticket-sync", do, then, "the ticket's start sync is due and not recorded"
 
 
+def _by_the_brief(state, facts, document):
+    """What the session does itself when it writes `document` in a run from a brief."""
+    return (f"a run from a brief ({one(state['brief'])}): write the {document} by triage-rubric 2.13, so what a "
+            f"`SETTLED:` line of {facts['dir']}/brief-check.txt holds is not asked ({ref(facts, 'brief.md', '1.0.11.4')})")
+
+
 def fit(state, facts):
     """The fast lane: the session writes the Task Card itself and judges whether the request fits."""
     if not state.get("fast"):
@@ -151,9 +161,11 @@ def fit(state, facts):
           f"({ref(facts, 'fast-lane.md', '3.1.1 step 1')}); call no agent for it",
           check(facts, "task.md"),
           f"judge the fit by the conditions of {ref(facts, 'fast-lane.md', '3.1.1 step 1')}"]
+    if state.get("brief"):
+        do.insert(0, _by_the_brief(state, facts, "Task Card"))
     if state.get("flow") == "FEATURE":
         repo = known(fact(facts, "names"), "repo", "names.repo")
-        do.insert(1, f"{script(facts, 'tempo_search.py')} {q(facts['dir'])} --repo {q(repo)} --ref "
+        do.insert(len(do) - 2, f"{script(facts, 'tempo_search.py')} {q(facts['dir'])} --repo {q(repo)} --ref "
                      f"{q(known(state, 'base_commit'))}")
     then = (f"fits: {cmd(facts, 'set', '--lane S')}, then {log(facts, 'TRIAGE', 'task.md', to)}. Does not fit, or in "
             f"doubt: {cmd(facts, 'set', '--fast off')}")
@@ -880,6 +892,12 @@ def write_order(state, facts):
     move = log(facts, "HANDOFF", "wo-01.md", "BUILD")
     do = [f"write {facts['dir']}/wo-01.md from its template, `Lane: S`, its criteria from {source} "
           f"({ref(facts, 'fast-lane.md', '3.1.1 step 2')})", check(facts, "wo-01.md"), move]
+    if state.get("brief"):
+        stale = ("before the first Work Order, tell Jorge the number of `STALE:` lines and of `UNCHECKED:` lines of "
+                 f"each repo in {facts['dir']}/brief-check.txt, with any `BASE: <repo> UNKNOWN` line; on the order's §2 "
+                 "`Assumptions:` line record what each such fact you rely on says at the base, holds or changed "
+                 f"({ref(facts, 'brief.md', '1.0.11.5')})")
+        do = [stale, _by_the_brief(state, facts, "Work Order"), *do]
     return "RUN write-order", do, move, "the fast lane has no Work Order yet"
 
 
@@ -912,6 +930,7 @@ def _stage(stage, *steps, fast=None):
         flow = state.get("flow")
         if flow in ("WORKSPACE", "INV", "QA"):
             return _not_moved(state, facts, flow)
+        facts = {**facts, "brief": state.get("brief")}  # for make()
         try:
             for name in NEEDS[stage]:
                 fact(facts, name)
