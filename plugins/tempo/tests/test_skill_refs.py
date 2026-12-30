@@ -121,6 +121,7 @@ test_flow_build.Integrate.a_judgement_of_an_earlier_round_on_the_same_head_is_vo
 test_flow_build.Chain.each_condition_alone_stops_it: 3.8.8.1 Chain only
 test_flow_build.Removed.unmerged_commits_keep_their_branch: 3.8.9 Keep branch
 test_flow_build.PlanChecks.an_amend_is_checked_before_the_builder_starts: 3.7 Build checks
+test_flow_build.OpenPlan.no_builder_step_while_the_plan_is_open: 3.7 Open plan
 test_flow_build.Wave.the_low_notes_of_the_precheck_reach_each_builder: 3.6 LOW notes
 test_state.TicketSync.a_planned_task_syncs_before_build: 3.7 Entering BUILD
 test_flow_build.Build.a_parallel_wave_starts_in_one_step_with_one_line_per_order: 3.8.4
@@ -359,6 +360,31 @@ class Ledger(unittest.TestCase):
                       "- Call `triage` with", "- Repro guard.", "4. Build: call `builder`", "Merge only. The `<int>` call",
                       "Read `references/plan-only.md`", "Read `references/split-tasks.md`", "Read `references/explain.md`: it"):
             self.assertNotIn(words, text)
+
+
+class Texts(unittest.TestCase):
+    """Two rules that the engine's steps and the session must read the same way."""
+
+    def rule(self, name, start):
+        return next(x for x in (REFERENCES / name).read_text(encoding="utf-8").splitlines() if x.startswith(start))
+
+    def test_a_gone_worktree_keeps_its_branch_only_when_no_integrate_took_the_order_in(self):
+        text = self.rule("build.md", "3.8.9 Int tree")
+        gone = text.split("IF it is there")[0]
+        self.assertRegex(gone, r"without `-B`[^.]*only when[^.]*no passed integrate took the order in since its last build")
+        self.assertIn("After SHIP, a fold, a rebase or an update", gone)
+
+    def test_a_change_at_the_spec_gate_raises_no_new_stop(self):
+        text = self.rule("explain.md", "- Answer.")
+        explain, _, spec = text.partition("A change at GATE-SPEC:")
+        self.assertIn("A change at GATE-EXPLAIN:", explain)
+        self.assertIn("raise that gate again", explain)
+        self.assertIn("raise no new stop", spec)
+        self.assertNotIn("raise the gate again", text)
+
+    def test_an_amend_lets_the_builder_go_on_only_after_the_plan_checks(self):
+        for start in ("3.8.6.1 Acting", "3.8.7 Amending"):
+            self.assertIn("`<next>` no longer asks for the plan checks", self.rule("build.md", start), start)
 
 
 class Start(unittest.TestCase):
