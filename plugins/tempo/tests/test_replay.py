@@ -44,7 +44,8 @@ def answer(action, do=(), then="NIL"):
 
 class Classes(unittest.TestCase):
     def one(self, events, decide):
-        return tempo_replay.replay([{"folder": "T", "events": events}], decide)
+        with mock.patch.object(tempo_replay, "EXPLAINED", {}):  # the classes, whatever the table explains today
+            return tempo_replay.replay([{"folder": "T", "events": events}], decide)
 
     def test_agrees(self):
         cases = [
@@ -87,7 +88,7 @@ class Classes(unittest.TestCase):
     def test_a_row_of_the_table_covers_a_mismatch(self):
         table = {("TRIAGE", "ticket-sync", "agent"): ("OLD-FLOW", "1.9.1", "the rule came later")}
         with mock.patch.object(tempo_replay, "EXPLAINED", table):
-            got = self.one([init(), start()], answer("RUN ticket-sync"))
+            got = tempo_replay.replay([{"folder": "T", "events": [init(), start()]}], answer("RUN ticket-sync"))
         self.assertEqual(got, Counter({("TRIAGE", "NOT-COMPARABLE"): 1}))
 
     def test_a_stage_it_does_not_hold_and_a_step_that_waits_are_skipped(self):
@@ -131,13 +132,15 @@ class Classes(unittest.TestCase):
         self.assertIsNone(seen[0][2])
         self.assertEqual(seen[0][5:7], (False, []))
 
-    def test_the_default_decide_holds_no_stage_today(self):
-        self.assertEqual(self.one([init(), start()], tempo_replay.decide), Counter())
+    def test_the_default_decide_asks_the_engine(self):
+        self.assertEqual(self.one([init(), start()], tempo_replay.decide), Counter({("TRIAGE", "AGREES"): 1}))
         busy = [init(), start(), ev("agent", action="done", id="a1")]
-        self.assertEqual(self.one(busy, tempo_replay.decide), Counter())
+        self.assertEqual(self.one(busy, tempo_replay.decide), Counter({("TRIAGE", "AGREES"): 2}))
 
 
 class Base(unittest.TestCase):
+    second = [init(), ev("set", next="y")]  # the engine would start triage here: one regression
+
     def setUp(self):
         self.tmp = Path(tempfile.mkdtemp()).resolve()
         self.addCleanup(shutil.rmtree, self.tmp, True)
@@ -148,7 +151,7 @@ class Base(unittest.TestCase):
         self.seed()
 
     def seed(self):
-        for tid, events in (("T-001", [init(), start()]), ("T-002", [init(), ev("set", next="y")])):
+        for tid, events in (("T-001", [init(), start()]), ("T-002", self.second)):
             state = tempo_state.new_state(tid, "FEATURE", "secret title", "main", "abc")
             state_seed.seed_task(self.tmp / "secret-repo" / ".tempo", tid, state, events=events)
 
@@ -163,7 +166,9 @@ class Base(unittest.TestCase):
             return list(con.iterdump())
 
 
-class Output(Base):
+class Clean(Base):
+    second = [init(), start()]
+
     def test_totals_and_the_exit_code(self):
         r = self.run_replay("--store", self.store)
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
@@ -171,6 +176,8 @@ class Output(Base):
         for word in ("T-001", "T-002", "secret"):
             self.assertNotIn(word, r.stdout + r.stderr)
 
+
+class Output(Base):
     def test_a_regression_is_exit_1_with_its_shape_only(self):
         with mock.patch.object(tempo_replay, "decide", answer("AGENT triage")), \
                 mock.patch.dict(os.environ, {"TEMPO_MACHINE_FILE": str(self.tmp / "machine.json")}), \
@@ -208,6 +215,8 @@ class Output(Base):
 
 
 class Safe(Base):
+    second = [init(), start()]
+
     def test_no_row_of_the_store_changes(self):
         before = self.rows()
         self.assertEqual(self.run_replay("--store", self.store).returncode, 0)
