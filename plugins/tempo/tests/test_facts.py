@@ -25,7 +25,7 @@ import tempo_say  # noqa: E402
 import tempo_state  # noqa: E402
 
 KEYS = {"files", "card", "repro", "spec", "split", "orders", "reports", "precheck", "order_checks", "decided", "runs",
-        "log", "holds", "fix_round", "limits", "git", "integration", "integrate_run", "sync_due", "names"}
+        "log", "holds", "fix_round", "limits", "git", "integration", "integrate_run", "sync_due", "names", "judged"}
 
 CARD = """# Task Card: T-001
 Lane: M · Issued by: orchestrator
@@ -194,6 +194,7 @@ class Files(Base):
             self.assertEqual(got[key], {}, key)
         for key in ("split", "runs", "log", "holds"):
             self.assertEqual(got[key], [], key)
+        self.assertEqual(got["judged"], {})
         self.assertEqual(got["files"], frozenset({".task"}))
 
     def test_a_folder_that_is_not_there_holds_no_file(self):
@@ -320,6 +321,7 @@ class FixRound(Base):
         os.utime(old, (1000, 1000))
         self.write(d, "integration-docs-1.md", integration("FAIL", "", "- WO-01: a test fails"))
         got = self.gather(d)
+        self.assertIsInstance(got["integration"].pop("at"), float)
         self.assertEqual(got["integration"], {"file": "integration-docs-1.md", "result": "FAIL", "head": "",
                                               "returned": ["WO-01: a test fails"]})
         self.assertEqual(got["fix_round"], {"source": "INTEGRATE", "file": "integration-docs-1.md", "position": 2,
@@ -328,7 +330,9 @@ class FixRound(Base):
     def test_an_integration_names_the_head_its_runs_were_on(self):
         d = self.task(stage="INTEGRATE")
         self.write(d, "integration.md", integration("PASS", "b" * 40))
-        self.assertEqual(self.gather(d)["integration"], {"file": "integration.md", "result": "PASS",
+        got = self.gather(d)["integration"]
+        self.assertIsInstance(got.pop("at"), float)
+        self.assertEqual(got, {"file": "integration.md", "result": "PASS",
                                                          "head": "b" * 40, "returned": []})
 
     def test_the_head_line_names_the_head_of_a_report_with_no_run(self):
@@ -496,7 +500,33 @@ class IntegrateRun(Base):
                 d = self.task(stage="INTEGRATE", tid=f"T-{n}", events=[
                     self.run_of(f"old{n}", result=True), self.run_of(f"r{n}", **how),
                     self.run_of(f"other{n}", label="x")])
-                self.assertEqual(self.gather(d)["integrate_run"], {"id": f"r{n}", "status": status, "position": 1})
+                self.assertEqual(self.gather(d)["integrate_run"],
+                                 {"id": f"r{n}", "status": status, "position": 1, "started": None})
+
+
+class Times(Base):
+    def test_a_code_judged_twice_keeps_its_newest_position(self):
+        d = self.task(events=[{"ev": "judge", "code": "scope:WO-01@abc1234", "choice": "fix"},
+                              {"ev": "judge", "code": "integrate:abc1234", "choice": "agent"},
+                              {"ev": "judge", "code": "scope:WO-01@abc1234", "choice": "pass"}])
+        self.assertEqual(self.gather(d)["judged"], {"scope:WO-01@abc1234": 2, "integrate:abc1234": 1})
+
+    def test_a_report_says_when_it_was_written(self):
+        d = self.task(stage="INTEGRATE")
+        report = self.write(d, "integration.md", "## 1 Branch\n\n## 5 Result\nPASS\n")
+        os.utime(report, (1000, 1000))
+        self.assertEqual(self.gather(d)["integration"]["at"], 1000.0)
+        report.write_text("## 1 Branch\n\n## 5 Result\nFAIL\n", encoding="utf-8")
+        self.assertGreater(self.gather(d)["integration"]["at"], 1000.0)
+
+    def test_a_run_says_when_it_started_and_no_more_once_its_folder_is_gone(self):
+        run = self.tmp / "r1"
+        run.mkdir()
+        (run / "opts.json").write_text(json.dumps({"pid": os.getpid(), "started": 1234.5}))
+        d = self.task(stage="INTEGRATE", events=[{"ev": "run", "id": "r1", "dir": str(run), "label": "integrate"}])
+        self.assertEqual(self.gather(d)["integrate_run"]["started"], 1234.5)
+        shutil.rmtree(run)
+        self.assertIsNone(self.gather(d)["integrate_run"]["started"])
 
 
 class Say(unittest.TestCase):

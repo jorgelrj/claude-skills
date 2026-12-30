@@ -14,6 +14,7 @@ orders         {WO-nn, or S-n/WO-nn in a slice: {depends: [(key, "start" or "ord
 reports        {key: {result, deviations: [(kind, text)]}}
 precheck       {blocking}; order_checks: {key: {blocking}}: HIGH and MEDIUM candidates
 decided        {stop kind: {position, by: "jorge" or "autopilot"}}, the newest answer or accept of each
+judged         {judgement code: position of its newest `judge` event}
 runs           [{label, output, position, end}] of the agents, end None while one runs
 log            [{stage, artifact, result, to, position}]; holds: the positions of `bump review --hold`
 fix_round      {source, file, position, orders: {WO-nn: {small, what: [line]}} or None} while BUILD was entered from a
@@ -21,9 +22,10 @@ fix_round      {source, file, position, orders: {WO-nn: {small, what: [line]}} o
 limits         {max_parallel_builders, order_check}
 git            {task_head ("" without the branch, None without a name),
                 orders: {WO-nn: {head, start, in_task, outside, keep_out, local_ids}}}
-integration    {file, result, head, returned}: the newest of integration.md and integration-docs-<n>.md; head from its
-               `- Head:` line, else from its runs, "" with neither or with a run of another commit
-integrate_run  {id, status: "running", "ended" or "dead", position}: the newest run labelled integrate
+integration    {file, result, head, returned, at}: the newest of integration.md and integration-docs-<n>.md; head from
+               its `- Head:` line, else from its runs, "" with neither or with a run of another commit; at: the file time
+integrate_run  {id, status: "running", "ended" or "dead", position, started}: the newest run labelled integrate;
+               started: when its opts.json says it did (epoch seconds, as `at`), None once that is gone
 sync_due       whether a move to BUILD would be refused now for the ticket's start sync
 names          {repo, base_branch, task_branch, worktree_root, cfg}
 """
@@ -234,7 +236,7 @@ def _integration(d):
     named = line.group(1) if line else trees[0] if trees else ""  # a report from an older TEMPO has no line
     head = named if all(named.startswith(t) for t in trees) else ""  # runs of two heads prove neither
     returned = [x for x in _bullets(_section(text, 6) or "") if not _nil(x)]
-    return {"file": path.name, "result": result, "head": head, "returned": returned}
+    return {"file": path.name, "result": result, "head": head, "returned": returned, "at": path.stat().st_mtime}
 
 
 # ---------- events ----------
@@ -273,6 +275,10 @@ def runs_of(events):
         for aid in [*running] if e.get("ev") == "drop" else e.get("closed") or []:
             end(aid, i)
     return runs
+
+
+def judged_of(events):
+    return {e.get("code"): i for i, e in enumerate(events) if e.get("ev") == "judge"}
 
 
 def decided_of(events, kind_of):
@@ -438,7 +444,10 @@ def _integrate_run(events):
             return "running"
         return "ended" if (run / "result.txt").exists() else "dead"
 
-    return {"id": e.get("id"), "status": status(), "position": i}
+    now = status()
+    opts = _text(run / "opts.json")
+    return {"id": e.get("id"), "status": now, "position": i,
+            "started": None if opts is None else json.loads(opts).get("started")}
 
 
 # ---------- config and git ----------
@@ -562,6 +571,7 @@ def gather(state, d):
         "precheck": guard(lambda: _precheck(d)),
         "order_checks": guard(lambda: _order_checks(d)),
         "decided": of_events(lambda ev: decided_of(ev, _kind_of(d))),
+        "judged": of_events(judged_of),
         "runs": of_events(runs_of),
         "log": of_events(log_of),
         "holds": of_events(holds_of),
