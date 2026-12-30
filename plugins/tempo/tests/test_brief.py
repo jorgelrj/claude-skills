@@ -79,7 +79,7 @@ class Brief(unittest.TestCase):
         self.git(self.repo, "worktree", "add", "-q", "-b", "side", str(tree))
         folder, out = self.open(repo=tree)
         self.assertEqual(folder.parent, self.repo / ".tempo" / "briefs")
-        self.assertIn(f"read in {tree}: side at", (folder / "brief.md").read_text(encoding="utf-8"))
+        self.assertIn(f"read in {tree} on side at", (folder / "brief.md").read_text(encoding="utf-8"))
 
     def test_a_folder_that_is_no_repo_is_refused(self):
         got = self.run_brief("open", "--name", "x", "--repo", self.tmp)
@@ -154,6 +154,7 @@ class Brief(unittest.TestCase):
     def test_a_ticket_and_flags_lead_the_line(self):
         folder, _ = self.open()
         self.fill(folder)
+        self.git(self.repo, "branch", "release/2")
         got = self.check(folder, "--command", "feature", "--summary", "Add CSV export", "--ticket", "AB-12",
                          "--auto", "--base", "release/2")
         self.assertIn("/tempo:feature --auto --base release/2 AB-12 Add CSV export.", got.stdout, got.stdout)
@@ -178,10 +179,91 @@ class Brief(unittest.TestCase):
             "version: 1\nworkspace: {name: w}\nrepos:\n  api: {path: api}\n  web: {path: web, depends_on: [api]}\n", encoding="utf-8")
         folder, out = self.open(repo=root)
         self.assertEqual(folder.parent, root / ".tempo" / "briefs")
-        self.assertIn(f"REPO: api: {api}", out)
-        self.assertIn(f"REPO: web: {web}", out)
+        self.assertIn(f"REPO: repo api at {api}", out)
+        self.assertIn(f"REPO: repo web at {web}", out)
         _, out = self.open(repo=api)
         self.assertIn(f"WORKSPACE: {root}", out)
+
+    def test_a_repo_named_like_a_secret_can_pass(self):
+        repo = self.make_repo(self.tmp / "token-service")
+        folder, _ = self.open(repo=repo)
+        self.fill(folder)
+        got = self.check(folder)
+        self.assertEqual(got.returncode, 0, got.stdout)
+
+    def test_words_about_secrets_are_not_secrets(self):
+        folder, _ = self.open()
+        self.fill(folder, Limits="- token: $GITHUB_TOKEN is read from the environment\n- password = request.password stays\n"
+                                 "- See src/secrets.py:load_all")
+        got = self.check(folder)
+        self.assertEqual(got.returncode, 0, got.stdout)
+
+    def test_secrets_in_other_shapes_stay_out(self):
+        folder, _ = self.open()
+        files = {"utf16.log": "password=hunter2secret\n".encode("utf-16"), "blob.bin": b"\0\0ghp_" + b"a1" * 18,
+                 "prod.env": b"A=1\n", "pass.txt": b"DB_PASS=hunter2\n", "stripe.txt": b"k sk_live_" + b"a1" * 12}
+        for name, data in files.items():
+            (self.tmp / name).write_bytes(data)
+        got = self.run_brief("add", folder, *[self.tmp / n for n in files])
+        self.assertEqual(got.stdout.count("REFUSED:"), len(files), got.stdout)
+        self.fill(folder)
+        got = self.check(folder, "--command", "feature", "--summary", "Use ghp_" + "a1" * 18)
+        self.assertIn("holds a secret", got.stdout)
+        self.assertNotIn("RUN:", got.stdout)
+
+    def test_a_copy_gets_a_name_the_brief_can_hold(self):
+        folder, _ = self.open()
+        shot = self.tmp / "Screen shot at 10.00 @2x.png"
+        shot.write_bytes(b"\x89PNG\0\0")
+        got = self.run_brief("add", folder, shot)
+        name = re.search(r"ADDED: (evidence/\S+)", got.stdout).group(1)
+        self.fill(folder, Facts=f"- It looks so. Evidence: {name}")
+        got = self.check(folder)
+        self.assertEqual(got.returncode, 0, got.stdout)
+
+    def test_each_item_of_a_list_takes_its_piece_and_the_flags(self):
+        folder, _ = self.open()
+        self.fill(folder)
+        got = self.check(folder, "--command", "campaign", "--item", "Add the API", "--item", "Add the screen",
+                         "--base", "main", "--draft")
+        self.assertEqual(got.returncode, 0, got.stdout)
+        self.assertIn("/tempo:campaign --draft --base main Add the API. Build only this piece", got.stdout)
+        self.assertIn("; --draft --base main Add the screen. Build only this piece", got.stdout)
+
+    def test_a_base_that_is_not_there_is_a_problem_and_a_good_one_is_recorded(self):
+        folder, _ = self.open()
+        self.fill(folder)
+        ask = ("--command", "feature", "--summary", "Add CSV export", "--base")
+        self.assertIn("is not there", self.check(folder, *ask, "release/9").stdout)
+        self.git(self.repo, "branch", "release/9")
+        self.assertEqual(self.check(folder, *ask, "release/9").returncode, 0)
+        self.assertIn("- asked base release/9 at ", (folder / "brief.md").read_text(encoding="utf-8"))
+
+    def test_a_github_issue_whose_pattern_wants_the_hash(self):
+        (self.repo / ".tempo").mkdir()
+        (self.repo / ".tempo" / "config.yaml").write_text(
+            "version: 1\ntask:\n  tracker: github\n  ticket_pattern: '#(\\d+)'\n", encoding="utf-8")
+        folder, _ = self.open()
+        self.fill(folder)
+        got = self.check(folder, "--command", "feature", "--summary", "Add CSV export", "--ticket", "390")
+        self.assertEqual(got.returncode, 0, got.stdout)
+        self.assertIn("/tempo:feature #390 Add CSV export.", got.stdout)
+
+    def test_no_auto_the_docs_and_a_workspace_checkout(self):
+        (self.repo / ".tempo" / "docs").mkdir(parents=True)
+        (self.repo / ".tempo" / "docs" / "index.md").write_text("x\n", encoding="utf-8")
+        folder, out = self.open()
+        self.assertIn(f"DOCS: {self.repo / '.tempo' / 'docs'}", out)
+        self.fill(folder, Done_when="- NIL.")
+        got = self.check(folder, "--command", "feature", "--summary", "Add CSV export", "--no-auto")
+        self.assertIn("## Done when: at least one bullet", got.stdout)
+        root = self.tmp / "ws"
+        self.make_repo(root / "api")
+        (root / ".tempo").mkdir()
+        (root / ".tempo" / "workspace.yaml").write_text(
+            "version: 1\nworkspace: {name: w}\nrepos:\n  api: {path: api}\n", encoding="utf-8")
+        folder, _ = self.open(repo=root)
+        self.assertIn(f"- read in {root / 'api'} on main at ", (folder / "brief.md").read_text(encoding="utf-8"))
 
     def test_the_command_runs_the_script_without_the_orchestrator(self):
         text = (PLUGIN / "commands" / "brief.md").read_text(encoding="utf-8")
