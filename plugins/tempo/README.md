@@ -45,6 +45,7 @@ TEMPO's agents read the project's own docs before they read the code: the archit
 | Something to think through before building | `/tempo:plan <request>`, then `/tempo:resume <task-id> build` |
 | A small, clear change | `/tempo:feature --quick <request>`, or `--fast` for the shorter [fast lane](docs/flows.md#the-fast-lane) |
 | A change across several repos | any of the above, from a [workspace](docs/workspaces.md) folder |
+| A discussion that already settled what to build | `/tempo:brief`, then paste the command it prints into a terminal |
 | Questions to answer before planning | `/tempo:investigate <questions>`, then `/tempo:feature --from <inv-id> <request>` |
 | Someone's PR to check against its criteria | `/tempo:qa <PR>`: report only; `--post` puts the report on the PR |
 | A change to an open TEMPO PR | `/tempo:feature --onto <task-id> <change>` |

@@ -54,6 +54,7 @@ FAST = (
     "test_agent_scratch_rule", "test_agents", "test_check_doc", "test_docs_reference", "test_pr_blockers",
     "test_prompt", "test_relay_wiring", "test_reorient", "test_repro_guard", "test_repro_rules", "test_skill_refs",
     "test_stale_commands",
+    "test_brief.Brief.test_the_command_runs_the_script_without_the_orchestrator",
     "test_run_tests.Affected",
     "test_campaign.Docs",
     "test_config.Config.test_init_covers_every_schema_key_in_its_table",
