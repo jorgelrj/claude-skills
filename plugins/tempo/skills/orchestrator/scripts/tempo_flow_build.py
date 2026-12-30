@@ -227,6 +227,8 @@ class Task:
         words += ["--mode", mode] if mode else []
         words += ["--label", label, "--output", output]
         words += [f"--input {q(f'{self.dir}/{flat(x)}')}" for x in inputs]
+        if role == "architect" and self.state.get("brief"):  # orchestrator 1.0.11.3
+            words += [f"--input {q(one(self.state['brief']))}", f"--input {q(self.dir + '/brief-check.txt')}"]
         words += [f"--field {q(f'{name}={value}')}" for name, value in fields]
         words += ["--again"] if again else []
         return cmd(" ".join(words))

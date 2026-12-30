@@ -795,13 +795,36 @@ class Unknown(unittest.TestCase):
 BAD = "a'b \"c $(touch PWNED) ; touch PWNED\nACTION: x"
 
 
+class Brief(unittest.TestCase):
+    """A run from a brief gives brief.md and brief-check.txt to every architect call, and to no builder."""
+
+    def test_every_architect_call_of_build_is_given_the_brief(self):
+        brief = "/b r/brief.md"
+        blocked = state(orders={"WO-01": stored("WO-01", "ISSUED")}, brief=brief)
+        s = state(orders={"WO-01": stored("WO-01")}, judged=passed("WO-01"), brief=brief)
+        fr = {"source": "QA", "file": "qa-r1.md", "position": 10, "orders": {"WO-01": {"small": True, "what": ["x"]}}}
+        cases = [(state(brief=brief), facts({})),
+                 (blocked, facts(reports={"WO-01": report("BLOCKED")}, git={"WO-01": built("WO-01")},
+                                 runs=[builder("WO-01", 1)])),
+                 (s, facts(git={"WO-01": built("WO-01", in_task=True)}, fix_round=fr, runs=[builder("WO-01", 1)]))]
+        for st, f in cases:
+            a = build(st, f)
+            line = next(x for x in a[1] if "--role architect" in x)
+            self.assertIn(f"--input '{brief}'", line, a[0])
+            self.assertIn(f"--input {DIR}/brief-check.txt", line, a[0])
+        without = state()
+        self.assertNotIn("brief", text(build(without, facts({}))))
+        wave = build(state(brief=brief), facts(task_head=""))
+        self.assertNotIn("brief", text(wave))
+
+
 class Hostile(unittest.TestCase):
     def answers(self):
         repro = {"commit": BAD, "file": BAD, "name": BAD, "source": BAD, "blob": BAD}
         names = {"repo": "/re po/$(touch PWNED)", "base_branch": BAD, "task_branch": BAD,
                  "worktree_root": "/w t/$(touch PWNED)", "cfg": "cfg"}
         more = {"flow": "BUG", "task_branch": BAD, "base_commit": BAD, "base_branch": BAD, "next": BAD,
-                "agents": {}}
+                "agents": {}, "brief": BAD}
         over = {"names": names, "repro": repro, "dir": "/re po/$(touch PWNED)/.tempo/T-001"}
         wo = {"status": "DONE", "branch": BAD, "worktree": f"/w/{BAD}"}
         g = built("WO-01", outside=[BAD], keep_out=[BAD], local_ids=[BAD])
