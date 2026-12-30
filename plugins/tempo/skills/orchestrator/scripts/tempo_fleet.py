@@ -163,7 +163,7 @@ CI watcher wakes its session without the fleet, so its CI round runs even over t
 
 A new worker also waits while the machine is saturated (tempo_machine.py, the `campaign.*` hold keys; `machine: ...` in its
 reason), unless a campaign starts it (TEMPO_FLEET_ADMITTED=1). After `hold_max_minutes` with no other worker in a running slot,
-one starts anyway, never at critical swap. $TEMPO_CAMPAIGN_MACHINE (tests) replaces the machine readings.
+one starts anyway, never while swap reads critical. $TEMPO_CAMPAIGN_MACHINE (tests) replaces the machine readings.
 """
 import argparse
 import datetime as dt
@@ -2046,8 +2046,9 @@ def has_session(r):
 
 def others_run(rec):
     """[(key, todo)] of the other fleet workers, of any repo, that hold a running slot (has_session); a PAUSED one runs
-    nothing. A record that cannot be read is not known to hold none. `todo` is what you do about one that does not end by
-    itself (an unconfirmed launch, a dead supervisor, an unreadable record), else None."""
+    nothing. A record that cannot be read is not known to hold none. `todo` is what you can do about one you may have to
+    clear (an unconfirmed launch, a dead supervisor, an unreadable record), else None. An orphaned PROBED one also stops
+    counting by itself once its session is known ended."""
     def todo(r):
         if r.get("status") == "STALLED":
             return "resume or stop it"
@@ -2063,8 +2064,9 @@ def held_by_machine(rec, m, slot=None):
     """(why the machine `m` holds this new worker, else None; the record's `swap` samples and `held` clock to keep).
     Call it under the lease fleet-slots. The rules are a campaign's (tempo_machine.machine_hold), with the settings
     `start` stored in the record. A hold that lasted hold_max_minutes while no other worker held a running slot lets
-    one start: the next one sees it running. At critical swap none is started so, as in a campaign. While `slot` says why
-    no slot is free, the hold's clock does not run."""
+    one start: the next one sees it running. While swap reads critical none is started so; unlike
+    a campaign (tempo_campaign.note_pressure) no episode is kept. While `slot` says why no slot is free, the hold's clock
+    does not run."""
     s, t = rec["machine"], now()
     was = rec.get("held") or {}
     fresh = bool(was) and t - was.get("seen", 0) <= max(HELD_GAP_S, 3 * poll_seconds(rec))
@@ -2084,7 +2086,7 @@ def held_by_machine(rec, m, slot=None):
             if most and t - since >= most and not critical:
                 log(rec["key"], f"machine: {why}: held too long: started anyway")
                 why = held = None
-        elif most and all(todo for _, todo in others):  # none of them ends by itself: only you can clear them
+        elif most and all(todo for _, todo in others):  # each may need you to clear it: say how
             blocked = {}
             for k, todo in others:
                 blocked.setdefault(todo, []).append(k)
