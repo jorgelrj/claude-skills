@@ -192,6 +192,45 @@ def _accept_owed(state, facts):
     return [x for x in others if one(x) not in done]
 
 
+def _slice(state, facts):
+    """The <n> of a slice's `-s<n>`, read from its task id, folder or task branch; "" for any other task. A workspace
+    child has a parent too, so the parent alone says nothing."""
+    if not state.get("parent"):
+        return ""
+    for name in (state.get("task"), PurePosixPath(facts["dir"]).name, state.get("task_branch")):
+        found = re.search(r"-s(\d+)$", name or "")
+        if found:
+            return found[1]
+    return ""
+
+
+def slice_build(state, facts):
+    n = _slice(state, facts)
+    if not n:
+        return None
+    parent = in_task(state["parent"], facts["dir"])
+    build = cmd(facts, "set", "--lane", q("<S|M|L>"), "--stage BUILD")
+    do = [f"read the slice's size in the `### S-{n}` line of {parent}/plan.md: a slice has no triage "
+          f"({ref(facts, 'split-tasks.md', '9.3')})", build]
+    return "RUN slice-build", do, build, "a slice of a split task goes straight to BUILD"
+
+
+def child_lane(state, facts):
+    """A workspace child with no lane, Task Card or triage run yet: the parent's plan sized it."""
+    if not state.get("parent") or state.get("lane") or fact(facts, "card") \
+            or runs_of(facts, label="triage", output="task.md"):
+        return None
+    parent = in_task(state["parent"], facts["dir"])
+    do = [f"read this task's slice size in {parent}/plan.md and the open decisions of its §7 for it "
+          f"({ref(facts, 'workspaces.md', '6.6.4')})",
+          "size L, or an open decision: triage's request is the slice line, and it also gets the parent's plan.md and "
+          "task.md"]
+    small = cmd(facts, "set", "--lane", q("<S|M>"), "--stage HANDOFF")
+    large = cmd(facts, "set", "--lane", q("<the slice size>"))
+    then = f"size S or M with no open decision: {small}. Size L, or an open decision: {large}, then ask again"
+    return "RUN child-lane", do, then, "a workspace child is sized by its parent's plan, and no lane is stored"
+
+
 def triage_agent(state, facts):
     card = fact(facts, "card")
     rewrite = bool(card.get("fast_author"))
@@ -257,7 +296,8 @@ def critical_on(state, facts):
 
 def triage_done(state, facts):
     card = fact(facts, "card")
-    lane = (state.get("lane") if state.get("keep_lane") else None) or card.get("lane") or lane_of(state)
+    kept = state.get("keep_lane") or state.get("parent")  # a child is not sized again
+    lane = (state.get("lane") if kept else None) or card.get("lane") or lane_of(state)
     if state.get("flow") == "BUG":
         to = "INVESTIGATE" if card.get("feedback") else "REPRODUCE"
     else:
@@ -902,8 +942,8 @@ _PLAN = (explain_first, architect_plan, judge_plan, plan_return, precheck, prech
          gate_spec, judge_answer, spec_explain_ask, architect_orders)
 
 STAGES = {
-    "TRIAGE": _stage("TRIAGE", ticket_sync, triage_agent, clarify_accept, ask_clarify, critical_on, triage_done,
-                     fast=(ticket_sync, fit)),
+    "TRIAGE": _stage("TRIAGE", ticket_sync, slice_build, child_lane, triage_agent, clarify_accept, ask_clarify,
+                     critical_on, triage_done, fast=(ticket_sync, slice_build, child_lane, fit)),
     "EXPLORE": _stage("EXPLORE", skip_explore, search, judge_external, scouts, explore_done),
     "INVESTIGATE": _stage("INVESTIGATE", reproducer, hypotheses_done),
     "REPRODUCE": _stage("REPRODUCE", reproducer, leave_fast, no_repro, investigator, rerun_reproducer, local_ids,
@@ -944,6 +984,13 @@ RULES = {
         ("3 Stages", "run the stages of the route, in order"),
         ("3.1 Route", "the next stage follows the flow, the lane and the report's kind"),
     )),
+    **rules("CHECK", f"{_HERE}.slice_build", (
+        ("3.1 Slice", "a slice of a split task goes to BUILD with its plan size, never to triage"),
+    )),
+    **rules("CHECK", f"{_HERE}.child_lane", (
+        ("3.1 Child lane", "a workspace child is placed by the size and open decisions of its parent's plan"),
+    )),
+    **rules("CHECK", f"{_HERE}.triage_done", (("3.1 Child size", "a child keeps the lane its plan gave it"),)),
     **rules("CHECK", f"{_HERE}.ticket_sync", (
         ("3.1 Ticket sync", "a task with no parent runs the start sync before it goes on"),
     )),

@@ -83,7 +83,36 @@ class Triage(Case):
     def test_ticket_sync_comes_first(self):
         self.says(task("TRIAGE"), facts(sync_due=True), "RUN ticket-sync", f"{CFG} sync start --repo /repo",
                   "--text 'add a filter'", f"--task {DIR}")
-        self.says(task("TRIAGE", parent="/repo/.tempo/T-000"), facts(sync_due=True), "AGENT triage")
+        self.says(task("TRIAGE", lane=None, parent="/repo/.tempo/T-000"), facts(sync_due=True), "RUN child-lane")
+
+    def test_a_slice_goes_to_build_by_any_of_its_three_names_and_is_never_triaged(self):
+        parent = "/repo/.tempo/T-000"
+        for state, f in ((task("TRIAGE", lane=None, parent=parent, task="T-000-s2"), facts()),
+                         (task("TRIAGE", lane=None, parent=parent), facts(dir="/repo/.tempo/T-000-s2")),
+                         (task("TRIAGE", lane=None, parent=parent, task_branch="feat/x-s2"), facts()),
+                         (task("TRIAGE", parent=parent, task="T-000-s2"), facts("task.md", card=card()))):
+            a = self.says(state, f, "RUN slice-build", f"{parent}/plan.md", "### S-2", "split-tasks.md 9.3",
+                          f"set {f['dir']} --lane '<S|M|L>' --stage BUILD")
+            self.assertNotIn("--role triage", body(a))
+
+    def test_a_workspace_child_is_placed_by_the_parent_plan_and_triaged_only_when_large_or_open(self):
+        parent = "/ws/.tempo/T-000"
+        a = self.says(task("TRIAGE", lane=None, parent=parent), facts(), "RUN child-lane", f"{parent}/plan.md", "§7",
+                      f"set {DIR} --lane '<S|M>' --stage HANDOFF", f"set {DIR} --lane '<the slice size>'",
+                      "workspaces.md 6.6.4")
+        self.assertNotIn("BUILD", body(a))
+        self.says(task("TRIAGE", lane="L", parent=parent), facts(), "AGENT triage")
+        for f in (facts("task.md", card=card()), facts(runs=[run("triage", "task.md", 2)])):
+            self.assertNotEqual(ask(task("TRIAGE", lane=None, parent=parent), f)[0], "RUN child-lane")
+
+    def test_a_task_with_no_parent_is_triaged_whatever_its_name(self):
+        self.says(task("TRIAGE", lane=None, task="T-001-s2", task_branch="feat/x-s2"),
+                  facts(dir="/repo/.tempo/T-001-s2"), "AGENT triage")
+
+    def test_a_child_keeps_the_lane_the_plan_gave_it(self):
+        f = facts("task.md", card=card(lane="L"))
+        self.says(task("TRIAGE", lane="S", parent="/ws/.tempo/T-000"), f, "RUN triage-done", f"set {DIR} --lane S",
+                  "--to HANDOFF")
 
     def test_no_task_card_calls_triage_in_every_lane_and_flow(self):
         for flow in ("FEATURE", "BUG"):
@@ -593,6 +622,8 @@ def each_step():
         (task("TRIAGE"), facts("task.md", card=card(critical=True))),
         (task("TRIAGE"), facts("task.md", card=card())),
         (fast("TRIAGE"), facts()),
+        (task("TRIAGE", lane=None, parent="/repo/.tempo/T-000", task="T-000-s2"), facts()),
+        (task("TRIAGE", lane=None, parent="/ws/.tempo/T-000"), facts()),
         (task("EXPLORE"), facts()),
         (task("EXPLORE"), facts("context.md")),
         (task("EXPLORE", judgements=judged(external="no")), facts("context.md")),
