@@ -2045,11 +2045,12 @@ def has_session(r):
 
 
 def others_run(rec):
-    """Whether another fleet worker, of any repo, holds a running slot (has_session); a PAUSED one runs nothing. A
-    record that cannot be read is not known to hold none."""
+    """[(key, status)] of the other fleet workers, of any repo, that hold a running slot (has_session); a PAUSED one
+    runs nothing. A record that cannot be read is not known to hold none: its status is None."""
     unread = []
-    found = any(r["key"] != rec["key"] and r.get("status") != "PAUSED" and has_session(r) for r in records(unread))
-    return found or any(k != rec["key"] for k, _ in unread)
+    found = [(r["key"], r.get("status")) for r in records(unread)
+             if r["key"] != rec["key"] and r.get("status") != "PAUSED" and has_session(r)]
+    return found + [(k, None) for k, _ in unread if k != rec["key"]]
 
 
 def held_by_machine(rec, m, slot=None):
@@ -2064,14 +2065,19 @@ def held_by_machine(rec, m, slot=None):
     why = tempo_machine.machine_hold(m, s, samples, t)
     if m.get("swap_mb") is not None:
         samples.append([t, m["swap_mb"]])
-    held, most = None, int(s.get("hold_max_minutes") or 0) * 60
-    if why and not slot and not others_run(rec):
-        since = was["since"] if fresh else t
-        held = {"since": since, "seen": t}
-        if most and t - since >= most:
-            log(rec["key"], f"machine: {why}: held too long: started anyway")
-            why = held = None
-    return why and f"machine: {why}", {"swap": samples, "held": held}
+    held, most, note = None, int(s.get("hold_max_minutes") or 0) * 60, ""
+    if why and not slot:
+        others = others_run(rec)
+        if not others:
+            since = was["since"] if fresh else t
+            held = {"since": since, "seen": t}
+            if most and t - since >= most:
+                log(rec["key"], f"machine: {why}: held too long: started anyway")
+                why = held = None
+        elif most and all(status == "STALLED" for _, status in others):  # an unconfirmed launch: only you can tell
+            keys = ", ".join(k for k, _ in others)
+            note = f"; not started anyway while {keys} may still run: resume or stop it"
+    return why and f"machine: {why}{note}", {"swap": samples, "held": held}
 
 
 def slot_wait(rec):
@@ -2298,6 +2304,7 @@ def park(key, statuses, **fields):
         if rec.get("stop") or not rec.get("pause") or rec.get("status") not in statuses:
             return False
         rec.update(fields, status="PAUSED", reason=f"paused by {who_paused(rec['pause'].get('by'))}")
+        rec.pop("held", None)  # paused time is no time held by the machine
         parked.append(rec["reason"])
 
     _change(key, pause)

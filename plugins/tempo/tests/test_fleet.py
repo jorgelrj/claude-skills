@@ -5877,6 +5877,20 @@ class MachineHold(Base):
         self.signals(load_per_cpu=9)
         self.assertFalse(self.step(self.held(10 ** 6, machine={**self.HOLD, "hold_max_minutes": 0}))[0])
 
+    def test_an_unconfirmed_launch_counts_and_the_line_names_it(self):
+        self.signals(load_per_cpu=9)
+        self.record(key="S-1", status="STALLED", launching={"step": "run"})
+        launched, rec = self.step(self.held(31 * 60))
+        self.assertFalse(launched)
+        self.assertEqual(rec["reason"], "machine: load: 9 per CPU (max 1.5); not started anyway while S-1 may still "
+                                        "run: resume or stop it")
+
+    def test_a_pause_restarts_the_clock(self):
+        self.signals(load_per_cpu=9)
+        self.held(31 * 60, pause={"at": 1, "by": "you"})
+        self.assertTrue(tempo_fleet.park("K-1", {"QUEUED"}))
+        self.assertNotIn("held", tempo_fleet.load("K-1"))
+
     def test_time_nobody_looked_is_no_hold(self):
         self.signals(load_per_cpu=9)
         launched, rec = self.step(self.held(3600, seen=1800))  # the machine slept, or the supervisor was down

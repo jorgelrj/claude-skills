@@ -48,7 +48,7 @@ With uv, the script installs PyYAML and jsonschema by itself. Without it, run it
 | `distill` | `suggest_after`, `abandoned_after_days`, `stale_after_days` (idle days before `/tempo:stale` counts a task as idle, 0 = off), `archive_days`. |
 | `fleet` | How `/tempo:fleet` runs its workers ([below](#fleet)). |
 | `notify` | Alerts when a run waits on you: Pushover, Slack, desktop, reminders, quiet hours, the digest ([below](#notify)). |
-| `campaign` | How `/tempo:campaign` schedules its nodes: weights, machine holds, retries and caps ([below](#campaign)). |
+| `campaign` | How `/tempo:campaign` schedules its nodes: weights, machine holds, retries and caps. Its machine hold keys also hold a fleet's new workers ([below](#campaign)). |
 | `state` | `db`: where the control state database lies ([below](#state-database)). |
 
 `gates.fast_lane: true` sends every small, clear request through the [fast lane](flows.md#the-fast-lane); the default is false, and `--fast` or `--no-fast` decides for one request. `gates.full_bars` is gone: tasks run only affected tests. `check` prints a `NOTE:` line for it, and it changes nothing.
