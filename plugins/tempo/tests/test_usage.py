@@ -17,6 +17,7 @@ from unittest import mock
 
 SCRIPTS = Path(__file__).resolve().parents[1] / "skills" / "orchestrator" / "scripts"
 sys.path.insert(0, str(SCRIPTS))
+import state_seed  # noqa: E402
 import tempo_db  # noqa: E402
 import tempo_state  # noqa: E402
 import tempo_usage as tu  # noqa: E402
@@ -199,6 +200,8 @@ class Runs(Case):
         self.agent("a1", self.message("m1", 4, 5), finished=True)
         self.agent("a2", self.message("m2", 4, 6), finished=True)  # never told to TEMPO: its prompt names the task
         self.state("set", "--lane", "M")
+        state_seed.seed_task(self.task.parent, self.task.name, {**tempo_state.read(self.task), "flow_rules": 2},
+                             cache=self.tmp / "cache")  # no QA ran: the refusal of SHIP is not what this is about
         self.state("set", "--pr", "https://example.com/o/r/pull/1", "--stage", "SHIP")
         out = self.state("set", "--stage", "DONE")
         self.assertIn("RUNS: T-001  LANE: M  AGENTS: 2  TOKENS: input 2, output 11, cache read 200, cache write 20  "

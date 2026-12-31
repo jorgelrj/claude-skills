@@ -11,7 +11,10 @@ from pathlib import Path
 import _skill
 import test_flow_build
 import test_flow_plan
+import test_flow_review as reviewed
+import test_flow_ship as shipped
 import tempo_flow  # test_flow_build put the scripts on the path
+import tempo_flow_review
 
 PLUGIN = Path(__file__).resolve().parents[1]
 AGENTS = PLUGIN / "agents"
@@ -242,30 +245,49 @@ class QaStart(unittest.TestCase):
     """QA never runs on, or holds up the fix of, a head the round is about to change (#324)."""
 
     def setUp(self):
-        skill = _skill.orchestrator()
-        self.review = skill.split("### 3.10 REVIEW")[1].split("### 3.10.7 ")[0]
-        self.qa = skill.split("### 3.11 QA")[1].split("### 3.12 ")[0]
+        references = PLUGIN / "skills" / "orchestrator" / "references"
+        self.review = (references / "review.md").read_text(encoding="utf-8")
+        self.qa = (references / "qa.md").read_text(encoding="utf-8")
 
     def rule(self, text, start):
         return next(x for x in text.splitlines() if x.strip().startswith(start))
 
+    def step(self, found, **more):
+        """The engine's answer at REVIEW with these findings: (action, every line)."""
+        action, do, then, _ = tempo_flow.STAGES["REVIEW"](reviewed.state(**more), reviewed.facts(findings=found))
+        return action, " ".join([*do, then])
+
+    def voided(self, **more):
+        """The answer beside a QA that runs on a head whose review failed."""
+        st = reviewed.state(agents={"q": reviewed.agent("qa", "qa-r1.md")}, **more)
+        return tempo_flow.BESIDE["REVIEW"](st, reviewed.facts(findings=reviewed.found(blocking=1),
+                                                              bumps={"review": {"count": 1, "refused": 0,
+                                                                                "position": 5}, "ci": {}}))
+
     def test_set_aside_is_ruled_before_qa_starts(self):
         self.assertIn("before QA starts", self.rule(self.review, "- Set aside."))
-        start = self.rule(self.qa, "- QA starts at once.")
-        self.assertIn("every Set aside line is ruled KEEP", start)
-        self.assertIn("IF a ruling is UNDO, THEN start no QA", start)
-        self.assertIn("does not hold QA", start)  # the hard stop opens no fix round, so QA must still run
+        self.assertEqual(tempo_flow.RULES["3.10.4 Set aside"].kind, "JUDGE")
+        self.assertEqual(self.step(reviewed.found(rulings=("",)))[0], "JUDGE set-aside")
+        self.assertEqual(self.step(reviewed.found(rulings=("UNDO, do it",)))[0], "RUN review-fail")
+        self.assertEqual(self.step(reviewed.found(rulings=("KEEP",)))[0], "RUN review-pass")
+        # the hard stop opens no fix round, so QA must still run
+        action, lines = self.step(reviewed.found(rulings=("UNDO, do it",)), judged=(("loop-limit:r1", "ship"),))
+        self.assertNotIn("--to BUILD", lines, action)
 
     def test_a_failed_round_stops_the_running_qa(self):
-        stop = self.rule(self.qa, "- Stop a void QA.")
-        self.assertIn("stop them at once, before you route the round", stop)
-        for words in ("TaskStop", "<run> stop <ID>", "never the integrate's own run",
-                      "agent <dir> done <agent id>", "--services-only", "git worktree remove"):
+        self.assertEqual(tempo_flow.RULES["3.11 Stop a void QA"].kind, "CHECK")
+        action, do, _, _ = self.voided()
+        self.assertEqual(action, "RUN stop-qa")
+        stop = " ".join(do)
+        for words in ("TaskStop", "tempo_run.py", " stop <ID>", "never the integrate's", " agent /repo/.tempo/T-001 done ",
+                      "--services-only", "worktree remove", "wait for no reply"):
             self.assertIn(words, stop)
-        self.assertIn("void/<that head>/", stop)  # else the next QA could cite the old head's evidence
+        self.assertIn(f"void/{reviewed.H7}", stop)  # else the next QA could cite the old head's evidence
 
     def test_the_hard_stop_keeps_its_running_qa(self):
-        self.assertTrue(self.rule(self.qa, "- Stop a void QA.").startswith("- Stop a void QA. Not past the hard stop"))
+        self.assertEqual(tempo_flow.RULES["3.10.6"].kind, "CHECK")
+        answer = self.voided(judged=(("loop-limit:r1", "ship"),))
+        self.assertNotEqual((answer or ("",))[0], "RUN stop-qa")
 
     def test_a_first_qa_is_never_cut_to_a_retest(self):
         rule = self.rule(self.qa, "- Depth after a void QA.")
@@ -374,7 +396,10 @@ class ReviewDisciplineTest(unittest.TestCase):
         orch = _skill.orchestrator()
         rule = next(l for l in orch.splitlines() if l.startswith("5.2.4 "))
         self.assertIn("never", rule.lower())
-        self.assertIn("git diff --shortstat <base>...<head>", orch)
+        self.assertEqual(tempo_flow.RULES["3.10.4 Empty diff"].kind, "PRINT")
+        _, do, _, _ = tempo_flow.STAGES["REVIEW"](reviewed.state(), reviewed.facts())
+        self.assertIn(f"diff --shortstat {reviewed.BASE}...{reviewed.HEAD}", " ".join(do))
+        self.assertIn("review nothing", " ".join(do))
         self.assertIn("Ruling: KEEP", orch)  # the orchestrator rules on each Set aside line
 
     def test_the_review_audit_is_check_6(self):
@@ -383,7 +408,10 @@ class ReviewDisciplineTest(unittest.TestCase):
         self.assertIn("MISMATCH: <1-7>", audit)
         orch = _skill.orchestrator()
         self.assertIn("--accept-audit 6", orch)
-        self.assertIn("reviews <dir> --head <that head> --record", orch)
+        self.assertEqual(tempo_flow.RULES["3.12 Audit"].kind, "CHECK")
+        _, do, _, _ = tempo_flow_review.audit(tempo_flow_review.Stage(reviewed.state("QA"),
+                                                                      reviewed.facts(qa=reviewed.report())), "audit")
+        self.assertIn(f"reviews {reviewed.DIR} --head {reviewed.HEAD} --record", " ".join(do))
 
     def test_one_place_says_what_stops_on_autopilot(self):
         """#337: the texts point at tempo_asks.critical, and none keeps a list of kinds of its own."""
@@ -460,9 +488,15 @@ class ReviewDisciplineTest(unittest.TestCase):
         self.assertIn("investigation.md", step)
 
     def test_every_pr_base_of_a_base_run_is_the_state_pr_base(self):
-        orch = _skill.orchestrator()
-        line = next(l for l in orch.splitlines() if "`<ci> approvals --base <pr.base>" in l)
-        self.assertIn("the PR base in `<state> show <dir>` §1 when the run set `--base`", line)
+        self.assertEqual(tempo_flow.RULES["3.12 Required approvals"].kind, "CHECK")
+        for state_base, base in (("release/2", "release/2"), (None, "develop")):
+            state = shipped.state(judged=[shipped.PUSHED, shipped.AUDITED], pr=shipped.URL, pr_base=state_base)
+            facts = shipped.facts([shipped.PUSHED, shipped.AUDITED, shipped.COMMENTED], log=shipped.OPENED,
+                                  prs=shipped.ONE)
+            state["judgements"][shipped.COMMENTED[0]] = {"choice": shipped.COMMENTED[1], "why": "w", "at": ""}
+            answer = tempo_flow.STAGES["SHIP"](state, facts)
+            self.assertEqual(answer[0], "RUN after-pr", answer)
+            self.assertIn(f"approvals --base {base} --repo /repo", " ".join(answer[1]))
 
     def test_a_bug_flow_judges_costly_questions_again_at_handoff(self):
         """The bug flow has no SPEC at any lane: an autopilot GATE-CLARIFY's COSTLY-tagged assumption is judged again

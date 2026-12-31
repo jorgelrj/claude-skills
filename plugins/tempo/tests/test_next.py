@@ -66,14 +66,14 @@ class Base(unittest.TestCase):
 
 class Prints(Base):
     def test_a_running_task(self):
-        d = self.task(next="REVIEW round 2")
+        d = self.task(stage="JOINT-QA", next="JOINT-QA round 2")
         out = self.answer(d)
         self.assertEqual([line.split(":")[0] for line in out.splitlines()],
                          ["TASK", "STAGE", "ACTION", "DO", "THEN", "WHY"])
         self.assertIn(f"TASK: T-001  {d.as_posix()}\n", out)
-        self.assertIn("STAGE: REVIEW\n", out)
+        self.assertIn("STAGE: JOINT-QA\n", out)
         self.assertIn("ACTION: READ section\n", out)
-        for words in ("§3.10", "§3.10 and §4", '"REVIEW round 2"'):
+        for words in ("§6.7", "§6.7 and §4", '"JOINT-QA round 2"'):
             self.assertIn(words, out)
 
     def test_json_holds_the_same_answer(self):
@@ -121,7 +121,7 @@ class Prints(Base):
         self.assertNotIn(worktree.as_posix(), r.stdout)
 
     def test_a_moved_task_is_told_by_its_marker(self):
-        self.task(next="go")
+        self.task(stage="JOINT-QA", next="go")
         (self.tmp / "repo").rename(self.tmp / "renamed")
         self.assertIn("ACTION: READ section\n", self.answer(self.tmp / "renamed" / ".tempo" / "T-001"))
 
@@ -399,6 +399,11 @@ Issued by: builder
 """
 
 
+LATE = ("REVIEW", "QA", "SHIP", "CI-WAIT")
+OUTWARD = ("RUN push", "RUN open-pr", "RUN after-pr")  # their git and gh commands need a remote
+PR = "https://github.com/o/r/pull/7"
+
+
 class Walk(Base):
     """AC-18's seeded walk: a lane M feature goes from TRIAGE to REVIEW by doing each step tempo_next.py prints. The
     session's own part is done as it would be: the agents' documents are written here, and the values that only the
@@ -421,9 +426,15 @@ class Walk(Base):
         self.base = self.git("rev-parse", "HEAD")
         (self.root / "config.yaml").write_text("version: 1\ncommands:\n  typecheck: 'true'\n")
         self.env.update(TEMPO_LOCK_DIR=str(self.tmp / "locks"), TEMPO_HEAVY_MAX_LOAD="0")
+        self.init_task()
+        self.live, self.fixes, self.failed = False, 0, set()  # what the agents of the walk write
+        self.spec, self.order, self.blocked = SPEC, WORK_ORDER, False
+
+    def init_task(self, *options):
         self.d = self.root / self.state("claim", self.root).split("TASK:")[1].split()[0]
         self.state("init", self.d, "--task", self.d.name, "--title", "Show the total", "--flow", "FEATURE",
-                   "--mode", "FULL", "--base-branch", "develop", "--base-commit", self.base, "--task-branch", "feat/x")
+                   "--mode", "FULL", "--base-branch", "develop", "--base-commit", self.base, "--task-branch", "feat/x",
+                   *options)
 
     def git(self, *args, cwd=None):
         r = subprocess.run(["git", "-C", str(cwd or self.repo), *map(str, args)], capture_output=True, text=True,
@@ -446,7 +457,8 @@ class Walk(Base):
             words[0] = sys.executable
         r = subprocess.run(words, capture_output=True, text=True, env=self.env, cwd=self.repo)
         thin = "tempo_search.py" in command and r.returncode == 3
-        self.assertTrue(r.returncode == 0 or thin, f"{command}\n{r.stdout}{r.stderr}")
+        judged = "tempo_criteria.py" in command and r.returncode in (1, 3)  # a criterion failed, or some are left
+        self.assertTrue(r.returncode == 0 or thin or judged, f"{command}\n{r.stdout}{r.stderr}")
         return r.stdout
 
     def commands(self, answer, verb=None):
@@ -476,6 +488,241 @@ class Walk(Base):
             print("\n".join(seen), a, file=sys.stderr)
         self.assertEqual(a["stage"], "REVIEW", "\n".join(seen))
 
+    # ---------- from REVIEW to DONE ----------
+
+    def test_a_task_walks_from_review_to_done(self):
+        """A seeded walk with pr.tool none and no docs upkeep: one review round and one QA round fail on the way."""
+        with (self.root / "config.yaml").open("a") as f:
+            f.write("pr:\n  tool: none\ndocs:\n  update: false\n")
+        self.seen, self.live = [], True
+        for _ in range(120):
+            a = json.loads(self.answer(self.d, "--json", env=self.env))
+            self.seen.append(f"{a['stage']} {a['action']}")
+            if a["action"].startswith("DONE"):
+                break
+            self.late(a) if a["stage"] in LATE else self.act(a)
+        trail = "\n".join(self.seen)
+        if os.environ.get("WALK_DEBUG"):
+            print(trail, a, file=sys.stderr)
+        self.assertEqual(a["action"], "DONE done", trail)
+        self.assertEqual(self.failed, {"review", "qa"}, trail)
+        for step in ("REVIEW RUN review-fail", "QA RUN qa-fail", "REVIEW RUN review-pass", "QA RUN qa-pass",
+                     "SHIP RUN pr-md", "SHIP RUN push", "SHIP RUN audit", "SHIP RUN finish"):
+            self.assertIn(step, self.seen, trail)
+        log = [(x[2], x[4]) for x in tempo_state.read_stored(self.d)["log"]]
+        for entry in (("REVIEW", "FAIL"), ("REVIEW", "PASS"), ("QA", "FAIL"), ("QA", "PASS")):
+            self.assertIn(entry, log)
+
+    def walk(self, failed=("review", "qa"), upkeep="false", tool="none"):
+        """(the step function, the trail) of a walk that has its config and, by default, no failed round."""
+        with (self.root / "config.yaml").open("a") as f:
+            f.write(f"pr:\n  tool: {tool}\n  qa_comment: false\ndocs:\n  update: {upkeep}\n")
+        self.live, self.failed, seen = True, set(failed), []
+
+        def step(until, limit=80):
+            for _ in range(limit):
+                a = json.loads(self.answer(self.d, "--json", env=self.env))
+                seen.append(f"{a['stage']} {a['action']}")
+                if until(a):
+                    return a
+                if tool == "gh" and a["stage"] in ("SHIP", "CI-WAIT") and a["action"] in OUTWARD:
+                    self.recorded(a)
+                else:
+                    self.late(a) if a["stage"] in LATE else self.act(a)
+            self.fail("\n".join(seen))
+
+        return step, seen
+
+    def test_a_ruling_changed_to_undo_at_qa_goes_back_through_build(self):
+        step, seen = self.walk()
+        a = step(lambda x: (x["stage"], x["action"]) == ("QA", "AGENT qa"))
+        found = max(self.d.glob("findings-r*.md"))
+        ruled = ("## 5 Left open\n- SET ASIDE (CORRECTNESS): the total: read as a sum instead of a count — if wrong: "
+                 "`src/total.py` is off. Ruling: UNDO, count it\n")
+        text = found.read_text(encoding="utf-8")
+        self.assertIn("## 5 Left open\n", text)
+        found.write_text(text.replace("## 5 Left open\n", ruled), encoding="utf-8")
+        a = json.loads(self.answer(self.d, "--json", env=self.env))
+        self.assertEqual(a["action"], "RUN review-fail", a)
+        self.late(a)
+        step(lambda x: (x["stage"], x["action"]) == ("QA", "AGENT qa"))
+        trail = "\n".join(seen)
+        for entry in ("BUILD AGENT fix", "REVIEW RUN review-pass"):
+            self.assertIn(entry, seen[seen.index("QA AGENT qa") + 1:], trail)
+
+    def test_a_docs_check_file_that_fell_back_does_not_hold_the_task(self):
+        step, seen = self.walk()
+        step(lambda x: x["stage"] == "SHIP")
+        config = self.root / "config.yaml"
+        config.write_text(config.read_text().replace("update: false", "update: true"))
+        self.write("review/docs-delivery-1-1.md", "FILE: docs/a.md\nANCHOR: x\nREPLACE-WITH: y\nWHY: z\n")
+        a = step(lambda x: x["action"] == "RUN docs-check", 3)
+        self.filled(re.sub(r"'?<none\|[^<>]*>'?", "none", self.commands({"do": [], "then": a["then"]}, "judge")[0]))
+        step(lambda x: x["action"] == "RUN pr-md", 3)
+        self.assertEqual(seen.count("SHIP RUN docs-check"), 1, "\n".join(seen))
+
+    def recorded(self, a, **choice):
+        """The tempo_state.py commands of a step, DO then THEN; git and gh, which need a remote, are left out."""
+        for command in self.commands(a):
+            if "tempo_state.py" in command and " wait " not in command:
+                command = re.sub(r"'?<yes\|local>'?", "yes", command.replace("<url>", PR))
+                command = re.sub(r"'?<((?:[\w-]+\|)+[\w-]+)>'?", lambda m: choice.get("say", m[1].split("|")[0]), command)
+                self.filled(command)
+
+    def answered(self, kind, words):
+        """A stop raised and answered, as the session stores it."""
+        name = f"esc-{len(list(self.d.glob('esc-*.md'))) + 1}.md"
+        self.write(name, f"# Escalation\n\n## 2 Kind\n{kind}\n\n## 6 Answer\n{words}\n")
+        self.state("wait", self.d, name)
+        self.state("wait", self.d, "--clear")
+
+    def ask(self):
+        return json.loads(self.answer(self.d, "--json", env=self.env))
+
+    def test_a_drop_at_the_qa_limit_is_asked_about_again_when_the_script_fails_what_is_left(self):
+        self.init_task("--qa-limit", "1")
+        live = "Live: NONE (docs: a constant)"
+        second = f"- [AC-2] the count shall be there. Test: `cat src/count.py`. {live}\n"
+        self.spec = SPEC.replace("DW-1 → AC-1", "DW-1 → AC-1, AC-2").replace(f"{live}\n", f"{live}\n{second}")
+        self.order = WORK_ORDER.replace(f"{live}\n", f"{live}\n{second}")
+        step, seen = self.walk(failed=("review",))
+        step(lambda x: x["action"] == "ASK loop-limit")
+        trail = "\n".join(seen)
+        self.assertIn("QA AGENT qa", seen, trail)
+        self.answered("LOOP-LIMIT", "drop AC-1")
+        a = self.ask()
+        self.assertEqual(a["action"], "JUDGE loop-limit", a)
+        self.recorded(a, say="drop")
+        a = self.ask()
+        self.assertEqual(a["action"], "RUN drop-criterion", a)
+        moves = re.findall(r"`((?:mkdir|mv) [^`]*)`", " ".join(a["do"]))
+        self.assertEqual(len(moves), 2, a)
+        for command in moves:
+            subprocess.run(command, shell=True, check=True, cwd=self.repo)
+        for name in ("spec.md", "wo-01.md"):
+            text = (self.d / name).read_text(encoding="utf-8")
+            self.write(name, re.sub(r"- \[AC-1\].*", "- [AC-1] DROPPED (esc-1.md, today). Was: the total", text)
+                       .replace("DW-1 → AC-1, AC-2", "DW-1 → AC-2"))
+        a = self.ask()
+        self.assertEqual(a["action"], "RUN criteria", a)
+        self.late(a)
+        self.assertIn("AC-2: FAIL", max(self.d.glob("qa-r*.md")).read_text(encoding="utf-8"))
+        a = self.ask()
+        self.assertEqual(a["action"], "ASK loop-limit", a)
+
+    def to_the_watch(self):
+        """A walk with a gh pull request up to CI-WAIT, then a red check: the round is opened and counted."""
+        step, seen = self.walk(failed=("review", "qa"), tool="gh")
+        if self.blocked:
+            step(lambda x: x["stage"] == "QA" and x["action"].startswith("ASK"))
+            self.state("decide", self.d, "--accept-audit", "3", "--hash", self.git("rev-parse", "feat/x^{tree}"),
+                       "--gate", "ship it as it is")
+        a = step(lambda x: (x["stage"], x["action"]) == ("CI-WAIT", "RUN watch"))
+        self.recorded(a, say="red")
+        a = self.ask()
+        self.assertEqual(a["action"], "RUN ci-round", "\n".join(seen))
+        self.recorded(a)
+        return step, seen
+
+    def test_a_pr_shipped_on_an_accepted_check_3_has_its_red_check_collected(self):
+        self.blocked = True
+        step, seen = self.to_the_watch()
+        a = self.ask()
+        self.assertEqual(a["action"], "RUN ci-round", a)
+        self.assertIn("tempo_ci.py collect", " ".join(a["do"]), a)
+
+    def test_a_high_of_a_ci_review_goes_through_one_more_round_and_the_ci_round_closes(self):
+        step, seen = self.to_the_watch()
+        tree = self.repo / ".tempo" / "worktrees" / f"{self.d.name}-int"  # the task branch is checked out there
+        (tree / "src" / "check.py").write_text("CHECKED = True\n")  # a file the order's fix does not touch
+        self.git("add", "src/check.py", cwd=tree)
+        self.git("commit", "-q", "-m", "fix: the check", cwd=tree)
+        self.write("findings-ci-1.md", "# Findings: CI 1\n")
+        head = self.git("rev-parse", "feat/x")
+        self.state("agent", self.d, "start", "id-ci1", "--label", "reviewer-correctness-ci1", "--output",
+                   "review/correctness-ci1.md")
+        self.review("reviewer-correctness-ci1")
+        self.state("agent", self.d, "done", "id-ci1")
+        self.write("findings-ci-1-review.md", f"""# Findings: {self.d.name} / CI-1
+
+## 1 Scope
+- Kind: FULL
+- Diff: {self.base}..{head}
+
+## 2 Confirmed findings
+### F-1: HIGH · `src/total.py:1` · Lens: CORRECTNESS · Owner: WO-01
+- Problem: the total is lost
+- Area: src/total.py
+- Fix kind: LOCAL
+- Blocking: yes
+
+## 5 Left open
+- NIL
+
+## 6 Result
+- FAIL
+- Introduced findings: 0. Areas: NIL
+""")
+        self.blocked, self.failed = False, {"review", "qa"}
+        rounds = tempo_state.read_stored(self.d)["counters"]["qa"] + 1
+        self.qa()
+        self.state("log", self.d, "QA", f"qa-r{rounds}.md", "PASS")
+        a = step(lambda x: x["action"] == "RUN audit", 4)  # the audit of the fix fails on the open HIGH
+        self.recorded(a, say="high")
+        a = self.ask()
+        self.assertEqual(a["action"], "ASK gate-pr", "\n".join(seen))
+        self.answered("GATE-PR", "one more round")
+        a = self.ask()
+        self.assertEqual(a["action"], "JUDGE gate-pr", a)
+        self.recorded(a, say="round")
+        a = self.ask()
+        self.assertEqual(a["action"], "RUN gate-round", a)
+        self.assertIn("findings-ci-1-review.md", " ".join([*a["do"], a["then"]]))
+        self.recorded(a)  # both of its commands: the higher limit, then the FAIL that goes to BUILD
+        start = len(seen)
+        a = step(lambda x: x["stage"] == "CI-WAIT")
+        trail = "\n".join(seen[start:])
+        for entry in ("BUILD AGENT", "REVIEW AGENT reviewers", "REVIEW RUN review-pass", "QA RUN qa-pass"):
+            self.assertIn(entry, trail)
+        self.assertNotIn("JUDGE round-kind", trail)  # the round after it is FULL
+        self.assertEqual(a["action"], "RUN ci-round", trail)
+        self.assertIn("ci-round:1", a["then"] + " ".join(a["do"]), trail)
+        self.recorded(a, say="done")
+        self.assertNotEqual(self.ask()["action"], "RUN ci-round", trail)
+
+    def late(self, a):
+        """One step of REVIEW, QA or SHIP, done as the session does it."""
+        kind, _, step = a["action"].partition(" ")
+        if kind == "AGENT":
+            self.agents(a)
+        elif step == "round-kind":
+            self.filled(re.sub(r"'?<full\|narrow>'?", "full", self.commands(a, "judge")[0]))
+        elif step == "set-aside":
+            self.fail(f"no reviewer of the walk sets a line aside: {a}")
+        elif step == "finish":
+            for command in self.commands(a):
+                if "tempo_land.py" not in command:
+                    self.filled(command)
+        elif step == "push":
+            self.filled(self.commands(a, "judge")[0].replace("<yes|local>", "local"))
+        elif step == "audit":
+            for command in self.commands({"do": a["do"], "then": ""}):
+                self.filled(command)
+            self.filled(re.sub(r"'?<pass\|[^<>]*>'?", "pass", self.commands({"do": [], "then": a["then"]})[0]))
+        elif step == "pr-md":
+            self.write("pr.md", "# PR Summary: walk\n")
+            for command in self.commands({"do": [], "then": a["then"]}):
+                self.filled(command)
+        elif kind == "RUN":  # DO, then the command of THEN: what follows it says what to do when that one is refused
+            done = [] if step.endswith("-pass") else self.commands({"do": a["do"], "then": ""})  # theirs: a refusal
+            for command in [*done, *self.commands({"do": [], "then": a["then"]})[:1]]:
+                words = shlex.split(command)
+                if "worktree" in words and "add" in words and Path(words[words.index("add") + 1]).exists():
+                    continue  # the printed line is for a worktree that is gone
+                self.filled(command)
+        else:
+            self.fail(f"the walk cannot do {a['action']}: {a}")
+
     def act(self, a):
         kind, _, step = a["action"].partition(" ")
         if step == "review-beside":  # the reviewers are stage 3.10's, not a step the engine prints: the run goes on
@@ -500,6 +747,9 @@ class Walk(Base):
                 branch = re.search(r"work\S*\s*\W*(tempo/[\w./-]+)|(tempo/[\w./-]+)", self.filled(command))
                 branch = branch[1] or branch[2]
             elif command.startswith(("git ", "uv ")) and "tempo_config.py setup" not in command:
+                words = shlex.split(command)
+                if "add" in words and "worktree" in words and Path(words[words.index("add") + 1]).exists():
+                    continue  # the printed line is for a worktree that is gone
                 self.filled(command)
             elif "tempo_config.py setup" in command:
                 for line in self.filled(command).splitlines():
@@ -527,15 +777,93 @@ class Walk(Base):
         if label == "triage":
             self.write("task.md", CARD)
         elif label == "architect":
-            self.write("spec.md", SPEC)
-            self.write("wo-01.md", WORK_ORDER)
+            live = "Live: CLI `cat src/total.py` · Expect: the new total" if self.live else "Live: NONE (docs: a constant)"
+            self.write("spec.md", self.spec.replace("Live: NONE (docs: a constant)", live, 1))
+            self.write("wo-01.md", self.order.replace("Live: NONE (docs: a constant)", live, 1))
+        elif label.startswith("reviewer-"):
+            self.review(label)
+        elif label == "qa":
+            self.qa()
         elif label == "builder-01":
             tree = self.repo / ".tempo" / "worktrees" / f"{self.d.name}-wo-01"
-            (tree / "src" / "total.py").write_text("TOTAL = 2\n")
+            self.fixes += 1
+            (tree / "src" / "total.py").write_text(f"TOTAL = {1 + self.fixes}\n")
             self.git("commit", "-q", "-am", "feat: show the total", cwd=tree)
             self.write("report-01.md", REPORT)
         else:
             self.fail(f"the walk has no agent {label}")
+
+    def review(self, label):
+        """A raw findings file: the first correctness review finds one blocking edge case, the others nothing."""
+        _, lens, tag = label.split("-", 2)
+        candidate = "NIL\n"
+        if lens == "correctness" and "review" not in self.failed:
+            self.failed.add("review")
+            candidate = ("### C-1: MEDIUM · `src/total.py:1`\n- Problem: the total is wrong for an empty list\n"
+                         "- Introduced: NIL\n- Area: src/total.py\n- Fix kind: LOCAL\n"
+                         "- Failure scenario: an empty list gives 2\n- Blocking: yes. Breaks: AC-1. Can't wait: it "
+                         "is the criterion\n- Evidence: `TOTAL = 2`\n- Fix direction: give 0\n")
+        head = self.git("rev-parse", "feat/x")
+        self.write(f"review/{lens}-{tag}.md", f"""# Raw Findings: {self.d.name} / {lens.upper()} / {tag.upper()}
+Inputs: integration.md, spec.md · Issued by: reviewer
+
+## 1 Scope
+- Lens: {lens.upper()}
+- Diff: {self.base}..{head}
+- Depth: STANDARD. Kind: FULL
+- Reading: {"NIL" if lens != "spec" else "Wanted: the total is 2. Delivered: the total is 2."}
+
+## 2 Candidate findings
+{candidate}
+## 3 Checked and clean
+- the change
+
+## 4 Set aside
+NIL
+""")
+
+    def qa(self):
+        """The first QA fails the criterion, the next one passes it."""
+        rounds = tempo_state.read_stored(self.d)["counters"]["qa"] + 1
+        result = "FAIL" if "qa" not in self.failed else "PASS"
+        self.failed.add("qa")
+        head = self.git("rev-parse", "feat/x")
+        tree = self.git("rev-parse", "feat/x^{tree}")
+        self.write("qa/AC-1.txt", "TOTAL\n")
+        more = ". Reproduced: 2/2" if result == "FAIL" else ""
+        result = "BLOCKED" if self.blocked else result
+        second = "" if "AC-2" not in self.spec else \
+            f"- AC-2: {result}. Method: TEST (docs). Steps: run. Observed: no count. Evidence: qa/AC-1.txt{more}\n"
+        self.write(f"qa-r{rounds}.md", f"""# QA Report: {self.d.name} / R{rounds}
+Inputs: spec.md, integration.md · Issued by: qa
+
+## 1 Scope
+- Branch: feat/x at {head} (tree {tree})
+- Criteria source: spec.md §3
+
+## 2 Environment
+- Stack started: NIL
+- Devices and browsers: NIL
+- Data: NIL
+- Design reference: NIL
+- Mocked: NIL
+
+## 3 Criteria results
+- AC-1: {result}. Method: LIVE-CLI. Steps: cat src/total.py. Observed: the total. Evidence: qa/AC-1.txt. Supporting: NIL{more}
+{second}- DW-1: {result}. By: AC-1. Observed: the total
+
+## 4 Regression check
+- Integrate at {head}: PASS. NIL
+
+## 5 Failures returned to build
+- {"AC-1 to WO-01: qa/AC-1.txt" if result == "FAIL" else "NIL"}
+
+## 6 Result
+{"FAIL" if result == "BLOCKED" else result}
+
+## 7 Docs
+NIL
+""")
 
     def do_run(self, a, step):
         """Every command of DO, then those of THEN. No remote is there: a fetch, what compares with it and the rebase

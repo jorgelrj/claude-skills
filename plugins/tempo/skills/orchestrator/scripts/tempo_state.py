@@ -56,7 +56,12 @@ Usage: tempo_state.py <command> <task-dir> [args]
                                                   tempo_procs.py. --stage other than DONE on a DONE, FAILED or
                                                   ABORTED task needs --status (RUNNING reopens it). --critical on
                                                   or off past TRIAGE needs --gate with Jorge's answer, which the state
-                                                  keeps)
+                                                  keeps.
+                                                  --stage SHIP is refused (exit 1, nothing written) when the task has
+                                                  no passing QA on its task branch, as check 3 of tempo_audit.py
+                                                  reads it: an accept of check 3 at the head's tree passes it. A task
+                                                  with flow_rules below 3, a QA or INV task, a workspace parent and a
+                                                  PLAN-ONLY one are not asked)
             (a task with no parent enters BUILD, SLICES or REPOS from an earlier stage, in FULL mode, only once
              the ticket sync `start` ran: `tempo_config.py sync start --task <dir>` records it, see `synced`.
              Refused while the config says the request's ticket syncs on start and none is recorded. Orchestrator
@@ -157,7 +162,7 @@ Usage: tempo_state.py <command> <task-dir> [args]
                                                   covers H. Owed lenses come from the lane, pattern, Critical and
                                                   slice flags as they are now (review-rules §2, 2.2), and security
                                                   from tempo_sensitive.py on the diff (a task whose state has
-                                                  flow_rules 2): only a FULL
+                                                  flow_rules 2 or more): only a FULL
                                                   round with every owed lens clears a debt; NARROW, ci and qa
                                                   rounds owe their own lenses and clear nothing. A lens ran when
                                                   review/<lens>-<round>.md exists and an `agent start` wrote it
@@ -185,6 +190,8 @@ Usage: tempo_state.py <command> <task-dir> [args]
                                                   (--to and --next move the stage and set the next step in the same
                                                    write, so a crash never leaves the log without its next step;
                                                    --to DONE is refused: `set` ends a task.
+                                                   --to SHIP is refused as `set --stage SHIP` is, without a passing QA;
+                                                   a log of SHIP with no --to stays free;
                                                    logging findings-rN.md raises the review count to N (a FAIL
                                                    whose every HIGH or MEDIUM not left open is INTRODUCED BY a fix
                                                    still counts, and is kept in `review_fix_only`, which `show`
@@ -210,6 +217,8 @@ Usage: tempo_state.py <command> <task-dir> [args]
                                                    not started (no reviewer `agent start`, no review/*-rN.md, no
                                                    findings-rN.md) reuses it: prints REUSED, exits 0, counts nothing.
                                                    ci counts CI-WAIT fix rounds; past --ci-limit it exits 1 and keeps the count: raise CI-STUCK.
+                                                   Its event holds `count`, the counter as stored after the command,
+                                                   and `refused`, the exit code (0, 1 or 2);
                                                    A DONE task set RUNNING again starts at no rounds used; the numbers go on)
   overlap   <dir> --head H                       (the integrate of H is still running and its review starts beside it,
                                                   orchestrator 3.9.1. Until INTEGRATE is logged PASS with a report whose
@@ -240,8 +249,9 @@ Usage: tempo_state.py <command> <task-dir> [args]
                                                  (refuses a label or output with an unfilled placeholder)
   agent     <dir> done ID
   judge     <dir> CODE CHOICE --why TEXT       (record a judgement the engine asked for, in `judgements`. CODE is
-                                                  <name> or <name>:<subject>; tempo_say.py JUDGES holds the names and
-                                                  their choices. Refused on an ended task, with nothing written)
+                                                  <name> or <name>:<subject>, the subject a head, round or PR (as in
+                                                  audit:abc1234 or card-news:r1); tempo_say.py JUDGES holds the names
+                                                  and their choices. Refused on an ended task, with nothing written)
   child     <dir> NAME --folder DIR            (register a child task: a repo of a workspace task, or a slice S-n)
   child     <dir> NAME --drop                  (mark a child dropped from the plan: CHILD-STOPPED (b), orchestrator
                                                 6.6.9. It stays listed as DROPPED; the parent's later steps skip it)
@@ -1061,9 +1071,9 @@ def void_overlap(d, st):
     return f"VOID: the review and QA of {o['head']} count for nothing ({len(moved)} files moved to void/); run them again on the new head"
 
 
-# The rules a task started with, kept by `init`. 2: sensitive code owes a security review. No key: an older task, which
-# finishes with the checks it started with.
-FLOW_RULES = 2
+# The rules a task started with, kept by `init`. 2: sensitive code owes a security review. 3: a move to SHIP needs a
+# passing QA. No key: an older task, which finishes with the checks it started with.
+FLOW_RULES = 3
 GATE_FILES = {"GATE-SPEC": "spec.md", "GATE-PLAN": "plan.md"}
 
 
@@ -1200,6 +1210,18 @@ def owed_full(d, st, sensitive=False):
     if (st.get("critical") or sensitive) and depth != "SLICE" and "security" not in owed:  # review-rules 2.2
         owed.insert(1, "security")
     return depth, owed
+
+
+def owed_narrow(d, st, prev, sensitive):
+    """The lenses a NARROW round owes (review-rules 2.1.1): CORRECTNESS, SECURITY when its fix diff is `sensitive`, and
+    each lens with a confirmed finding in review round `prev` (None for a CI or QA round, which has none before it)."""
+    want = ["correctness", *(["security"] if sensitive else [])]
+    before = Path(d) / f"findings-r{prev}.md"
+    if prev is not None and before.is_file():
+        text = section(before.read_text(encoding="utf-8", errors="replace"), 2)
+        for lens in re.findall(r"^###\s+F-\d+:.*?Lens:\s*([A-Za-z, -]+)", text, re.M):
+            want += [x for x in re.findall(r"[a-z-]+", lens.lower()) if x in LENSES and x not in want]
+    return want
 
 
 def sensitive_in(repo, base, head):
@@ -1635,12 +1657,10 @@ def review_audit(d, st, head, repo, order_check, accepts_from=()):
             missing.append(f"{m.group(1)} findings (review files but no findings file)")
     for i in range(start, len(rounds)):
         _, tag, kind, f, text = rounds[i]
-        want = owed_full(d, st, bool(asks.get(i)))[1] if kind == "FULL" else ["correctness", *(["security"] if asks.get(i) else [])]
-        if kind == "NARROW" and tag.startswith("r"):  # review-rules 2.1.1: plus each lens with a confirmed finding last round
-            prev = d / f"findings-r{int(tag[1:]) - 1}.md"
-            if prev.is_file():
-                for lens in re.findall(r"^###\s+F-\d+:.*?Lens:\s*([A-Za-z, -]+)", section(prev.read_text(encoding="utf-8", errors="replace"), 2), re.M):
-                    want += [x for x in re.findall(r"[a-z-]+", lens.lower()) if x in LENSES and x not in want]
+        if kind == "FULL":
+            want = owed_full(d, st, bool(asks.get(i)))[1]
+        else:
+            want = owed_narrow(d, st, int(tag[1:]) - 1 if tag.startswith("r") else None, asks.get(i))
         listed = re.search(r"^\s*-\s*Lenses:\s*(.*)$", section(text, 1), re.M)
         for lens in re.findall(r"[A-Za-z]+", listed.group(1)) if listed else []:
             if lens.lower() in LENSES and lens.lower() not in want:
@@ -1791,6 +1811,30 @@ def qa_review_miss(d, st):
                       "Run a FULL review round with every owed lens first (orchestrator 3.10), or raise AUDIT: "
                       f"Jorge can accept this head with `decide {Path(d).as_posix()} --accept-audit 6 --hash {head} "
                       "--gate '<his answer>'`"])
+
+
+def ship_qa_miss(d, st):
+    """The refusal when a task would enter SHIP with no passing QA on its task branch, else None: what check 3 of the
+    audit accepts (tempo_audit.check_qa). A task from before flow_rules 3 finishes with the checks it started with."""
+    if (int(st.get("flow_rules") or 1) < 3 or st.get("flow") in REPORT_FLOWS or st.get("flow") == "WORKSPACE"
+            or st.get("mode") == "PLAN-ONLY"):
+        return None
+    branch = st.get("task_branch")
+    if branch in (None, "", "NIL"):
+        return ("tempo_state: SHIP needs a passing QA, and the state names no task branch: record it with "
+                f"`set {Path(d).as_posix()} --task-branch <branch>` first")
+    repo, head = task_head(d, branch)
+    if not head:
+        return (f"tempo_state: SHIP needs a passing QA, and {repo.as_posix()} has no branch {branch}: run this in "
+                "the task's repo, or correct the branch with `set --task-branch`")
+    import tempo_audit  # only here: it imports this module
+    why = tempo_audit.qa_miss(d, repo, head)
+    if not why:
+        return None
+    tree = (git(repo, "rev-parse", f"{head}^{{tree}}") or "").strip() or "<tree>"  # check 3 is accepted at the tree
+    return (f"tempo_state: {branch} at {head[:12]} has no passing QA, so it does not move to SHIP: {why}\n"
+            "Run QA (`references/qa.md` 3.11), or, when Jorge accepts this head as it is: "
+            f"`decide {Path(d).as_posix()} --accept-audit 3 --hash {tree} --gate '<his answer>'`")
 
 
 def audit_line(a):
@@ -5048,7 +5092,8 @@ def _prepare(a, d, st):
     if target in ("QA", "SHIP"):  # as the state will be: a `set` can change what is owed in the same write
         new = {k: v for k in ("lane", "mode", "task_branch", "base_commit") if (v := getattr(a, k, None)) is not None}
         new.update({k: getattr(a, k) == "on" for k in ("critical", "pattern", "fast") if getattr(a, k, None)})
-        slow["review"] = lane_miss(d, {**st, **new}, target) or (qa_review_miss(d, {**st, **new}) if target == "QA" else None)
+        refusal = qa_review_miss if target == "QA" else ship_qa_miss
+        slow["review"] = lane_miss(d, {**st, **new}, target) or refusal(d, {**st, **new})
     if a.cmd == "set" and a.critical:
         slow["left_triage"] = any(not str(x.get("state", "TRIAGE/")).startswith("TRIAGE/") for x in events(d))
     if a.cmd == "pr" and a.action == "refresh":
@@ -5383,11 +5428,13 @@ def _edit(a, d, st, slow, out):
             if o:
                 o["took"] = "held"
             print(f"HELD: review round {c['review']} was counted already; review it")
+            out.extra.update(count=c["review"], refused=0)
             out.pause_line = True
             return 0
         if a.counter == "review" and not a.hold and c.get("review_open") == c["review"] and not _round_started(d, c["review"]):
             # the session died after the bump and before the reviewers started: resume runs 3.10.1 again
             print(f"REUSED: review round {c['review']} was counted and never started; review it")
+            out.extra.update(count=c["review"], refused=0)
             out.pause_line = True
             return 0
         if a.counter == "review":
@@ -5403,9 +5450,11 @@ def _edit(a, d, st, slow, out):
         if code:
             if a.counter == "ci" or (a.counter == "review" and code == 2 and not a.hold):
                 c[a.counter] -= 1  # no round ran: `ci-limit` or `review-limit <count + 1>` then gives exactly one more
+            out.extra.update(count=c[a.counter], refused=code)
             print(line)
             out.pause_line = True
             return code
+        out.extra.update(count=c[a.counter], refused=0)
         if a.next:
             st["next"] = a.next.replace("{n}", str(c[a.counter]))
     elif a.cmd == "overlap":

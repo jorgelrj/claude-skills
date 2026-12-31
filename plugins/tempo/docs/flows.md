@@ -8,6 +8,8 @@ Read this to know which stages a task runs, where it stops for you, and what aut
 
 ## The stages
 
+From triage to the end of the task, `tempo_next.py` prints each step from the stored state; the orchestrator skill holds no text for these stages.
+
 | Stage | Agent | Writes | Runs in |
 |---|---|---|---|
 | Triage | `triage` | `task.md` (Task Card): type, clarity check, lane, route | every flow |

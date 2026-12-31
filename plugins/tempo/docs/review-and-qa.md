@@ -79,6 +79,10 @@ A reviewer opens the cited line, walks its own scenario and drops what the code 
 
 `tempo_state.py` refuses to move a task to QA (`set --stage QA`, `log --to QA`) while a review lens it owes never ran in a full round, or code changed after the newest reviewed head. It is the review audit below, run on the task branch, without the order checks. The refusal names each missing lens (`MISSING:`), the files no review saw (`UNREVIEWED:`) and their commits. A review round clears it. Past the review limit, a last fix that no review saw gets one small round outside the limit; what it finds ships as a known risk and opens no new fix. Only a missing lens past the limit asks you (AUDIT), on autopilot too: (a) one more full round, or (b) accept that head, which counts for the audit before the PR as well. `/tempo:qa` and a workspace parent owe no review.
 
+### No ship without a passing QA
+
+`tempo_state.py` refuses to move a task to SHIP (`set --stage SHIP`, `log --to SHIP`) unless the newest QA report passes the head of the task branch, as the audit reads it: every owed criterion PASS, on that tree or with only docs changed since, or through a base update that touched no criterion, or with your accept of audit check 3. The refusal names what is missing. A task started by an older TEMPO, a `/tempo:qa` or `/tempo:investigate` task, a workspace parent and a plan-only task are not checked.
+
 ### The audit
 
 `tempo_audit.py` audits the run read-only, with no agent: right after QA passes, before the PR opens, and before each later push. It checks the decisions autopilot took (none that should have stopped, by the [critical list](flows.md#autopilot)), that every escalation has its answer, QA on that head (a doc-only move keeps the pass, and so does an update onto the base whose only conflict was the docs home's `.acks.json`, which is not retested; a QA comment rendered for that head says so), the reproduction test, the planned docs, the review audit, that a HIGH finding still open has your answer, and in the [fast lane](flows.md#the-fast-lane) its limits. A workspace is audited per child repo.

@@ -50,7 +50,8 @@ if sys.platform == "win32":  # the console code page cannot carry every characte
             _s.reconfigure(encoding="utf-8", errors="replace")
 
 SCRIPTS = Path(__file__).resolve().parent
-MOVED = ("TRIAGE", "EXPLORE", "INVESTIGATE", "REPRODUCE", "ROOT-CAUSE", "SPEC", "HANDOFF", "BUILD", "INTEGRATE")
+MOVED = ("TRIAGE", "EXPLORE", "INVESTIGATE", "REPRODUCE", "ROOT-CAUSE", "SPEC", "HANDOFF", "BUILD", "INTEGRATE",
+         "REVIEW", "QA", "SHIP", "CI-WAIT")
 CLASSES = ("AGREES", "AGREES-ASSUMED", "REGRESSION", "NOT-COMPARABLE")
 SILENT = ("run", "run-end", "land", "notified")  # they move nothing: never the next step
 REPORT_FLOWS = ("QA", "INV")  # they run under their own sections, whatever the stage name
@@ -169,6 +170,63 @@ def _made(events):
     return frozenset(out)
 
 
+def _bumps(state, events, files):
+    """The newest `bump` of each counter; an event of an older TEMPO says whether it was refused only once its round
+    closed, as tempo_facts has it."""
+    out = {}
+    for counter in ("review", "ci"):
+        out[counter] = {}
+        for i in range(len(events) - 1, -1, -1):
+            e = events[i]
+            if e.get("ev") != "bump" or e.get("counter") != counter:
+                continue
+            count = state["counters"].get(counter, 0)
+            if "refused" in e:
+                out[counter] = {"count": e.get("count"), "refused": e["refused"], "position": i}
+            else:
+                closed = f"findings-r{count}.md" in files if counter == "review" else tempo_facts._ci_waited(events, i)
+                out[counter] = {"count": count, "refused": 0, "position": i} if closed else None
+            break
+    return out
+
+
+def _late(state, events, files):
+    """The facts of the stages after the integrate: empty for what was not made, None for what only a file, git or the
+    config says."""
+    def named(pattern):
+        return {f.rpartition("/")[2] for f in files if re.fullmatch(pattern, f)}
+
+    def absent(pattern, value):
+        return None if named(pattern) else value
+
+    positions = tempo_facts._positions(events)
+    n, k = state["counters"]["review"], state["counters"]["qa"]
+    while f"findings-qa-{k}.md" in files:
+        k += 1
+
+    def raw(tag):
+        return {name: positions.get(name) for name in named(rf"review/[a-z]+-{tag}\.md")
+                if name.rpartition("-")[0] in tempo_state.LENSES}
+
+    found = sorted(named(r"findings-qa-\d+\.md"), key=lambda x: int(re.search(r"\d+", x).group()))
+    ci = tempo_facts._ci(Path("/replay/none"), events)  # no folder is there: the files of an open round are unknown
+    return {
+        "ship": dict.fromkeys(tempo_facts.SHIP_KEYS),
+        "review": {"depth": None, "lenses": {"full": None, "narrow": None}, "sensitive": {"full": None, "narrow": None},
+                   "diff_lines": None, "prev_head": None, "fix_lines": None, "raw": raw(f"r{n}"),
+                   "check": {"open": None, "unread": None}, "unreviewed": None},
+        "extra": {"round": k, "raw": raw(f"qa{k}"), "file": found[-1] if found else "",
+                  "head": None if found else "", "high": None if found else 0, "open": None,
+                  "high_files": None if found or named(r"findings-ci-\d+-review\.md") else []},
+        "bumps": _bumps(state, events, files),
+        "findings": absent(r"findings-r\d+\.md", {}), "qa": absent(r"qa-r\d+\.md", {}), "criteria": None,
+        "docs_checks": absent(r"review/docs-delivery-\d+-\d+\.md", {}),
+        "pr_md": {"at": None, "high_open": None} if "pr.md" in files else {},
+        "prs": None if state.get("pr") else [], "ci": {"open": ci["open"], "files": None if ci["open"] else ci["files"]},
+        "subjects": None, "parent_watch": None if state.get("parent") else "",
+    }
+
+
 def _facts(state, events, synced_later):
     """The facts at this point of the log: {} or [] for what was not made yet, None for what a log does not hold."""
     files = _made(events)
@@ -202,7 +260,9 @@ def _facts(state, events, synced_later):
         "runs": tempo_facts.runs_of(events), "log": tempo_facts.log_of(events), "holds": tempo_facts.holds_of(events),
         "fix_round": tempo_facts.fix_round_of(state, events,
                                               lambda source, artifact: (_artifact(artifact), None)),
-        "limits": {"max_parallel_builders": None, "order_check": None}, "git": None,
+        "limits": dict.fromkeys(("max_parallel_builders", "order_check", "review_rounds", "narrow_fix_lines",
+                                 "qa_rounds", "ci_rounds")), "git": None,
+        **_late(state, events, files),
         "integration": later(r"integration(?:-docs-\d+)?\.md", {}), "integrate_run": run, "sync_due": bool(due),
         "names": {"repo": "<repo>", "base_branch": state.get("base_branch"), "task_branch": state.get("task_branch"),
                   "worktree_root": "<worktree_root>", "cfg": "<cfg>"},

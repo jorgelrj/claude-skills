@@ -386,7 +386,7 @@ class Criteria(Task):
         scripts = PLUGIN / "skills" / "orchestrator" / "scripts"
         fill = {"<run>": [sys.executable, str(scripts / "tempo_run.py")], "<crit>": [sys.executable, str(scripts / "tempo_criteria.py")], "<dir>": [str(self.d)], "<repo>": [str(self.repo)],
                 "<git.worktree_root>/<task-id>-int": [str(tree)], "<the worktree QA gets>": [str(tree)], "<the same worktree>": [str(tree)], "<head>": [self.git("rev-parse", "feat/x")], "qa-r<N>.md": ["qa-r1.md"]}
-        for doc in (FAST, PLUGIN / "skills" / "orchestrator" / "SKILL.md"):
+        for doc in (FAST, PLUGIN / "skills" / "orchestrator" / "references" / "qa.md"):
             line = re.search(r"`(<run> [^`]*--label criteria [^`]*)`", doc.read_text(encoding="utf-8"))[1]
             words = [x for w in re.findall(r"<git\.worktree_root>/<task-id>-int|qa-r<N>\.md|<[^>]+>|\S+", line) for x in fill.get(w, [w])]
             r = subprocess.run(words, cwd=self.repo, capture_output=True, text=True, stdin=subprocess.DEVNULL)

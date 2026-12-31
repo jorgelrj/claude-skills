@@ -490,17 +490,6 @@ class FastLane(Case):
                 self.says(fast(stage, "BUG"), f, "RUN to-lane-m", f"set {DIR} --lane M --fast off")
                 self.assertNotEqual(ask(fast(stage, "BUG", keep_lane=True), f)[0], "RUN to-lane-m")
 
-    def test_fast_steps(self):
-        lines = "\n".join(plan.fast_steps(fast("REVIEW"), facts()))
-        self.assertIn(f"{SKILL}/references/fast-lane.md", lines)
-        self.assertIn("steps 5 and 6", lines)
-        self.assertIn(f"python3 {SCRIPTS}/tempo_state.py set {DIR} --lane M --fast off", lines)
-        self.assertIn("HIGH", lines)
-        self.assertIn("after one fix", lines)
-        kept = "\n".join(plan.fast_steps(fast("QA", keep_lane=True), facts()))
-        self.assertNotIn("--fast off", kept)
-        self.assertEqual(plan.fast_steps(task("REVIEW"), facts()), [])
-
 
 def judgement(code, choice):
     return {code: {"choice": choice, "why": "w", "at": ""}}

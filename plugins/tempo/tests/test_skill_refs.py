@@ -22,10 +22,10 @@ import tempo_say  # noqa: E402
 OTHERS = re.compile(r"(?:rubric|review-rules|document-standard|skill|config|qa|resume|architect|builder|integrator|reviewer|"
                     r"triage|campaign|fleet|HANDOFF|SPEC|AMEND|PLAN|MERGE|before|TEMPO|older than)(?: step)?s?,? *§? *$")
 NUMBER = re.compile(r"(?<![\w.#/-])(\d+(?:\.\d+)+)(?![\w%])")
-LIMIT = 153_000
-FLOOR = 888  # 20 below the citations counted after the sections left the skill
+LIMIT = 82_000
+FLOOR = 841  # 20 below the citations counted after the sections left the skill
 
-# Every rule of each section that left SKILL.md (§2, §3, 3.1 to 3.9.1, 3.13, 3.14, §9) and of the four files under
+# Every rule of each section that left SKILL.md (§2, §3, 3.1 to 3.14, §9, §10, §11) and of the four files under
 # references/ that were trimmed with them: a numbered rule by its number, a bullet by its section and first words, a
 # sentence that mixed a condition and a judgement by two entries. Written from the text as it was before the removal,
 # not from the ledger, so that a rule the ledger lacks is found.
@@ -62,6 +62,27 @@ MOVED_RULES = """
 3.1.1 Agents; 3.1.1 Fit; 3.1.1 Fit conditions; 3.1.1 Brief; 3.1.1 Criteria lines; 3.1.1 Build; 3.1.1 Limits
 3.1.1.4; 3.1.1.4 LANE: S; 3.1.1.4 LANE: M; 3.1.1 Review; 3.1.1 Criteria; 3.1.1 Move to M; 3.1.1 Move at repro
 3.1.1 Move at review
+3.10; 3.10.1; 3.10.2; 3.10.3; 3.10.3.1; 3.10.3.2; 3.10.3.3; 3.10.4; 3.10.4 Depth; 3.10.4 The previous round head
+3.10.4 Call one reviewer; 3.10.4 Empty diff; 3.10.4 READING; 3.10.4 Replies; 3.10.4 Bug flow; 3.10.4 The SPEC reviewer
+3.10.4 Findings file; 3.10.4.1 INCOMPLETE; 3.10.4.2 CHECK; 3.10.4 Its last line; 3.10.4 A NEW; 3.10.4 Set aside
+3.10.5; 3.10.5.1; 3.10.5.2; 3.10.5.2.1; 3.10.5.2.2; 3.10.5.3; 3.10.5.4; 3.10.6; 3.10.6.0; 3.10.6.1; 3.10.6.1.1
+3.10.6.2; 3.10.6.3; 3.10.6.4; 3.10.7
+3.11; 3.11 Reviewed head; 3.11 QA starts; 3.11 Stop a void QA; 3.11 Depth after; 3.11 Docs sweep; 3.11 Docs delivery
+3.11 Check; 3.11 Apply; 3.11 A lost session; 3.11 Fallback; 3.11 QA not PASS; 3.11 Other layers
+3.11 Then status once more; 3.11 Criteria; 3.11 Call qa; 3.11 QA checks each criterion; 3.11 IF FAIL
+3.11 Kinds of not-PASS; 3.11 A BLOCKED criterion; 3.11 S feature lane; 3.11 Sensitive; 3.11 Audit after QA
+3.11 QA docs notes
+3.12; 3.12 Card check; 3.12 Docs check; 3.12 Write pr.md; 3.12 SHIP SHALL NOT run; 3.12 Doc-only move
+3.12 QA evidence; 3.12 Assumptions; 3.12 Ticket lines not built; 3.12 Autopilot decisions
+3.12 pr.md is the internal record; 3.12 PR; 3.12 Outward text; 3.12 Bodies go in files; 3.12 Fold fixes
+3.12 Task branch name; 3.12 Existing PR; 3.12 Work below; 3.12 Run the dupes check; 3.12 IF pushing; 3.12 Audit
+3.12 PR size; 3.12 Once the PR is open; 3.12 Required approvals; 3.12 CI-WAIT; 3.12 Teardown first
+3.12 Finish the task; 3.12 More PRs; 3.12 state set stage DONE; 3.12 Final message
+3.12.1; 3.12.1.0; 3.12.1.1; 3.12.1.1.1; 3.12.1.2; 3.12.1.2.1; 3.12.1.2.2; 3.12.1.2.3; 3.12.1.2.4; 3.12.1.2.5
+3.12.1.2.6; 3.12.1.2.7; 3.12.1.2.8; 3.12.1.3; 3.12.1.4; 3.12.1.5
+3.12.2; 3.12.2.1; 3.12.2.1.1; 3.12.2.2; 3.12.2.2.1; 3.12.2.2.2; 3.12.2.2.3; 3.12.2.3; 3.12.2.4; 3.12.2.5; 3.12.2.6
+3.12.2.7; 3.12.3
+10; 10.1; 10.2; 10.3; 10.4; 10.5; 10.6; 10.7; 10.7.1; 10.8; 10.9; 11; 11.1; 11.2; 11.2.1; 11.3
 """
 MOVED_RULES = [x.strip() for line in MOVED_RULES.strip().splitlines() for x in line.split(";")]
 
@@ -146,13 +167,64 @@ test_flow_build.Integrate.a_pass_on_another_head_moves_the_overlap_first: 3.9.1.
 test_flow_build.Integrate.a_run_that_goes_on_is_waited_for: 3.9.1 Resume
 test_state.Overlap.only_a_report_of_the_open_head_passes_it: 3.9.1.6 Refused
 test_flow_build.FastLane.a_passed_integrate_runs_the_limits_first: 3.1.1.4
+test_flow_review.Review.count_round: 3.10.1
+test_flow_review.Review.loop_limit: 3.10.2
+test_flow_review.Review.round_kind: 3.10.3; 3.10.3.1; 3.10.3.3
+test_flow_review.Review.reviewers_per_lane_and_slice: 3.10.4
+test_flow_review.Review.high_check_and_merge: 3.10.4.2 CHECK; 3.10.4 Findings file
+test_flow_review.Routing.fix_chain: 3.10.5.1
+test_flow_review.Routing.reading: 3.10.5.2.2
+test_flow_review.Routing.pass_and_undo: 3.10.5
+test_flow_review.Routing.hard_stop_by_a_refused_bump: 3.10.6
+test_flow_review.Routing.extra_round_after_the_last_fix: 3.10.6.2
+test_flow_review.Routing.extra_round_again_after_a_qa_fail: 3.10.6.4
+test_flow_review.Routing.loop_limit_ship: 3.10.6.1
+test_flow_review.Routing.a_refused_pass_has_a_way_to_the_next_round: 3.10.6.2 Log
+test_flow_review.AfterQa.ask_gate_and_audit: 3.10.6.1.1
+test_flow_review.FastLane.to_lane_m: 3.1.1.5
+test_flow_review.Qa.criteria_script_then_one_agent: 3.11 Criteria
+test_flow_review.AfterQa.docs_status_starts_qa_beside_it: 3.11 QA starts; 3.11 Check
+test_flow_review.Qa.a_report_of_another_head_or_round_does_not_count: 3.11 Head
+test_flow_review.Qa.fail: 3.11 IF FAIL
+test_flow_review.Qa.blocked_and_its_way_out: 3.11 BLOCKED
+test_flow_review.Qa.known_limit: 3.11 KNOWN-LIMIT
+test_flow_review.Qa.loop_limit: 3.11 Limit
+test_flow_review.AfterQa.audit_then_pass: 3.11 Audit after QA
+test_flow_review.AfterQa.delivery_no_second_qa_and_no_third_delivery: 3.11 Apply; 3.11 Once more
+test_flow_review.AfterQa.fallback_and_notes: 3.11 Fallback; 3.11 Notes
+test_flow_review.Qa.a_sensitive_script_report_owes_the_qa_agent: 3.11 Sensitive
+test_flow_review.Void.stop_qa: 3.11 Stop a void QA
+test_flow_ship.Ship.card_news: 3.12 Card check
+test_flow_ship.Ship.docs_check: 3.12 Docs check
+test_flow_ship.Ship.qa_again_when_code_moved_after_qa: 3.12 QA on the head
+test_flow_ship.Ship.repro_guard: 3.12 Repro guard
+test_flow_ship.Ship.pr_md: 3.12 pr.md
+test_flow_ship.Ship.gate_pr: 3.12 HIGH risk
+test_flow_ship.Ship.fold: 3.12 Fold fixes
+test_flow_ship.Ship.re_ship_with_an_open_pr: 3.12 Existing PR
+test_flow_ship.Ship.first_push: 3.12 Work below; 3.12 Dupes
+test_flow_ship.Ship.push_of_a_tempo_branch_renames_it_first: 3.12 Branch name
+test_flow_ship.Ship.audit: 3.12 Audit
+test_flow_ship.Ship.open_pr: 3.12 PR
+test_flow_ship.Ship.qa_comment: 3.12.2.1
+test_flow_ship.Ship.after_pr: 3.12 Once the PR is open; 3.12 Required approvals
+test_flow_ship.Ship.ci_wait: 3.12 CI-WAIT
+test_flow_ship.End.order: 3.12 Teardown first; 3.12 Finish the task; 10.5
+test_flow_ship.End.flags: 3.12 Done; 11.1; 11.2; 11.2.1
+test_flow_ship.CiWait.parent: 3.12.1 Workspace child
+test_flow_ship.CiWait.watch: 3.12.1.1; 3.12.1.1.1; 3.12.1.0
+test_flow_ship.CiWait.merged_closed_stuck_error: 3.12.1.2; 3.12.1.2.2
+test_flow_ship.CiWait.refused_bump: 3.12.1.2 CI-STUCK
+test_flow_ship.CiWait.round_push_goes_through_the_audit: 3.12.1.3
+test_state.ReviewAudit.qa_is_refused_while_a_lens_is_missing: 3.11 Reviewed head
+test_state.ShipNeedsQa.no_report_a_fail_a_blocked_and_a_missing_criterion_are_refused: 3.12 SHIP SHALL NOT run
 """.strip().splitlines():
     name, _, listed = test.partition(": ")
     TESTED.update({x.strip(): name for x in listed.split(";")})
 
 # Sections that SKILL.md no longer holds, heading or text.
-GONE = ("2", "3", "3.1", "3.1.1", "3.2", "3.3", "3.4", "3.5", "3.6", "3.6.1", "3.7", "3.8", "3.9", "3.9.1", "3.13",
-        "3.14", "9")
+GONE = ("2", "3", "3.1", "3.1.1", "3.2", "3.3", "3.4", "3.5", "3.6", "3.6.1", "3.7", "3.8", "3.9", "3.9.1", "3.10",
+        "3.10.7", "3.11", "3.12", "3.12.1", "3.12.2", "3.12.3", "3.13", "3.14", "9", "10", "11")
 
 
 def holds(text, key):
@@ -267,7 +339,8 @@ class Ledger(unittest.TestCase):
     """`RULES` holds each rule that left the skill: its number, kind, place and words."""
 
     def test_every_row_has_a_kind_words_and_a_place_that_is_there(self):
-        modules = ("tempo_flow", "tempo_flow_plan", "tempo_flow_build", "tempo_say", "tempo_state")
+        modules = ("tempo_flow", "tempo_flow_plan", "tempo_flow_build", "tempo_flow_review", "tempo_flow_ship", "tempo_say",
+                   "tempo_state")
         for n, rule in tempo_flow.RULES.items():
             with self.subTest(n):
                 self.assertIn(rule.kind, ("CHECK", "REFUSE", "PRINT", "JUDGE", "AGENT", "DROP"))
@@ -314,10 +387,41 @@ class Ledger(unittest.TestCase):
                     self.assertTrue(holds(text, key) or head == key and re.search(rf"(?m)^#{{2,4}} {re.escape(head)} ", text))
         self.assertGreater(seen, 30)
 
+    def test_every_rule_a_late_step_cites_is_in_its_file(self):
+        """The stage rules after the integrate name a file and a rule of it: `_ref(t, "review.md", "3.10.5")`."""
+        files = {"_ship_ref": "ship.md", "_ci_ref": "ci-rounds.md", "_watch_ref": "pr-watch.md"}
+        cited_in = []
+        for module in ("tempo_flow_review.py", "tempo_flow_ship.py"):
+            source = (ORCH / "scripts" / module).read_text(encoding="utf-8")
+            cited_in += re.findall(r"""_ref\(t, ["']([\w-]+\.md)["'], ["']([^"']+)["']\)""", source)
+            cited_in += [(files[f], x) for f, x in re.findall(r"""(_ship_ref|_ci_ref|_watch_ref)\(t, ["']([^"']+)["']\)""", source)]
+        self.assertGreater(len(cited_in), 60)
+        for name, rule in cited_in:
+            text = (REFERENCES / name).read_text(encoding="utf-8")
+            number, _, rest = re.sub(r" \(.*\)$", "", rule).partition(" ")
+            both = re.match(r"and (\d+(?:\.\d+)+)$", rest)
+            if name == "fast-lane.md" or number.startswith("step"):
+                keys = []  # a step of the file's own list
+            elif re.match(r"steps? ", rest):
+                keys = [f"{number} {rest}"]
+            else:
+                keys = [number, both[1]] if both else [f"{number} {rest}".strip()]
+            for key in keys:
+                with self.subTest(f"{name} {key}"):
+                    step = re.match(r"(\S+) steps? (\S+)$", key)
+                    head = key.partition(" ")[0]
+                    heading = re.search(rf"(?m)^#{{2,4}} {re.escape(head)}[ ,]", text)
+                    if step:
+                        full = f"{step[1]}.{step[2]}"
+                        self.assertTrue(holds(text, full) or heading, key)
+                    else:
+                        self.assertTrue(holds(text, key) or head == key and heading, key)
+
     def test_every_file_and_rule_a_step_names_in_its_text_is_there(self):
         """Also the places a step writes without `ref` or `read`: `SKILL.md §4.2 step 1.1.3`, `split-tasks.md 9.3`."""
         named = []
-        for module in ("tempo_flow_plan.py", "tempo_flow_build.py", "tempo_say.py"):
+        for module in ("tempo_flow_plan.py", "tempo_flow_build.py", "tempo_flow_review.py", "tempo_flow_ship.py",
+                       "tempo_say.py"):
             lines = (ORCH / "scripts" / module).read_text(encoding="utf-8").split("# ---------- the ledger ----------")[0]
             for name, number, step in re.findall(
                     r"(SKILL\.md|[a-z-]+\.md)`?,? \(?§?(\d+(?:\.\d+)+)(?: steps? (\d+(?:\.\d+)*))?", lines):
@@ -331,7 +435,7 @@ class Ledger(unittest.TestCase):
                                 or re.search(rf"(?m)^#{{2,4}} {re.escape(number)} ", text))
 
     def test_each_check_and_refusal_names_its_test(self):
-        rules = {**tempo_flow.tempo_flow_plan.RULES, **tempo_flow.tempo_flow_build.RULES}
+        rules = tempo_flow.RULES
         self.assertEqual(sorted(TESTED), sorted(n for n, r in rules.items() if r.kind in ("CHECK", "REFUSE")))
         classes = {}
         for n, name in TESTED.items():
@@ -360,6 +464,58 @@ class Ledger(unittest.TestCase):
                       "- Call `triage` with", "- Repro guard.", "4. Build: call `builder`", "Merge only. The `<int>` call",
                       "Read `references/plan-only.md`", "Read `references/split-tasks.md`", "Read `references/explain.md`: it"):
             self.assertNotIn(words, text)
+
+
+class MovedWhole(unittest.TestCase):
+    """The rules that left the skill are whole where they are now, and say what the printed step does."""
+    NEW = ("review.md", "qa.md", "ship.md", "pr-watch.md", "teardown.md")
+
+    def read(self, name):
+        return (REFERENCES / name).read_text(encoding="utf-8")
+
+    def test_no_sentence_is_cut_in_two(self):
+        ship = self.read("ship.md")
+        for words in ('It reviews better split by sub-task or slice.", in `pr.language`), and to the final message.',
+                      "TEMPO never approves, and GitHub takes none from the PR's own author.\" to the final message",
+                      '"The same rule holds for each open PR below it."'):
+            self.assertIn(words, ship)
+        odd = [f"{name}:{n}" for name in self.NEW for n, line in enumerate(self.read(name).splitlines(), 1)
+               if line.count('"') % 2]
+        self.assertEqual(odd, [])
+
+    def test_the_approvals_are_those_of_the_branch_the_step_reads(self):
+        self.assertIn("`<pr.base>` here is the base `RUN after-pr` prints", self.read("ship.md"))
+        self.assertIn("the branch the stack merges into", self.read("ship.md"))
+
+    def test_the_lease_holds_the_head_tempo_pushed_last(self):
+        rule = next(x for x in self.read("pr-watch.md").splitlines() if x.startswith("3.12.1.3 "))
+        self.assertIn("the head TEMPO pushed last", rule)
+        self.assertNotIn("the pushed head from `gh pr view", rule)
+        for words in ("somebody else's", "push nothing and raise CI-STUCK", "merge-base --is-ancestor"):
+            self.assertIn(words, rule)
+        safety = (PLUGIN / "docs" / "safety.md").read_text(encoding="utf-8")
+        self.assertIn("with a lease on the head TEMPO pushed last", safety)
+
+
+    def test_a_report_the_script_writes_is_told_by_its_label(self):
+        rule = next(x for x in self.read("qa.md").splitlines() if x.startswith("- Criteria a command proves."))
+        self.assertIn("--label criteria", rule)
+        self.assertIn("the engine tells the writer of a report by that label", rule)
+        fast = [x for x in self.read("fast-lane.md").splitlines() if "-- <crit> <dir>" in x]
+        self.assertTrue(fast)
+        for line in fast:
+            self.assertIn("the engine tells the writer of a report by that label", line)
+
+    def test_an_accept_of_check_3_ends_a_round_that_did_not_pass(self):
+        rule = next(x for x in self.read("qa.md").splitlines() if x.startswith("- Kinds of not-PASS"))
+        self.assertIn("Jorge's accept of check 3 at the head ends a BLOCKED or FAIL round", rule)
+
+    def test_one_more_round_on_a_high_risk_gets_its_file_and_keeps_the_limit(self):
+        rule = next(x for x in self.read("review.md").splitlines() if "3.10.6.1.1 A HIGH known risk" in x)
+        option = rule[rule.rindex("(b) "):rule.rindex("(c) ")]
+        for words in ("hand out the file that holds the HIGH", "a CI round's review file included",
+                      "never lower the limit"):
+            self.assertIn(words, option)
 
 
 class Texts(unittest.TestCase):

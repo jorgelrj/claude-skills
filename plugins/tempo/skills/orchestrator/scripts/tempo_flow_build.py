@@ -350,6 +350,12 @@ def _round(t):
     return fix, {k: v for k, v in orders.items() if k in t.depth}
 
 
+def _fix_files(fix):
+    """The findings files of the fix round, for an agent's inputs: the one logged alone when the facts name no others."""
+    names = fix.get("files") or ([fix["file"]] if fix["file"] else [])
+    return [one(x) for x in names]
+
+
 def _needs_amend(t, fix, key, what):
     return fix["source"] == "QA" or not what["small"]
 
@@ -362,7 +368,7 @@ def amend_findings(t):
     if not keys or t.architect_after(fix["position"]) or t.labelled("architect"):
         return None
     what = [f"{k}: {one(x)}" for k in keys for x in orders[k]["what"]]
-    do = [*what, t.architect([one(fix["file"])], keys), f"read {t.facts['skill']}/SKILL.md §3.10 step 5.3"]
+    do = [*what, t.architect(_fix_files(fix), keys), f"read {t.facts['skill']}/references/review.md, 3.10.5.3"]
     return ("AGENT amend-findings", do, f"start it, then {t.started('architect')}",
             f"the {fix['source']} failure of {', '.join(keys)} is not a small fix")
 
@@ -404,7 +410,7 @@ def fix(t):
             keys.append(k)
     if not keys:
         return None
-    inputs = [one(round_["file"])] if round_["file"] else []
+    inputs = _fix_files(round_)
     do = [f"{k}: {'; '.join(one(x) for x in orders[k]['what'])}. {_prepare_fix(t, round_, k)}; then "
           f"{_fix_prompt(t, k, inputs)}" for k in keys]
     then = ("continue the builder that built each order (--again on its prompt), or start a new one, then "
@@ -924,7 +930,7 @@ def review_beside(t):
     if not overlap or overlap.get("took"):
         return None
     head = _overlap(t)[:7]
-    do = [f"start the review round on {head} by {t.facts['skill']}/SKILL.md §3.10: {cmd(t.state_cmd('bump', 'review'))}, "
+    do = [f"start the review round on {head} by {t.facts['skill']}/references/review.md (3.10): {cmd(t.state_cmd('bump', 'review'))}, "
           f"then the reviewers, each with --field 'integrate=RUNNING on {head}'"]
     run = t.facts["integrate_run"]
     if run.get("status") == "running":

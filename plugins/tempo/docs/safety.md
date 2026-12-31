@@ -8,7 +8,7 @@ Read this before you install TEMPO on a machine or a repo you care about. It lis
 
 - It never merges a PR. You do, or your CI does.
 - It never pushes to the base branch, and never pushes a local `tempo/` work branch.
-- It force-pushes only its own task branch, with a lease on the PR's head (`--force-with-lease`). A rejected lease stops the task (CI-STUCK).
+- It force-pushes only its own task branch, with a lease on the head TEMPO pushed last (`--force-with-lease`). Another commit on the PR, or a rejected lease, stops the task (CI-STUCK).
 - It deletes a remote branch only inside `tempo_branches.py finish`: the task's own task and slice branches, once their PR merged or closed with the content in the base, with a lease on the PR's head. Any other remote delete is HARD-TO-UNDO and asks you.
 - It never commits its own files: `.tempo/` is in `.git/info/exclude`.
 - It never switches your checkout. When your checkout is on another branch, agents read a separate worktree of the base.
@@ -16,6 +16,10 @@ Read this before you install TEMPO on a machine or a repo you care about. It lis
 - It never puts a local `T-NNN` id, a `.tempo/` path or a work-order name in a branch, commit, PR, issue or tracker.
 
 Protect the base branch on the forge too (no direct pushes, no force pushes, PRs required). The hooks below guard against mistakes; they are not a security boundary.
+
+## The state refuses a ship without QA
+
+`tempo_state.py` refuses a move to SHIP when the task branch has no passing QA report for its head ([review-and-qa.md](review-and-qa.md#no-ship-without-a-passing-qa)). Like the QA and review refusals, it is a check in the script, not an instruction to the model.
 
 ## The hooks
 

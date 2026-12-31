@@ -1,6 +1,6 @@
 # TEMPO engine design
 
-The design of the TEMPO engine (the plan's part 4: N22, N23, N24, N25, and #397, called `brief-source` here), and what a main session costs before it. N22, N23 and `brief-source` are built; the rest are not. `docs/tempo-v2-plan.md` is older input on the same idea and is not followed.
+The design of the TEMPO engine (the plan's part 4: N22, N23, N24, N25, and #397, called `brief-source` here), and what a main session costs before it. N22, N23, N24 and `brief-source` are built; N25 is not. `docs/tempo-v2-plan.md` is older input on the same idea and is not followed.
 
 ## 1 Goal and limits
 
@@ -171,7 +171,7 @@ WHY: the status is DONE.
 
 ## 4 How tempo_flow.py decides
 
-- `tempo_flow.py` holds `next_action(state, facts)`. It does no input or output, so each rule has a unit test with a made-up state. The rules of TRIAGE to HANDOFF and of the fast lane are in `tempo_flow_plan.py`, those of BUILD and INTEGRATE in `tempo_flow_build.py`, pure too; `tempo_facts.py` gathers what they read, the events and the config among it.
+- `tempo_flow.py` holds `next_action(state, facts)`. It does no input or output, so each rule has a unit test with a made-up state. The rules of TRIAGE to HANDOFF and of the fast lane are in `tempo_flow_plan.py`, those of BUILD and INTEGRATE in `tempo_flow_build.py`, those of REVIEW and QA in `tempo_flow_review.py` and those of SHIP, CI-WAIT and the end of a task in `tempo_flow_ship.py`, pure too; `tempo_facts.py` gathers what they read, the events and the config among it.
 - `tempo_next.py` gathers the facts, all read-only: the state (`tempo_state.read_stored`, and `read_by_marker` for a moved folder), whether the folder is claimed, the artifacts in the task folder, and git refs (`rev-parse`, `diff-tree`, `merge-base`, with optional locks off). It writes nothing.
 
 Order of precedence. The first that holds answers:
@@ -210,6 +210,19 @@ A task started on the released version resumes:
 
 A claimed folder with no state answers `RUN init`. This closes the gap where a compaction between the claim and `init` leaves no trace of the task. The request's flags live only in the conversation until `init`, so `DO:` says to take them from the request. The start steps before the claim have no task folder to ask about; they stay in the skill as a short block.
 
+### The stages after the integrate (N24)
+
+REVIEW, QA, SHIP and CI-WAIT are moved. A workspace parent at one of them is still answered `READ`, with `references/workspaces.md`. No rule of the four reads the Next action: what resume read in its prefix is now a fact or a judgement, and the commands still write the same `--next` strings for the scripts that read them.
+
+| Prefix or memory | What the engine reads |
+|---|---|
+| `CI round <N>:` | the open CI round: a `bump ci` that was not refused and no `ci-round:<N>` |
+| `AUDIT answered ->` | the answered AUDIT escalation with the newest `audit` or `ship-audit` judgement |
+| `CI-WAIT: post QA` | a passing QA with no `qa-comment:r<M>@<head>` |
+| `Workspace 6.8` | the parent's `children-watch` |
+
+The judgement codes of these stages are `round-kind`, `card-news`, `loop-limit`, `fix-chain`, `reading`, `gate-pr`, `known-risks`, `docs-status`, `docs-fix`, `docs-deliver`, `audit`, `ship-audit`, `fold`, `pushed`, `qa-comment`, `after-pr`, `ci-verdict`, `ci-round` and `children-watch`. A new task stores `flow_rules` 3, which the SHIP refusal needs.
+
 ## 5 How each moved rule is kept
 
 Each rule of a section that a piece removes gets exactly one kind:
@@ -226,7 +239,7 @@ Each rule of a section that a piece removes gets exactly one kind:
 - Many sentences mix a condition a script can check with a judgement. Such a sentence is split into two rules first.
 - A moved rule keeps its number as its id, in a `RULES` registry in `tempo_flow.py`: number, kind, where it now is, and the rule's words in short. A bullet with no number gets its section and its first words (`3.4 Repro guard`). The place is a function of an engine module (`tempo_flow`, `tempo_flow_plan`, `tempo_flow_build`, `tempo_say`; `tempo_state` for a REFUSE), a file under `references/`, `agents/` or `hooks/`, or `NIL` for a DROP. The registry is so the ledger. `plugins/tempo/tests/test_skill_refs.py` accepts a cited number that it finds there, so existing citations stay valid. Its floor on the number of citations in the skill (more than 700) is lowered as text leaves.
 - A piece deletes a section only with a ledger row for every rule in it: the rule's number, its words, its kind and the test or place that holds it. The inventory below lists the main rules per section; it is not that ledger.
-- N24 adds a `tempo_state.py` refusal of the move to SHIP without a passing QA, if a test first shows that nothing refuses it. Today the move to QA and SHIP is checked for the fast lane's limits, and only the move to QA for missing reviews (`tempo_state.py`, `_prepare`, near line 4990).
+- N24 added a `tempo_state.py` refusal of the move to SHIP without a passing QA, after a test showed that nothing refused it. Before it, the move to QA and SHIP was checked for the fast lane's limits, and only the move to QA for missing reviews (`tempo_state.py`, `_prepare`, near line 4990).
 
 Inventory per skill section:
 
@@ -314,6 +327,28 @@ On a copy of one machine's store (69 tasks), by stage, after the rows of `tempo_
 - In BUILD and INTEGRATE every step that agrees is `WAIT agents` beside a running agent, which shows only that the engine waits. No rule that reads git was tried. The rows turned 241 REGRESSION steps of BUILD and 109 of INTEGRATE into NOT-COMPARABLE: they are not checked either.
 - What checks BUILD and INTEGRATE is `plugins/tempo/tests/test_flow_build.py`, the seeded walk of `plugins/tempo/tests/test_next.py` and one real task per lane, S, M and L, that reached a passing integrate. EXPLORE, ROOT-CAUSE and SPEC are checked by `test_flow_plan.py` and, where the walk and the real runs pass through them, by those.
 - No real run held a split task or a workspace child, so their TRIAGE steps rest on `test_flow_plan.py`.
+
+### Result for N24
+
+On a copy of one machine's store, by stage, after the rows of `tempo_replay_explained.py` (INVESTIGATE has no step in this store, so it has no row):
+
+| Stage | AGREES | AGREES-ASSUMED | REGRESSION before rows | REGRESSION after rows | NOT-COMPARABLE |
+|---|---|---|---|---|---|
+| TRIAGE | 147 | 0 | 0 | 0 | 115 |
+| EXPLORE (NOT SHOWN) | 44 | 0 | 0 | 0 | 51 |
+| REPRODUCE | 45 | 0 | 0 | 0 | 23 |
+| ROOT-CAUSE (NOT SHOWN) | 23 | 0 | 0 | 0 | 66 |
+| SPEC (NOT SHOWN) | 93 | 0 | 0 | 0 | 129 |
+| HANDOFF | 76 | 0 | 0 | 0 | 72 |
+| BUILD (NOT SHOWN) | 623 | 0 | 0 | 0 | 1044 |
+| INTEGRATE (NOT SHOWN) | 270 | 0 | 0 | 0 | 523 |
+| REVIEW (NOT SHOWN) | 396 | 0 | 94 | 0 | 671 |
+| QA (NOT SHOWN) | 86 | 0 | 22 | 0 | 159 |
+| SHIP (NOT SHOWN) | 105 | 0 | 62 | 0 | 328 |
+| CI-WAIT (NOT SHOWN) | 34 | 0 | 5 | 0 | 95 |
+
+- The replay did not check REVIEW, QA, SHIP or CI-WAIT. Their rules read git, the config and the contents of documents, which no log holds, so a step that agrees is mostly `WAIT agents` beside a running agent. The rows turned their 183 REGRESSION steps, all `WAIT agents` answers, into NOT-COMPARABLE: they are not checked either.
+- What checks them is `plugins/tempo/tests/test_flow_review.py`, `test_flow_ship.py` and the seeded walk from REVIEW to DONE in `test_next.py`. A real PR, the CI watch and its rounds, the QA comment, a split task and a workspace child were run by no real task.
 
 ## 7 Which piece removes each section
 

@@ -147,6 +147,57 @@ class Classes(unittest.TestCase):
         self.assertEqual(self.one(busy, tempo_replay.decide), Counter({("TRIAGE", "AGREES"): 2}))
 
 
+class Late(unittest.TestCase):
+    """The facts of the four stages after the integrate: there or not from the log, unknown where only a file says."""
+
+    def seen(self, events):
+        out = []
+        tempo_replay.replay([{"folder": "T", "events": events}],
+                            lambda s, f: out.append((s["stage"], f)) if s["stage"] in ("REVIEW", "QA", "SHIP") else None)
+        return out
+
+    def test_every_stage_with_a_rule_is_replayed(self):
+        self.assertEqual(set(tempo_replay.MOVED), set(tempo_replay.tempo_flow.STAGES))
+
+    def test_every_fact_a_late_stage_needs_is_built(self):
+        needs = {**tempo_replay.tempo_flow.tempo_flow_review.NEEDS, **tempo_replay.tempo_flow.tempo_flow_ship.NEEDS}
+        state = tempo_replay._new_state(init())
+        facts = tempo_replay._facts(state, [init()], False)
+        for stage, names in needs.items():
+            self.assertEqual([n for n in names if n not in facts], [], stage)
+        self.assertEqual((facts["findings"], facts["qa"], facts["pr_md"], facts["docs_checks"], facts["prs"]),
+                         ({}, {}, {}, {}, []))
+        self.assertEqual(set(facts["ship"].values()), {None})
+        self.assertIsNone(facts["criteria"])
+        self.assertIsNone(facts["subjects"])
+        self.assertEqual(facts["extra"]["high_files"], [])
+
+    def test_what_only_a_file_holds_is_unknown_once_the_file_is_there(self):
+        review = "REVIEW/RUNNING"
+        events = [init(), ev("log", review, stage="INTEGRATE", artifact="integration.md", result="PASS", to="REVIEW"),
+                  ev("bump", review, counter="review", count=1, refused=0),
+                  ev("agent", review, action="start", id="a1", label="reviewer-spec-r1", output="review/spec-r1.md"),
+                  ev("agent", review, action="done", id="a1"),
+                  ev("log", "QA/RUNNING", stage="REVIEW", artifact="findings-r1.md", result="PASS", to="QA"),
+                  ev("set", "QA/RUNNING")]
+        stage, facts = self.seen(events)[-1]
+        self.assertEqual(stage, "QA")
+        self.assertIsNone(facts["findings"])
+        self.assertEqual(facts["bumps"]["review"], {"count": 1, "refused": 0, "position": 2})
+        self.assertEqual(facts["review"]["raw"], {"spec-r1.md": 3})
+        self.assertIsNone(facts["review"]["lenses"]["full"])
+        extra = self.seen([*events[:-1], ev("agent", "QA/RUNNING", action="start", id="a2", label="reviewer-spec-qa0",
+                                            output="findings-qa-0.md"),
+                           ev("agent", "QA/RUNNING", action="done", id="a2"), events[-1]])[-1][1]["extra"]
+        self.assertEqual(extra["file"], "findings-qa-0.md")
+        self.assertIsNone(extra["high_files"])  # whether it holds a HIGH is in its text
+        ci = self.seen([*events[:-1], ev("agent", "QA/RUNNING", action="start", id="a3", label="reviewer-spec-ci1",
+                                         output="findings-ci-1-review.md"),
+                        ev("agent", "QA/RUNNING", action="done", id="a3"), events[-1]])[-1][1]["extra"]
+        self.assertEqual(ci["file"], "")  # no Extra round's file
+        self.assertIsNone(ci["high_files"])  # a CI round's review may hold a HIGH
+
+
 class Base(unittest.TestCase):
     second = [init(), ev("set", next="y")]  # the engine would start triage here: one regression
 

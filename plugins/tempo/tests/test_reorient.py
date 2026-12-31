@@ -75,11 +75,10 @@ class Reorient(unittest.TestCase):
         text = self.context(self.run_hook())
         self.assertIn("- T-001 (", text)
         self.assertIn("stage REVIEW", text)
-        self.assertIn("§3.10", text)
-        self.assertIn("§3.10 and §4", text)
-        self.assertNotRegex(text, r"§2\b")
-        for name in ("after-stage.md", "build.md", "integrate.md"):
-            self.assertIn(f"skills/orchestrator/references/{name}", text)
+        line = next(x for x in text.splitlines() if x.startswith("- T-001 ("))
+        self.assertNotIn("§", line)  # the engine has a rule for the stage: no section is left to read
+        self.assertIn("tempo_next.py", line)
+        self.assertIn("skills/orchestrator/references/after-stage.md", line)
         self.assertIn(f"tempo_state.py show {d.as_posix()}", text)
         self.assertNotIn("state.md", text)
         self.assertIn("Next action: REVIEW round 2", text)
@@ -120,7 +119,8 @@ class Reorient(unittest.TestCase):
         self.assertNotIn("§3.11", lines["QA-AV-1"])
         self.assertIn("§13 and §4", lines["INV-AV-2"])
         self.assertNotIn("§3.3", lines["INV-AV-2"])
-        self.assertIn("§3.11 and §4", lines["T-003"])
+        self.assertNotIn("§", lines["T-003"])  # the feature flow's QA is answered by its rule
+        self.assertIn("tempo_next.py", lines["T-003"])
         for line in lines.values():
             self.assertIn("references/after-stage.md", line)
 
@@ -137,8 +137,8 @@ class Reorient(unittest.TestCase):
     def test_waiting_task_names_its_question(self):
         self.task("T-001", "REVIEW", "WAITING-ON-JORGE", waiting="esc-1.md", autopilot=True)
         text = self.context(self.run_hook())
-        self.assertIn("§3.10, §4.5 and §4", text)
-        self.assertIn("ask again only as §4.2 says", text)
+        self.assertNotIn("§3.10", text)
+        self.assertIn("that command says how to ask again", text)
         self.assertIn("waits on Jorge", text)
         self.assertIn("esc-1.md", text)
 
@@ -164,7 +164,7 @@ class Reorient(unittest.TestCase):
         self.task("T-001", "CI-WAIT")
         self.task("W-1", "JOINT-QA", root=self.tmp)
         text = self.context(self.run_hook(cwd=self.repo / "src"))
-        self.assertIn("§3.12.1", text)
+        self.assertNotIn("§3.12", text)
         self.assertIn("§6.7", text)
         self.assertLess(text.index("- T-001 ("), text.index("- W-1 ("))  # nearest first
 
@@ -182,9 +182,8 @@ class Reorient(unittest.TestCase):
         self.task("W-1", "REPOS", root=self.tmp)
         lines = {l.split(" ")[1]: l for l in self.context(self.run_hook()).splitlines() if l.startswith("- ")}
         found = {t: re.findall(r"/references/([\w-]+\.md)", l) for t, l in lines.items()}
-        ci = ["build.md", "integrate.md"]
         self.assertEqual(found, {t: ["after-stage.md", *more] for t, more in {
-            "QA-AV-1": ["standalone-qa.md"], "T-002": ci, "T-003": [*ci, "ci-rounds.md"], "T-004": ["stacked.md"],
+            "QA-AV-1": ["standalone-qa.md"], "T-002": [], "T-003": ["ci-rounds.md"], "T-004": ["stacked.md"],
             "W-1": ["workspaces.md"]}.items()})
 
     def test_only_on_compact(self):
