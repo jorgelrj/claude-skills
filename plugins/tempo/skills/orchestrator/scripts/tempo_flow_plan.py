@@ -1,6 +1,6 @@
 """TEMPO flow, plan stages: the stage rules from TRIAGE to HANDOFF and the fast lane (docs/tempo-engine-design.md).
 
-It does no input or output and imports only tempo_say. STAGES: {stage: decide(state, facts) -> (action, do, then,
+It does no input or output and imports only tempo_say and tempo_flow_gates, which raises its stops. STAGES: {stage: decide(state, facts) -> (action, do, then,
 why)}. `facts` is what tempo_facts.gather gives, plus `dir`, `label`, `claimed`, `scripts`, `skill`, `held` and
 `ready`. Each step is one function that answers, or gives None when it is not owed; the first that answers wins. A fact
 that is None gives `READ unplaced`, never a step past it. NEEDS: the facts a stage always reads. RULES: the ledger rows.
@@ -11,6 +11,7 @@ import re
 import shlex
 from pathlib import PurePosixPath
 
+from tempo_flow_gates import autopilot_rule, gate, raise_stop
 from tempo_say import architect_runs, in_task, one, plan_checks, rules, script, state_cmd, to_lane_m, unplaced
 
 q = shlex.quote
@@ -126,11 +127,6 @@ def lane_of(state):
 
 def feature(state):
     return state.get("flow") == "FEATURE"
-
-
-def wait_for(facts, step, name, why, do):
-    then = f"{cmd(facts, 'wait', q(name))}, send the question, then end the turn"
-    return f"ASK {step}", do, then, why
 
 
 # ---------- TRIAGE ----------
@@ -281,7 +277,7 @@ def clarify_accept(state, facts):
     others = _accept_owed(state, facts)
     if not others:
         return None
-    do = [f"one decide per question, with its recommended option ({facts['skill']}/SKILL.md §4.5.2); one it refuses "
+    do = [f"one decide per question, with its recommended option ({autopilot_rule(facts, '4.5.2')}); one it refuses "
           "as critical is Jorge's: end its line in task.md §6 with NEEDS-JORGE"]
     for line in others:
         do.append(cmd(facts, "decide", "GATE-CLARIFY", "--question", q(one(line)), "--choice",
@@ -300,9 +296,8 @@ def ask_clarify(state, facts):
         asked = needs
     elif not asked or got:
         return None
-    do = [f"write {facts['dir']}/esc-<N>.md (GATE-CLARIFY) and raise it as {facts['skill']}/SKILL.md §4.2 says",
-          *[f"question: {one(x)}" for x in asked]]
-    return wait_for(facts, "clarify", "esc-<N>.md", "the Task Card asks Jorge a question", do)
+    return raise_stop(state, facts, "clarify", "GATE-CLARIFY", [f"question: {one(x)}" for x in asked],
+                      "the Task Card asks Jorge a question")
 
 
 def critical_on(state, facts):
@@ -432,6 +427,7 @@ def _reproducer(state, facts, mode="BUG", step="reproducer", why="the document o
     if mode == "BUG" and state.get("stage") == "INVESTIGATE" and "hypotheses.md" not in files:
         plugin = PurePosixPath(facts["skill"]).parents[1]
         fields.append(("investigator instructions", f"{plugin}/agents/investigator.md"))
+        fields.append(("investigator mode file", f"{plugin}/modes/investigator-hypotheses.md"))
     fields += extra
     call = make(facts, "reproducer", "reproducer", "repro.md", mode=mode, inputs=inputs, fields=fields)
     return agents(facts, step, why, [call], ["reproducer"], [f"what it is given: {ref(facts, 'bug.md', '3.4')}"])
@@ -476,9 +472,8 @@ def _no_repro_answer(facts):
 def no_repro(state, facts):
     if not _not_reproduced(facts) or _no_repro_answer(facts):
         return None
-    do = [f"write {facts['dir']}/esc-<N>.md (NO-REPRO), with what was tried and each question for the reporter "
-          f"({ref(facts, 'bug.md', '3.3')}), and raise it as {facts['skill']}/SKILL.md §4.2 says"]
-    return wait_for(facts, "no-repro", "esc-<N>.md", "the bug is NOT REPRODUCED", do)
+    words = [f"the question holds what was tried and each question for the reporter ({ref(facts, 'bug.md', '3.3')})"]
+    return raise_stop(state, facts, "no-repro", "NO-REPRO", words, "the bug is NOT REPRODUCED")
 
 
 def investigator(state, facts):
@@ -557,9 +552,8 @@ def behaviour_change(state, facts):
         return None
     if answered(facts, "BEHAVIOUR-CHANGE", newest(runs_of(facts, label="reproducer", output="repro.md"))):
         return None
-    do = [f"write {facts['dir']}/esc-<N>.md (BEHAVIOUR-CHANGE) with the old and the new behaviour and who it "
-          f"affects, and raise it as {facts['skill']}/SKILL.md §4.2 says"]
-    return wait_for(facts, "behaviour-change", "esc-<N>.md", "the fix changes intended behaviour", do)
+    words = ["the question holds the old and the new behaviour and who it affects"]
+    return raise_stop(state, facts, "behaviour-change", "BEHAVIOUR-CHANGE", words, "the fix changes intended behaviour")
 
 
 def root_cause_done(state, facts):
@@ -663,7 +657,8 @@ def explain_ask(state, facts):
         changed.append("rewrite explain.md §1 to §3 from what changed, and keep §4")
     do = [*changed, f"raise GATE-EXPLAIN: send explain.md §1 to §3 ({ref(facts, 'explain.md', '4.4.1')}); only "
           "Jorge's own reply answers it, never a dialog"]
-    action, do, then, why = wait_for(facts, "explain", "explain.md", "Explain is pending", do)
+    action, do, then, why = raise_stop(state, facts, "explain", "GATE-EXPLAIN", do, "Explain is pending",
+                                       file="explain.md")
     return action, do, f"{then}; on his yes: {cmd(facts, 'set', '--explain off')}", why
 
 
@@ -827,16 +822,9 @@ def gate_spec(state, facts):
     lane = lane_of(state)
     if not (lane == "L" or lane == "M" and fact(facts, "spec").get("open_decisions")):
         return None
-    if answered(facts, "GATE-SPEC", _first_plan_run(facts)):
-        return None
-    do = [f"raise GATE-SPEC on {facts['dir']}/spec.md as {facts['skill']}/SKILL.md §4.2 and §4.5 say; open with the "
-          f"COST: lines ({ref(facts, 'plan.md', '3.6 Gate')})",
+    do = [f"the gate is {facts['dir']}/spec.md; open with the COST: lines ({ref(facts, 'plan.md', '3.6 Gate')})",
           f"{script(facts, 'tempo_cost.py')} {q(facts['dir'])}"]
-    if explaining(state):
-        do.append(f"the message opens with explain.md §1 to §3, and his answer answers both "
-                  f"({ref(facts, 'explain.md', '3.6.1')})")
-    action, do, then, why = wait_for(facts, "gate-spec", "spec.md", "the Spec waits on Jorge's gate", do)
-    return action, do, f"{then}; an answer that changes the plan goes to the architect in AMEND mode", why
+    return gate(state, facts, "gate-spec", "GATE-SPEC", "spec.md", do, "the Spec waits on Jorge's gate")
 
 
 def spec_explain_ask(state, facts):
@@ -873,9 +861,8 @@ def costly(state, facts):
         return None
     if answered(facts, "COSTLY", _first_plan_run(facts)):
         return None
-    do = [f"write {facts['dir']}/esc-<N>.md (COSTLY) with each COSTLY D-n of wo-01.md §2, at most 3, and raise it "
-          f"as {facts['skill']}/SKILL.md §4.2 says ({ref(facts, 'plan.md', '3.7 COSTLY')})"]
-    return wait_for(facts, "costly", "esc-<N>.md", "wo-01.md holds a COSTLY question", do)
+    words = [f"the question holds each COSTLY D-n of wo-01.md §2, at most 3 ({ref(facts, 'plan.md', '3.7 COSTLY')})"]
+    return raise_stop(state, facts, "costly", "COSTLY", words, "wo-01.md holds a COSTLY question")
 
 
 def _pattern(state, facts, ask_reply):
@@ -912,7 +899,8 @@ def handoff_done(state, facts):
     if split:
         do.append(f"the orders sit in the slice folders: {ref(facts, 'split-tasks.md', '9.2.1')}")
     do.append(move)
-    then = f"{move}, then raise GATE-PLAN as {ref(facts, 'plan-only.md', '3.13')} says" if plan_only else move
+    then = f"{move}, then ask again: GATE-PLAN is raised there ({ref(facts, 'plan-only.md', '3.13')})" \
+        if plan_only else move
     return "RUN handoff-done", do, then, "the orders owe nothing more"
 
 
@@ -1171,10 +1159,10 @@ RULES = {
         ("3.13 Bug", "REPRODUCE and ROOT-CAUSE stay: they commit only a test"),
         ("3.13 Split", "keep the architect's plan.md, register no slice"),
         ("3.14 Start", "resume with build starts from PLANNED"),
-        ("3.14 Base", "sync the base, and pre-check the plan against a moved head"),
+        ("3.14 Base", "sync the base, clear the plan wait, and pre-check the plan against a moved head"),
         ("3.14 Ticket", "check merged-already and the card before anything is built"),
         ("3.14 Not planned", "build approves a plan only at stage PLANNED"),
-        ("3.14 Continue", "clear the wait, sync, set BUILD or SLICES"),
+        ("3.14 Continue", "sync the ticket, set BUILD or SLICES"),
         ("3.14 Older plan", "an older plan is built as it is"),
     )),
     # 3.1.1, fast-lane.md

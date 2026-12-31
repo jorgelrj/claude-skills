@@ -4639,8 +4639,9 @@ class Wiring(Base):
         for name, text, pattern, count in (("fleet.md", cmd, r"`<(?:cfg|fleet)>` is .*?else `python3 [^`]+`", 2),
                                            ("campaign.md", campaign,
                                             r"`<(?:cfg|fleet|campaign)>` is .*?else `python3 [^`]+`", 3),
-                                           ("SKILL.md", orch,
-                                            r"(?m)^0\.(?:7|22|23) .*?else `python3 [^`]+`", 3)):
+                                           # 0.7, 0.22 and 0.23 whole in references/, and 0.7's short line
+                                           ("SKILL.md and references/", orch,
+                                            r"(?m)^0\.(?:7|22|23) .*?else `python3 [^`]+`", 4)):
             found = list(re.finditer(pattern, text))
             self.assertEqual(len(found), count, name)
             for m in found:

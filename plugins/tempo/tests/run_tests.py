@@ -103,7 +103,7 @@ def prompt_only(path):
     if parts[:2] != ["plugins", "tempo"] or not path.endswith(".md") or ".." in parts or "templates" in parts:
         return False
     rest = parts[2:]
-    return rest in (["README.md"], ["CHANGELOG.md"]) or (len(rest) > 1 and rest[0] in ("agents", "commands", "docs", "skills"))
+    return rest in (["README.md"], ["CHANGELOG.md"]) or (len(rest) > 1 and rest[0] in ("agents", "commands", "docs", "modes", "skills"))
 
 
 def changed_paths(base):

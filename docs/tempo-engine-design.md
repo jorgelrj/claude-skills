@@ -1,6 +1,6 @@
 # TEMPO engine design
 
-The design of the TEMPO engine (the plan's part 4: N22, N23, N24, N25, and #397, called `brief-source` here), and what a main session costs before it. N22, N23, N24 and `brief-source` are built; N25 is not. `docs/tempo-v2-plan.md` is older input on the same idea and is not followed.
+The design of the TEMPO engine (the plan's part 4: N22, N23, N24, N25, and #397, called `brief-source` here), and what a main session costs before it. N22, N23, N24, N25 and `brief-source` are built. `docs/tempo-v2-plan.md` is older input on the same idea and is not followed.
 
 ## 1 Goal and limits
 
@@ -103,7 +103,7 @@ Output, one line each:
 | 1 | no task in the folder |
 | 2 | the state cannot be read (the store is busy or broken, or old files wait for import); the line says which |
 
-One example per kind. `AGENT` and `JUDGE` are what a moved stage prints (N23 and N24); before that the same stage answers `READ`.
+One example per kind. `AGENT` and `JUDGE` are what a stage with a rule prints; a stage with none answers `READ`. A stop answers `ASK`, or on autopilot `RUN stop-file` (write the question, then ask again), `RUN accept-stop` or `RUN accept-gate` (the `decide` commands). Before the gate of `plan.md`, `RUN explain` or `RUN plan-done` can answer.
 
 ```
 TASK: <id>  <dir>
@@ -128,8 +128,9 @@ WHY: round 1 is counted and no reviewer has started; lane M owes correctness and
 TASK: <id>  <dir>
 STAGE: SPEC
 ACTION: ASK waiting
-DO: python3 <orch>/scripts/tempo_state.py wait <dir>   (prints the TEMPO WAITING line), then send the question of <dir>/esc-1.md
-THEN: record the answer in esc-1.md §6, then python3 <orch>/scripts/tempo_state.py wait <dir> --clear
+DO: python3 <orch>/scripts/tempo_state.py wait <dir>
+DO: the question is in <dir>/esc-1.md: send Jorge one message of its own: the TEMPO WAITING: line that wait printed, then the question, the options and the recommendation
+THEN: record the answer in <dir>/esc-1.md §6 Answer, then python3 <orch>/scripts/tempo_state.py wait <dir> --clear
 WHY: the task waits on the user.
 ```
 
@@ -153,11 +154,11 @@ WHY: every SET ASIDE line is ruled before QA starts.
 
 ```
 TASK: <id>  <dir>
-STAGE: REVIEW
+STAGE: JOINT-QA
 ACTION: READ section
-DO: read <orch>/SKILL.md §3.10 and §4, <orch>/references/after-stage.md, then go on from the stored Next action: "REVIEW round 2"
-THEN: as the section says (python3 <orch>/scripts/tempo_state.py log ... --to <stage> --next "<step>")
-WHY: the engine has no rule for this stage yet.
+DO: read <orch>/SKILL.md §6.7 and §4, <orch>/references/after-stage.md, <orch>/references/workspaces.md, then go on from the stored Next action: "JOINT-QA round 1"
+THEN: as the section says (python3 <orch>/scripts/tempo_state.py log ... --to <next stage> --next "<step>")
+WHY: the engine has no rule for stage JOINT-QA yet.
 ```
 
 ```
@@ -171,17 +172,19 @@ WHY: the status is DONE.
 
 ## 4 How tempo_flow.py decides
 
-- `tempo_flow.py` holds `next_action(state, facts)`. It does no input or output, so each rule has a unit test with a made-up state. The rules of TRIAGE to HANDOFF and of the fast lane are in `tempo_flow_plan.py`, those of BUILD and INTEGRATE in `tempo_flow_build.py`, those of REVIEW and QA in `tempo_flow_review.py` and those of SHIP, CI-WAIT and the end of a task in `tempo_flow_ship.py`, pure too; `tempo_facts.py` gathers what they read, the events and the config among it.
+- `tempo_flow.py` holds `next_action(state, facts)`. It does no input or output, so each rule has a unit test with a made-up state. The rules of TRIAGE to HANDOFF and of the fast lane are in `tempo_flow_plan.py`, those of BUILD and INTEGRATE in `tempo_flow_build.py`, those of REVIEW and QA in `tempo_flow_review.py`, those of SHIP, CI-WAIT and the end of a task in `tempo_flow_ship.py`, and the stops in `tempo_flow_gates.py`, pure too; `tempo_facts.py` gathers what they read, the events and the config among it.
 - `tempo_next.py` gathers the facts, all read-only: the state (`tempo_state.read_stored`, and `read_by_marker` for a moved folder), whether the folder is claimed, the artifacts in the task folder, and git refs (`rev-parse`, `diff-tree`, `merge-base`, with optional locks off). It writes nothing.
 
 Order of precedence. The first that holds answers:
 
 1. The status is ended (DONE, FAILED, ABORTED, DROPPED): `DONE`, with the status in lower case as the code. A FAILED or ABORTED task names `/tempo:resume` as the way back. One exception: a DONE task with a ready follow-up answers `READ followup`.
 2. Paused: `WAIT paused`.
-3. Waiting on the user (status WAITING-ON-JORGE): `ASK`, with the stored file. One exception, as `commands/resume.md` step 4.2 makes it: a CI-WAIT task that TEMPO 0.54.0 or older left waiting on `pr.md` has no question open. The engine clears nothing itself; it answers `RUN wait-clear`, with `tempo_state.py wait <dir> --clear` as the command and watching the PR as the next step.
-4. Agents in flight: the stage rule is asked first for any step the skill allows beside a running agent, whatever its kind, and that step is the answer. `WAIT agents` is the answer only when there is none. An unmoved stage has no rule to ask: it answers `WAIT agents` with its sections. Known cases: the next order of a serial chain beside an order check (3.8 step 8); the preflights of later waves as places free up, and a blocked preflight while a wave builds (3.8 steps 4, 4.1 and 7); the integrator on `INTEGRATE: AGENT` while the reviewers run (3.9.1 step 3); QA while an integrator still runs (3.9.1 step 4); the set-aside rulings and the stop of a void QA (3.9.1 step 5).
-5. A pending explanation that is due: the stored `explain` is on and the task is about to leave the last stage before anything is built.
-6. The stage rule.
+3. Waiting on the user (status WAITING-ON-JORGE): `ASK`, with the stored file. One exception, as `commands/resume.md` step 4.2 makes it: a CI-WAIT task that TEMPO 0.54.0 or older left waiting on `pr.md` has no question open. The engine clears nothing itself; it answers `RUN wait-clear`, with `tempo_state.py wait <dir> --clear` as the command and watching the PR as the next step. For a question the answer also gives the form of the message, and on autopilot the `tempo_asks.py critical <file>` command and what `CRITICAL: NO` allows, unless only the user may answer it (a pending explanation, a flow QA or INV, a PLAN-ONLY plan).
+4. An Open stop: the `esc-N.md` with the highest N that no `wait` and no `decide --from` names and whose §6 Answer is empty, cannot be read or starts with `Autopilot: accepted`. Off autopilot: `ASK stop`. On autopilot: `RUN accept-stop`, with one `decide` per open question of the file, when the critical script finds nothing, else `ASK stop` naming the code. A kind that is always asked, and one whose kind or verdict cannot be read, is `ASK stop`; a fact that could not be read is `READ unplaced`. It comes before the agents, because agents in flight may finish while a question is open.
+5. Agents in flight: the stage rule is asked first for any step the skill allows beside a running agent, whatever its kind, and that step is the answer. `WAIT agents` is the answer only when there is none. An unmoved stage has no rule to ask: it answers `WAIT agents` with its sections. Known cases: the next order of a serial chain beside an order check (3.8 step 8); the preflights of later waves as places free up, and a blocked preflight while a wave builds (3.8 steps 4, 4.1 and 7); the integrator on `INTEGRATE: AGENT` while the reviewers run (3.9.1 step 3); QA while an integrator still runs (3.9.1 step 4); the set-aside rulings and the stop of a void QA (3.9.1 step 5).
+6. With no agent in flight, the gate of `plan.md`: a task at PLANNED, or a workspace task at PLAN with a plan. It is answered like the gate of `spec.md`, which the stage rule of SPEC raises: `RUN accept-gate` on autopilot with one `decide` per open D-n (one for the document when none is open), else `ASK gate-spec` or `ASK gate-plan`. A user's answer settles a gate; autopilot's accept settles it once no open D-n is left uncovered. While the gate of `plan.md` is due, two answers can come before its question: `RUN explain` when the explanation is on and `explain.md` is not written, then `RUN plan-done`, which moves a PLAN-ONLY workspace task from PLAN to PLANNED. A pending explanation is carried by the gate of `spec.md` and of `plan.md` in every mode.
+7. A pending explanation that is due: the stored `explain` is on and the task is about to leave the last stage before anything is built.
+8. The stage rule.
 
 A judgement. Where the rules need the model, the answer is `JUDGE` with named choices and the state command that records each. The command is an existing one where it records the result (`set --critical on`, `set --lane M --fast off`). Where today the ruling lives only in the conversation or in an artifact line, `tempo_state.py judge <dir> <code> <choice>` is added, stored in a new optional field. Either way no decision lives only in memory.
 
@@ -237,7 +240,8 @@ Each rule of a section that a piece removes gets exactly one kind:
 | DROP | gone, with the reason written down |
 
 - Many sentences mix a condition a script can check with a judgement. Such a sentence is split into two rules first.
-- A moved rule keeps its number as its id, in a `RULES` registry in `tempo_flow.py`: number, kind, where it now is, and the rule's words in short. A bullet with no number gets its section and its first words (`3.4 Repro guard`). The place is a function of an engine module (`tempo_flow`, `tempo_flow_plan`, `tempo_flow_build`, `tempo_say`; `tempo_state` for a REFUSE), a file under `references/`, `agents/` or `hooks/`, or `NIL` for a DROP. The registry is so the ledger. `plugins/tempo/tests/test_skill_refs.py` accepts a cited number that it finds there, so existing citations stay valid. Its floor on the number of citations in the skill (more than 700) is lowered as text leaves.
+- A moved rule keeps its number as its id, in a `RULES` registry in `tempo_flow.py`: number, kind, where it now is, and the rule's words in short. A bullet with no number gets its section and its first words (`3.4 Repro guard`). The place is a function of an engine module (`tempo_flow`, `tempo_flow_plan`, `tempo_flow_build`, `tempo_say`; `tempo_state` for a REFUSE), a file under `references/`, `agents/` or `hooks/`, or `NIL` for a DROP. The registry is so the ledger. `plugins/tempo/tests/test_skill_refs.py` accepts a cited number that it finds there, so existing citations stay valid. Its floor on the number of citations in the skill and `references/` is more than 895.
+- The rows of N25 are not in `tempo_flow.py`: they are `RULES` in `tempo_ledger.py`, which no run imports. The test joins the two ledgers and refuses a number that both hold. N25 dropped no rule, so its ledger holds no DROP row; its CHECK and PRINT rows name the functions of `tempo_flow_gates`.
 - A piece deletes a section only with a ledger row for every rule in it: the rule's number, its words, its kind and the test or place that holds it. The inventory below lists the main rules per section; it is not that ledger.
 - N24 added a `tempo_state.py` refusal of the move to SHIP without a passing QA, after a test showed that nothing refused it. Before it, the move to QA and SHIP was checked for the fast lane's limits, and only the move to QA for missing reviews (`tempo_state.py`, `_prepare`, near line 4990).
 
@@ -350,6 +354,28 @@ On a copy of one machine's store, by stage, after the rows of `tempo_replay_expl
 - The replay did not check REVIEW, QA, SHIP or CI-WAIT. Their rules read git, the config and the contents of documents, which no log holds, so a step that agrees is mostly `WAIT agents` beside a running agent. The rows turned their 183 REGRESSION steps, all `WAIT agents` answers, into NOT-COMPARABLE: they are not checked either.
 - What checks them is `plugins/tempo/tests/test_flow_review.py`, `test_flow_ship.py` and the seeded walk from REVIEW to DONE in `test_next.py`. A real PR, the CI watch and its rounds, the QA comment, a split task and a workspace child were run by no real task.
 
+### Result for N25
+
+On a copy of one machine's store, by stage. N25 changed how a stop is raised, not the stage rules, and added no row to `tempo_replay_explained.py`:
+
+| Stage | AGREES | AGREES-ASSUMED | REGRESSION | NOT-COMPARABLE |
+|---|---|---|---|---|
+| TRIAGE | 149 | 0 | 0 | 116 |
+| EXPLORE (NOT SHOWN) | 45 | 0 | 0 | 52 |
+| REPRODUCE | 45 | 0 | 0 | 23 |
+| ROOT-CAUSE (NOT SHOWN) | 23 | 0 | 0 | 66 |
+| SPEC (NOT SHOWN) | 98 | 0 | 0 | 135 |
+| HANDOFF | 76 | 0 | 0 | 74 |
+| BUILD (NOT SHOWN) | 640 | 0 | 0 | 1061 |
+| INTEGRATE (NOT SHOWN) | 273 | 0 | 0 | 536 |
+| REVIEW (NOT SHOWN) | 399 | 0 | 0 | 675 |
+| QA (NOT SHOWN) | 87 | 0 | 0 | 163 |
+| SHIP (NOT SHOWN) | 105 | 0 | 0 | 333 |
+| CI-WAIT (NOT SHOWN) | 34 | 0 | 0 | 97 |
+
+- The totals are 1974 AGREES, 0 AGREES-ASSUMED, 0 REGRESSION and 3331 NOT-COMPARABLE.
+- The replay checks no Open stop and no gate on autopilot: a log holds no escalation file and no document, so the fact of an open stop is absent. `test_flow_gates.py` and the walks of `test_next.py` check them.
+
 ## 7 Which piece removes each section
 
 Every section of the orchestrator skill has one owner. Characters are counted at the base of this design; text under a `####` heading belongs to the section above it.
@@ -397,19 +423,21 @@ Sections 1 and 7, which N22 owns, hold 32,239 characters today, before the start
 
 N25's budget for what stays, to keep the skill under 20,000 characters:
 
-| Part | Characters at most |
-|---|---|
-| the preamble | 800 |
-| section 0: the engine, state, run and process scripts only | 2,000 |
-| the start block: the steps before the claim (section 1, about 18,400 characters today) | 4,000 |
-| how to run the loop (ask `tempo_next.py`, do the action, record it) | 1,000 |
-| the judgement rules left by N22 to N24 | 3,500 |
-| section 4: how to raise a question and record its answer | 3,500 |
-| section 4.5 | 1,200 |
-| section 5 | 2,300 |
-| section 8 | 500 |
-| sections 6, 12 and 13, pointers | 600 |
-| Total | 19,400 |
+| Part | Characters at most | Characters now |
+|---|---|---|
+| the preamble | 800 | 879 |
+| section 0: the engine, state, run and process scripts only | 2,000 | 1,889 |
+| the start block: the steps before the claim (section 1, about 18,400 characters at the base) | 4,000 | 3,758 |
+| how to run the loop (ask `tempo_next.py`, do the action, record it) | 1,000 | 292 |
+| the judgement rules left by N22 to N24 (no part of their own: the loop says to judge from the files) | 3,500 | 0 |
+| section 4: how to raise a question and record its answer | 3,500 | 3,045 |
+| section 4.5 | 1,200 | 667 |
+| section 5 | 2,300 | 926 |
+| section 8 | 500 | 374 |
+| sections 6, 12 and 13, pointers | 600 | 589 |
+| Total | 19,400 | 12,419 |
+
+The skill is now 12,419 characters (12,424 bytes). The preamble is over its budget by 79 characters; it is unchanged from the base. Section 6 is a pointer that stays.
 
 Files under `references/` are loaded on demand and are not counted in the 20,000. Text moved there is not saved for a task that needs it.
 
@@ -452,5 +480,10 @@ Order: N22, then `brief-source` and N23 (both need N22), then N24 (needs N23), t
 | N23 | stages 3.1 to 3.9 and the fast lane move into the engine, and their text is deleted in the same PR; the replay tool | `tempo_flow.py`, the orchestrator skill, the replay tool and its tests | the plan, build and integrate stages have no text left in the skill, and one real task per lane passes through them |
 | N24 | stages 3.10 to 3.12 move into the engine, and their text is deleted in the same PR | `tempo_flow.py`, `tempo_state.py`, the orchestrator skill | the review, QA and ship stages have no text left in the skill, every refusal added by N2 (#342) and N19 (#361, #364) still works, and one real task per lane passes through them |
 | N25 | gates and autopilot move into the engine, final rewrite of the skill, agents load only the part for their mode, docs match | the orchestrator skill, `agents/`, `plugins/tempo/docs/`, the plugin README | the skill is under 20,000 characters; agents load only the part for their mode; one task per lane, one workspace task and one campaign finish on it; all docs match |
+
+### What N25 uses from N24 and from `brief-source`
+
+- From N24: the stage rules of REVIEW to CI-WAIT in `tempo_flow_review.py` and `tempo_flow_ship.py`, which raise six kinds of stop; the judgement codes that read an answer (`loop-limit`, `fix-chain`, `gate-pr`, `audit`); the facts `decided` and `judged`; the refusal of SHIP and `flow_rules` 3; and the ledger tests of `test_skill_refs.py`. Without them the rules of 3.10 to 3.12 would still be in the skill, and the limit could not be met.
+- From `brief-source`: rule 1.0.11 and `references/brief.md`, the state key `brief` and the `RUN` steps that name them. The start block keeps the 1.0.11 line with its flag, file and `Brief:` words, because a run with `--brief` begins before the claim, where the engine has no task to read.
 
 A done-when line that needs a real task or PR which a worker cannot run in a scratch clone is named in that piece's PR as not verified, for the user to run.

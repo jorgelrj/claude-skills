@@ -18,6 +18,7 @@ A step is placed by facts and judgements, never by the text of the stored Next a
 """
 import tempo_flow_review as fr
 import tempo_say
+from tempo_flow_gates import raise_stop
 from tempo_flow_build import Task, Unknown, cmd, known, q
 from tempo_say import flat, one, rules
 
@@ -195,7 +196,7 @@ def card_news(t):
         words = ["quote what the card gained with its author, marked Critical: SCOPE, with the options (a) build it in "
                  "this PR (b) ship as is, with a follow-up named in the PR (c) it does not apply", _next(t, next_),
                  _ship_ref(t, "3.12 Card check")]
-        return fr._ask(t, "ASK card-news", "ASK", words, "the card changes what this task builds")
+        return raise_stop(t.state, t.facts, "card-news", "ASK", words, "the card changes what this task builds")
     ack = _cfg(t, "ticket-news", q(key), "--repo", q(t.repo), "--task", q(t.dir), "--ack")
     back = _state(t, "set", "--stage TRIAGE", "--next", q("TRIAGE: add the card's new criteria, then AMEND"))
     do = [f"answer (a): {back}: triage adds or changes the DW-n, then architect AMEND, HANDOFF, BUILD to QA",
@@ -286,7 +287,8 @@ def gate_pr(t):
                  "risk named, (b) one more round, (c) stop with the branch kept",
                  _next(t, "SHIP: HIGH risk answered -> (a) open the PR / (b) one more round"),
                  fr._ref(t, "review.md", "3.10.6.1.1")]
-        return fr._ask(t, "ASK gate-pr", "GATE-PR", words, "pr.md holds a HIGH risk that Jorge has not answered")
+        return raise_stop(t.state, t.facts, "gate-pr", "GATE-PR", words,
+                          "pr.md holds a HIGH risk that Jorge has not answered")
     if not (t.judged(code) and t.judged_at(code) > answer["position"]):
         do = ["read the answer. ship: the PR opens with the risk named. round: one more review round fixes it. stop: "
               "the run ends, the branch is kept"]
@@ -576,7 +578,7 @@ def _ask_stuck(t, why):
     number = t.number(open_[0]) if open_ else "<number>"
     words = [f"first {_next(t, WATCH.format(number))}, so that the answer leads back to the watch",
              "say what stops, with the evidence", _watch_ref(t, "3.12.1 step 2")]
-    return fr._ask(t, "ASK ci-stuck", "CI-STUCK", words, why)
+    return raise_stop(t.state, t.facts, "ci-stuck", "CI-STUCK", words, why)
 
 
 def ci_refused(t):
@@ -619,7 +621,7 @@ def _round_push(t, n):
     audit = _audit_steps(t)
     if audit:
         code, do, then, why = audit
-        if code == "ASK audit":
+        if code != "RUN audit" and t.judged(f"ship-audit:{t.head7()}") == "stop":  # asked, or written on autopilot
             do = [*do, _next(t, f"CI round {n}: AUDIT answered -> (a) the step each MISMATCH names, then the audit "
                                 "again / (b) record the accepts, then push")]
         return code, do, then, why

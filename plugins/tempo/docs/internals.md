@@ -6,13 +6,20 @@ Read this when you change TEMPO itself, or need to know which file does what. Ar
 
 ## How it runs inside Claude Code
 
-- The main session is the orchestrator. Subagents cannot start other subagents, so the orchestrator starts every agent, including parallel scouts, builders and reviewers. Its rules are `skills/orchestrator/SKILL.md`.
+- The main session is the orchestrator. Subagents cannot start other subagents, so the orchestrator starts every agent, including parallel scouts, builders and reviewers. Its rules are in three places ([below](#where-the-rules-are)).
 - Agents hand work to each other only through structured markdown documents in `.tempo/<task-id>/`: fixed numbered sections per document type, tagged criteria and findings (`AC-n`, `F-n`), and exact paths and commands. The templates are in `skills/artifact-templates/templates/`; `check_doc.py` checks their structure.
 - A run that stops for you prints a message whose first line is `TEMPO WAITING: <task-id> <stage> <file>` (the line `tempo_state.py wait` prints), asks with AskUserQuestion when the session has it and is not a fleet worker. The same `wait` sends the alert through the notifier (`tempo_notify.py`) to the channels you configured (Pushover, Slack, the desktop banner; [the README](../README.md#notifications)); a push notification from the model is only a backup, sent when the tool is at hand. A fleet or campaign worker's question is held while a session watches it, and such a worker sends no model push ([the README](../README.md#notifications)). A progress line never holds a question. A watcher can match that line, poll `tempo_dash.py list --json` (`state.status` is `WAITING-ON-JORGE`, `state.waiting` the file), or poll the dashboard's `/api/tasks`.
 - Judges never edit: `guard_write.py` holds the reviewer, QA and scout to their own documents ([safety.md](safety.md)).
 - Each builder gets its own git worktree at `.tempo/worktrees/<task-id>-wo-NN` on a local work-order branch (default `tempo/{name}-wo-{nn}`: `tempo/AV-1-wo-01` for `feat/AV-1`), prepared by the config's `worktree:` steps. The integrate script merges them into the task branch (`git.branch`, default `{type}/{ticket}` or the repo's own convention), which becomes the PR branch and is the only branch pushed.
-- After a compaction, `hooks/reorient.py` reminds the session of each open task's stage, what to re-read and the next action, and sends the session to `tempo_next.py` for the one thing to do. For a stage from TRIAGE to CI-WAIT it names no section of the orchestrator skill: the script prints the step (a workspace parent after its children still reads its own file). A claimed folder with no state gets the same command. Agents in flight keep running: a compaction is not a restart.
+- After a compaction, `hooks/reorient.py` reminds the session of each open task's stage, what to re-read and the next action, and sends the session to `tempo_next.py` for the one thing to do. For a stage from TRIAGE to CI-WAIT it names no section of the orchestrator skill, only the files under `references/` to read again (`after-stage.md` and those the task's state calls for): the script prints the step. For a stage with no rule of its own (a workspace task's PLAN, REPOS and JOINT-QA, its late stages, SLICES, PLANNED and the report-only flows) it names the skill's sections and §4 too. A claimed folder with no state gets the same command. Agents in flight keep running: a compaction is not a restart.
 - An agent's reply whose file write was refused starts `WRITE-REFUSED: <path>` and carries the whole file; the orchestrator saves it (document-standard §7).
+
+## Where the rules are
+
+- **The engine.** `tempo_next.py` prints the one next action of a task from its stored state. It raises the stops of its stage rules and the gates on `spec.md` and `plan.md`, and judges every written one: on autopilot it prints `RUN accept-stop` or `RUN accept-gate` with one `decide` command for each open question when the critical script finds nothing, else the question ([flows.md](flows.md#autopilot)).
+- **The skill.** `skills/orchestrator/SKILL.md` is short: one line per rule that the session must hold at all times, with the loop, the gates and autopilot.
+- **`references/`.** The whole rule of each short line, under the same number, and the rules of the rare cases. The skill or an answer of the engine names the file when it is needed.
+- **`modes/`.** What one mode of an agent follows, one file per mode (for the reviewer, one group of lenses). The agent's own file holds what its modes share. `tempo_prompt.py make` writes one `- Mode file: <absolute path>` line per file into the prompt, and the agent reads it first. A prompt of an older TEMPO has no such line: the agent finds the file from the plugin path in its `Checker:` line. The integrator's START call has no prompt file, so it passes the line itself.
 
 ## Models
 
@@ -85,23 +92,23 @@ The state key `brief` holds the absolute `brief.md` of a run started with `--bri
 
 ## Agents
 
-| Agent | Role |
-|---|---|
-| `agents/triage.md` | Classifies the request (feature, known bug, user-feedback bug), checks clarity, sizes it S, M or L, picks the route, writes the Task Card. |
-| `agents/scout.md` | Explores through one lens (CODE-PATHS, DATA-MODEL, PATTERNS-AND-TESTS, CONSUMED-BEHAVIOUR, CROSS-REPO) and writes only its `explore/` file; several run in parallel. |
-| `agents/investigator.md` | Turns user feedback about a bug into facts, signals and ranked, testable hypotheses (mode HYPOTHESES); answers closed questions about the code with evidence for `/tempo:investigate` (mode QUESTIONS). Has no Edit tool. |
-| `agents/reproducer.md` | Goes from a bug report to its root cause in one run (mode BUG): the hypotheses when the report is user feedback, the failing test, then the cause and the bug's criteria. |
-| `agents/architect.md` | Writes the plan in one run (the Spec and its Work Orders, or stacked slices), writes the cross-repo plan, and amends any of them. |
-| `agents/builder.md` | Builds one Work Order in its own worktree: preflight, stop on anything unclear, test-first build, report; fixes findings. |
-| `agents/integrator.md` | Resolves a merge conflict or places a failure when `tempo_integrate.py` hands one over, then runs the script again; does a rebase the script gave up on. |
-| `agents/reviewer.md` | Reviews the diff through one lens, or pre-checks a plan; writes candidate findings only. |
-| `agents/qa.md` | Runs the product and checks each criterion at its depth, with evidence; in JOINT mode checks a workspace task's branches together; in STANDALONE mode runs `/tempo:qa` on any PR and sends failures to its author. |
+| Agent | Role | Mode files |
+|---|---|---|
+| `agents/triage.md` | Classifies the request (feature, known bug, user-feedback bug), checks clarity, sizes it S, M or L, picks the route, writes the Task Card. | NIL |
+| `agents/scout.md` | Explores through one lens (CODE-PATHS, DATA-MODEL, PATTERNS-AND-TESTS, CONSUMED-BEHAVIOUR, CROSS-REPO) and writes only its `explore/` file; several run in parallel. | NIL |
+| `agents/investigator.md` | Turns user feedback about a bug into facts, signals and ranked, testable hypotheses (mode HYPOTHESES); answers closed questions about the code with evidence for `/tempo:investigate` (mode QUESTIONS). Has no Edit tool. | `modes/investigator-hypotheses.md`, `modes/investigator-questions.md` |
+| `agents/reproducer.md` | Goes from a bug report to its root cause in one run (mode BUG): the hypotheses when the report is user feedback, the failing test, then the cause and the bug's criteria. | `modes/reproducer-bug.md`, `modes/reproducer-reproduce.md`, `modes/reproducer-root-cause.md` |
+| `agents/architect.md` | Writes the plan in one run (the Spec and its Work Orders, or stacked slices), writes the cross-repo plan, and amends any of them. | `modes/architect-spec.md`, `modes/architect-handoff.md`, `modes/architect-spec-handoff.md`, `modes/architect-plan.md`, `modes/architect-amend.md` |
+| `agents/builder.md` | Builds one Work Order in its own worktree: preflight, stop on anything unclear, test-first build, report; fixes findings. | `modes/builder-preflight.md`, `modes/builder-build.md`, `modes/builder-fix.md` |
+| `agents/integrator.md` | Resolves a merge conflict or places a failure when `tempo_integrate.py` hands one over, then runs the script again; does a rebase the script gave up on. | `modes/integrator-merge.md`, `modes/integrator-rebase.md`, `modes/integrator-update.md`, `modes/integrator-start.md` |
+| `agents/reviewer.md` | Reviews the diff through one lens, or pre-checks a plan; writes candidate findings only. | `modes/reviewer-diff.md` (CORRECTNESS, SECURITY, SPEC, ORDER), `modes/reviewer-spec-precheck.md`, `modes/reviewer-high-check.md`, `modes/reviewer-repro-change.md`, `modes/reviewer-docs-delivery.md` |
+| `agents/qa.md` | Runs the product and checks each criterion at its depth, with evidence; in JOINT mode checks a workspace task's branches together; in STANDALONE mode runs `/tempo:qa` on any PR and sends failures to its author. | `modes/qa-joint.md`, `modes/qa-standalone.md` |
 
 ## Skills
 
 | Skill | Role |
 |---|---|
-| `skills/orchestrator/SKILL.md` | The stage machine every task command runs: gates, loops, worktrees, PR, CI-WAIT, teardown. Holds most scripts. Rare cases (workspaces, split tasks, standalone QA, investigations, CI rounds, ledgers and others) are in `skills/orchestrator/references/`, read when their case comes up. |
+| `skills/orchestrator/SKILL.md` | The stage machine every task command runs, under 20,000 characters: short lines for the scripts, the start of a run, the loop on `tempo_next.py`, gates, autopilot and the rules of the session. The whole rules, and the rare cases (workspaces, split tasks, standalone QA, investigations, CI rounds, ledgers and others), are in `skills/orchestrator/references/`, read when they come up. |
 | `skills/config/SKILL.md` | The config files, their schema, defaults and starters, and `tempo_config.py`. |
 | `skills/triage-rubric/SKILL.md` | The clarity rubric (Target, Outcome, Anchor, Check), task types, lanes and routes. |
 | `skills/review-rules/SKILL.md` | Which rules files apply, review depth, and the lenses; a starter `REVIEW.md`. |
@@ -119,12 +126,14 @@ All are Python, standard library only, except `tempo_config.py` (PyYAML, jsonsch
 | `orchestrator/scripts/tempo_state.py` | the access to the control state (`show`, `db ...`); the only writer of the task state; claims task ids; workspace tracker; decisions; PRs and follow-ups; `pr <dir> refresh`; the review audit (`reviews`) |
 | `orchestrator/scripts/tempo_next.py` | prints the one next action of a task from its stored state; writes nothing |
 | `orchestrator/scripts/tempo_flow.py` | the rules behind `tempo_next.py`, with no input or output: the order of precedence, which stages have a rule of their own, and the registry of the rules that left the orchestrator skill |
+| `orchestrator/scripts/tempo_flow_gates.py` | the stops: raises a question, answers an open one, the gates on `spec.md` and `plan.md`, and what autopilot accepts |
+| `orchestrator/scripts/tempo_ledger.py` | the registry rows of the rules that left the skill when it was cut to short lines; no run imports it, the skill reference tests read it |
 | `orchestrator/scripts/tempo_flow_plan.py` | the stage rules from TRIAGE to HANDOFF and of the fast lane |
 | `orchestrator/scripts/tempo_flow_build.py` | the stage rules of BUILD and INTEGRATE |
 | `orchestrator/scripts/tempo_flow_review.py` | the stage rules of REVIEW and QA, the fast lane's review and criteria included |
 | `orchestrator/scripts/tempo_flow_ship.py` | the stage rules of SHIP and CI-WAIT and of the end of a task |
 | `orchestrator/scripts/tempo_say.py` | what the stage rules share to word an answer, and the judgements `tempo_state.py judge` takes |
-| `orchestrator/scripts/tempo_facts.py` | gathers what the stage rules read from the task folder, git, the events and the config, with the position of each judgement and the times of the integrate report and run; writes nothing |
+| `orchestrator/scripts/tempo_facts.py` | gathers what the stage rules read from the task folder, git, the events and the config, with the position of each judgement, the times of the integrate report and run, the open stop and the gates with the critical script's verdict; writes nothing |
 | `orchestrator/scripts/tempo_replay.py` | compares what the engine would have answered with what past tasks did next, on a copy of a store |
 | `orchestrator/scripts/tempo_replay_explained.py` | the mismatches of the replay where the engine is right, each with its class, rule and reason |
 | `orchestrator/scripts/tempo_db.py` | the SQLite backend of the store; only `tempo_state.py` and `tempo_import.py` import it |
@@ -134,7 +143,7 @@ All are Python, standard library only, except `tempo_config.py` (PyYAML, jsonsch
 | `orchestrator/scripts/tempo_procs.py` | starts and tracks long-lived processes, tears a task down, sweeps for leftovers, the list of this machine's tasks |
 | `orchestrator/scripts/tempo_stale.py` | finds tasks nobody will resume, drops them with their children, archives and revives them |
 | `orchestrator/scripts/tempo_branches.py` | `prune`, `shipped` and `finish`: ends a task's worktrees and branches, remote ones too; `pushed` lists `tempo/` branches on a remote |
-| `orchestrator/scripts/tempo_prompt.py` | writes an agent's prompt file from the task's shared facts, and refuses one that lacks something the role needs |
+| `orchestrator/scripts/tempo_prompt.py` | writes an agent's prompt file from the task's shared facts, with the `Mode file:` lines of its mode, and refuses one that lacks something the role needs |
 | `orchestrator/scripts/tempo_spec_slice.py` | copies the Spec's criteria into the Work Orders word for word, each in exactly one order; refuses a file that two orders would change, unless one is built and the other builds on it |
 | `orchestrator/scripts/tempo_search.py` | looks up the Task Card's words in the base commit and writes `context.md`: files, tests, importers, siblings, docs, last commits |
 | `orchestrator/scripts/tempo_cost.py` | what a plan's expensive criteria cost QA, from this machine's past QA runs or a marked default |
@@ -176,10 +185,11 @@ All are Python, standard library only, except `tempo_config.py` (PyYAML, jsonsch
 .claude-plugin/plugin.json   manifest (listed in the repo root's marketplace.json)
 commands/                    one file per /tempo: command (docs/commands.md)
 agents/                      one file per agent (above)
+modes/                       one file per agent mode (above)
 hooks/                       guard_bash.py (the one Bash hook; runs guard_spawn.py and guard_push.py), guard_write.py, check_update.py, reorient.py, prompt_list.py, ask_prompt.py, hooks.json (docs/safety.md)
 hooks/panel/                 the TEMPO panel mod: register.tsx, logic.ts and their tests (docs/dashboard.md)
 types/index.d.ts             the mod API types, named by plugin.json `types`
-skills/                      the skills above, with their scripts, templates and schema
+skills/                      the skills above, with their scripts, templates and schema; orchestrator/references/ holds its rules
 tests/                       one test file per script or hook (test_run.py also covers guard_spawn.py, tempo_base.py and tempo_baseline.py; test_reorient.py covers check_update.py), plus checks on the agent files and these docs
 docs/                        these pages; docs/assets/ holds the diagrams
 CHANGELOG.md                 what changed in each version
@@ -187,7 +197,7 @@ CHANGELOG.md                 what changed in each version
 
 ## Tests
 
-Run them as [install.md](install.md#run-the-tests) says. Most scripts and hooks have their own test file; `test_run.py` also covers `guard_spawn.py`, `tempo_base.py` and `tempo_baseline.py`, and `test_reorient.py` covers `check_update.py` beside `reorient.py` (`test_state.py`, `test_run.py`, `test_procs.py`, `test_config.py`, `test_dash.py`, `test_ci.py`, `test_branches.py`, `test_evidence.py`, `test_report.py`, `test_ticket.py`, `test_docs.py`, `test_distill.py`, `test_check_doc.py`, `test_os.py`, `test_guard_push.py`, `test_guard_write.py`, `test_inv.py`, `test_brief.py`, `test_fleet.py`, `test_campaign.py`, `test_reorient.py`); `test_campaign.py` and `test_fleet.py` also cover `tempo_usage.py`. The store has `test_db.py`, `test_store.py`, `test_import.py`, `test_python.py`, `test_store_guard.py` and `test_guard_spawn_store.py`; `test_guard_bash.py` covers the one Bash hook and the `GUARDS OFF:` line. A test seeds task state through `state_seed.py`, which calls the access functions, and writes no control file by hand except to test the import or a broken file; `state_fixture.py` builds a scratch store, with old files when asked. `test_panel.py` runs `claude plugin validate plugins/tempo` and `claude plugin test plugins/tempo` (the panel's TypeScript tests) when the claude CLI is installed. `test_agents.py` checks rules every agent file shares. `test_docs_reference.py` checks that every command has a row in [commands.md](commands.md) and every agent and skill a row on this page.
+Run them as [install.md](install.md#run-the-tests) says. Most scripts and hooks have their own test file; `test_run.py` also covers `guard_spawn.py`, `tempo_base.py` and `tempo_baseline.py`, and `test_reorient.py` covers `check_update.py` beside `reorient.py` (`test_state.py`, `test_run.py`, `test_procs.py`, `test_config.py`, `test_dash.py`, `test_ci.py`, `test_branches.py`, `test_evidence.py`, `test_report.py`, `test_ticket.py`, `test_docs.py`, `test_distill.py`, `test_check_doc.py`, `test_os.py`, `test_guard_push.py`, `test_guard_write.py`, `test_inv.py`, `test_brief.py`, `test_fleet.py`, `test_campaign.py`, `test_reorient.py`); `test_campaign.py` and `test_fleet.py` also cover `tempo_usage.py`. The store has `test_db.py`, `test_store.py`, `test_import.py`, `test_python.py`, `test_store_guard.py` and `test_guard_spawn_store.py`; `test_guard_bash.py` covers the one Bash hook and the `GUARDS OFF:` line. A test seeds task state through `state_seed.py`, which calls the access functions, and writes no control file by hand except to test the import or a broken file; `state_fixture.py` builds a scratch store, with old files when asked. `test_panel.py` runs `claude plugin validate plugins/tempo` and `claude plugin test plugins/tempo` (the panel's TypeScript tests) when the claude CLI is installed. `test_agents.py` checks rules every agent file shares. `test_docs_reference.py` checks that every command has a row in [commands.md](commands.md) and every agent, skill and Mode file a row on this page.
 
 ## Why the document standard is plain
 

@@ -13,8 +13,8 @@
       (orchestrator 2.7.0.1), written to prompts/<L>-<mode>.md with its own fields only.
   tempo_prompt.py roles     the facts each role gets, and the fields each role and mode must be given
 
-An --input that does not exist, a shared fact the role needs and nobody set, or a required field left out is an ERROR and
-nothing is written (exit 2): an agent that lacks one stops half way. Fields are facts, never verdicts (orchestrator 5.2.4).
+An --input that does not exist, a shared fact the role needs and nobody set, a required field left out, or a reviewer lens
+with no Mode file entry is an ERROR and nothing is written (exit 2): an agent that lacks one stops half way. Fields are facts, never verdicts (orchestrator 5.2.4).
 Standard library only.
 """
 import argparse
@@ -40,6 +40,7 @@ if sys.platform == "win32":  # the console code page cannot carry every characte
 HERE = Path(__file__).resolve().parent
 SKILLS = HERE.parents[1]
 TEMPLATES = SKILLS / "artifact-templates" / "templates"
+MODES_DIR = SKILLS.parent / "modes"
 
 DOCS = ["docs files", "docs line", "docs script"]
 RUNS = ["worktree root", "worktree setup", "keep-out paths"]
@@ -71,8 +72,19 @@ REQUIRED = {
     ("reproducer", None): ["base", "repro branch", "budget"],
 }
 MODES = {"architect": ["SPEC", "HANDOFF", "SPEC+HANDOFF", "PLAN", "AMEND"], "builder": ["PREFLIGHT", "BUILD", "FIX"],
-         "integrator": ["MERGE", "REBASE", "UPDATE"], "reproducer": ["BUG", "REPRODUCE", "ROOT-CAUSE"],
-         "investigator": ["HYPOTHESES", "QUESTIONS"]}
+         "integrator": ["MERGE", "REBASE", "UPDATE", "START"], "reproducer": ["BUG", "REPRODUCE", "ROOT-CAUSE"],
+         "investigator": ["HYPOTHESES", "QUESTIONS"], "qa": ["JOINT", "STANDALONE"]}
+OPTIONAL_MODE = {"qa"}  # with no mode the agent file's Procedure is the whole of it
+DIFF_LENSES = ("CORRECTNESS", "SECURITY", "SPEC", "ORDER")
+# (role, mode, or the reviewer's lens): the files of modes/ the agent reads before anything else, in reading order
+MODE_FILES = {
+    **{(role, mode): [f"{role}-{mode.lower()}"] for role, modes in MODES.items() for mode in modes},
+    ("architect", "SPEC+HANDOFF"): ["architect-spec", "architect-handoff", "architect-spec-handoff"],
+    ("reproducer", "BUG"): ["reproducer-bug", "reproducer-reproduce", "reproducer-root-cause"],
+    **{("reviewer", lens): ["reviewer-diff"] for lens in DIFF_LENSES},
+    **{("reviewer", lens): [f"reviewer-{lens.lower()}"]
+       for lens in ("SPEC-PRECHECK", "HIGH-CHECK", "REPRO-CHANGE", "DOCS-DELIVERY")},
+}
 COMMANDS = ["test_one", "typecheck", "build", "lint", "build_scoped", "lint_scoped"]
 
 
@@ -132,16 +144,31 @@ def line(name, value):
     return f"- {name}:\n{fence}\n{value}\n{fence}"
 
 
+def lens_of(d, label, fields):
+    """The reviewer's lens: the field given, else the one its first prompt holds (a continuation repeats no field)."""
+    if "lens" in fields:
+        return fields["lens"]
+    try:
+        first = (d / "prompts" / f"{label}.md").read_text(encoding="utf-8")
+    except OSError:
+        return None
+    found = re.search(r"^- lens: (.+)$", first, re.M)
+    return found[1].strip() if found else None
+
+
 def make(d, a):
     common = load(d)
     facts, template, runs = ROLES[a.role]
     if a.mode and a.role in MODES and a.mode not in MODES[a.role]:
         fail(f"{a.role} has no mode {a.mode}: {', '.join(MODES[a.role])}")
-    if a.role in MODES and not a.mode:
+    if a.role in MODES and a.role not in OPTIONAL_MODE and not a.mode:
         fail(f"{a.role} needs --mode: {', '.join(MODES[a.role])}")
     if not re.fullmatch(r"[\w.-]+", a.label):
         fail(f"--label '{a.label}' is not a file name")
     fields = pairs(a.field, a.field_file)
+    lenses = [lens for role, lens in MODE_FILES if role == "reviewer"]
+    if a.role == "reviewer" and "lens" in fields and fields["lens"] not in lenses:
+        fail(f"reviewer has no lens {fields['lens']}: {', '.join(lenses)}")
     if not a.again:
         missing = [f for f in REQUIRED.get((a.role, None), []) + REQUIRED.get((a.role, a.mode), []) if f not in fields]
         if missing:
@@ -157,11 +184,17 @@ def make(d, a):
     output = output if output.is_absolute() else d / output
     if d not in output.resolve().parents:
         fail(f"--output {output} is outside the task folder")
+    key = lens_of(d, a.label, fields) if a.role == "reviewer" else a.mode
+    modes = [MODES_DIR / f"{name}.md" for name in MODE_FILES.get((a.role, key), [])]
+    absent = [str(p) for p in modes if not p.is_file()]
+    if absent:
+        fail(f"no such mode file: {', '.join(absent)}")
     check = " ".join(["python3", shlex.quote(str(SKILLS / "document-standard" / "scripts" / "check_doc.py"))]
                      + (["--limit " + shlex.quote(x) for x in common.get("limits") or []] if "qa" in facts else []))
     L = [f"# {a.label}", "", f"- Task ID: {d.name}", f"- Task folder: {d}"]
     if a.mode:
         L.append(f"- Mode: {a.mode}")
+    L += [f"- Mode file: {p}" for p in modes]
     L += [line(k, v) for k, v in fields.items()]
     L.append("- Inputs:" + ("" if inputs else " NIL"))
     L += [f"  - {p}" for p in inputs]

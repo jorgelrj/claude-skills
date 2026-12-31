@@ -153,11 +153,25 @@ class Waiting(unittest.TestCase):
         a = answer(task("SPEC", "WAITING-ON-JORGE", waiting="esc-1.md", autopilot=True, explain=True))
         self.assertEqual(a["action"], "ASK waiting")
         self.assertEqual(a["do"][0], f"python3 {SCRIPTS}/tempo_state.py wait {DIR}")
-        self.assertIn(f"send the question of {DIR}/esc-1.md as SKILL.md §4.2 says", text(a))
-        self.assertIn("§4.5.1 first: autopilot is on", text(a))
+        self.assertIn(f"the question is in {DIR}/esc-1.md: send Jorge one message of its own", text(a))
+        self.assertIn(f"(§4.2 step 3 of {SKILL}/SKILL.md)", text(a))
+        self.assertNotIn("tempo_asks.py", text(a))  # the stop carries the explanation: only Jorge answers
         self.assertIn("§3.6.1", text(a))
         self.assertIn("§6 Answer", a["then"])
         self.assertIn(f"tempo_state.py wait {DIR} --clear", a["then"])
+
+    def test_on_autopilot_the_critical_list_judges_the_file_again(self):
+        a = answer(task("SPEC", "WAITING-ON-JORGE", waiting="esc-1.md", autopilot=True))
+        self.assertIn(f"python3 {SCRIPTS}/tempo_asks.py critical {DIR}/esc-1.md", a["do"])
+        self.assertIn("CRITICAL: NO", text(a))
+        self.assertNotIn("tempo_asks.py", text(answer(task("SPEC", "WAITING-ON-JORGE", waiting="esc-1.md"))))
+
+    def test_a_pause_or_an_outside_wait_is_given_no_message(self):
+        for kind in ("pause", "external"):
+            a = answer(task("SPEC", "WAITING-ON-JORGE", waiting="task.md", autopilot=True, wait_kind=kind))
+            self.assertEqual(a["action"], "ASK waiting")
+            self.assertNotIn("send Jorge", text(a))
+            self.assertNotIn("tempo_asks.py", text(a))
 
     def test_the_explanation_is_answered_in_its_section_4(self):
         self.assertIn("§4", answer(task("SPEC", "WAITING-ON-JORGE", waiting="explain.md", explain=True))["then"])

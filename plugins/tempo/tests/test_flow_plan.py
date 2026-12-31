@@ -223,7 +223,8 @@ class Bug(Case):
         return task(stage, "BUG", "M", **(state or {})), facts("task.md", *files, **more)
 
     def test_the_reproducer_writes_the_missing_document(self):
-        self.says(*self.bug("INVESTIGATE"), "AGENT reproducer", "--mode BUG", "investigator.md")
+        self.says(*self.bug("INVESTIGATE"), "AGENT reproducer", "--mode BUG", "investigator.md",
+                  "investigator mode file=", "modes/investigator-hypotheses.md")
         self.says(*self.bug("REPRODUCE"), "AGENT reproducer", "--mode BUG", "--output repro.md")
 
     def test_hypotheses_done(self):

@@ -2,23 +2,23 @@
 import unittest
 from pathlib import Path
 
+import _agents
+
 PLUGIN = Path(__file__).resolve().parents[1]
 ORCH = PLUGIN / "skills" / "orchestrator" / "references" / "bug.md"
 INTEGRATE = PLUGIN / "skills" / "orchestrator" / "references" / "integrate.md"
 STATE = PLUGIN / "skills" / "orchestrator" / "scripts" / "tempo_state.py"
-REVIEWER = PLUGIN / "agents" / "reviewer.md"
-REPRODUCER = PLUGIN / "agents" / "reproducer.md"
-INTEGRATOR = PLUGIN / "agents" / "integrator.md"
+REVIEWER, REPRODUCER, INTEGRATOR = "reviewer", "reproducer", "integrator"  # agents: read with their Mode files
 TEMPLATE = PLUGIN / "skills" / "artifact-templates" / "templates" / "repro.md"
 
 
 def text(p):
-    return p.read_text(encoding="utf-8")
+    return _agents.text(p) if isinstance(p, str) else p.read_text(encoding="utf-8")
 
 
 def line(p, start):
     ls = [l for l in text(p).splitlines() if l.startswith(start)]
-    assert len(ls) == 1, f"{p.name}: one line starting {start!r}, got {len(ls)}"
+    assert len(ls) == 1, f"{p}: one line starting {start!r}, got {len(ls)}"
     return ls[0]
 
 

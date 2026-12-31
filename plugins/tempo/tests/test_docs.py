@@ -1126,7 +1126,7 @@ class StampConflictText(unittest.TestCase):
         return t[a:t.index(end, a + len(start))]
 
     def test_the_integrator_takes_the_base_file_and_acks_again(self):
-        rule = self.text("agents/integrator.md", "4. On a conflict:", "4.1 Docs step")
+        rule = self.text("agents/integrator.md", "4. On a conflict:", "### From REBASE")
         step = self.text("agents/integrator.md", "4. ACK list", "## Running commands")
         for words in ("ACTIVE or INACTIVE", "UPDATE on or off", "git checkout <that commit> -- <home>/.acks.json",
                       "`--ours`", "git rebase --skip"):

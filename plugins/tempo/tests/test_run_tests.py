@@ -24,7 +24,7 @@ class Pick(unittest.TestCase):
     def test_prompt_and_doc_changes_pick_the_fast_tests(self):
         for path in ("plugins/tempo/agents/builder.md", "plugins/tempo/commands/fleet.md", "plugins/tempo/README.md",
                      "plugins/tempo/docs/install.md", "plugins/tempo/skills/orchestrator/SKILL.md",
-                     "plugins/tempo/CHANGELOG.md"):
+                     "plugins/tempo/CHANGELOG.md", "plugins/tempo/modes/builder-fix.md"):
             chosen, fast, _ = self.picked([path])
             self.assertEqual((chosen, fast), (run_tests.FAST, True), path)
 

@@ -142,6 +142,14 @@ class Reorient(unittest.TestCase):
         self.assertIn("waits on Jorge", text)
         self.assertIn("esc-1.md", text)
 
+    def test_a_waiting_task_of_a_stage_that_is_read_is_asked_again_by_the_next_script(self):
+        self.task("W-1", "JOINT-QA", "WAITING-ON-JORGE", waiting="esc-1.md")
+        text = self.context(self.run_hook())
+        line = next(x for x in text.splitlines() if x.startswith("- W-1 "))
+        self.assertIn("§6.7 and §4", line)
+        self.assertIn("that command says how to ask again", line)
+        self.assertNotIn("§4.2", line)
+
     def test_a_stage_the_next_script_has_a_rule_for_names_no_section(self):
         self.task("T-001", "SPEC", "WAITING-ON-JORGE", waiting="esc-1.md", explain=True, autopilot=True)
         self.task("T-002", "BUILD")

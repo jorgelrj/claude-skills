@@ -295,6 +295,8 @@ def _agrees(answer, e, state):
     kind, name = action.split(" ")[0], e.get("ev")
     if kind == "AGENT":
         return name == "agent" and e.get("action") == "start"
+    if action == "RUN stop-file":  # on autopilot the file is written: the next ask judges it, then waits or accepts
+        return name == "wait" and bool(e.get("file")) or name == "decide"
     if kind == "ASK":
         return name == "wait" and bool(e.get("file")) or name == "decide" and bool(state.get("autopilot"))
     if kind == "WAIT":

@@ -1,7 +1,7 @@
 """TEMPO flow: what a task does next, decided from its stored state (docs/tempo-engine-design.md, section 4).
 
-It does no input or output and imports only tempo_say and the four modules of stage rules, which do none either, so
-each rule is tested with a made-up state. tempo_next.py gathers the facts and prints the answer. A stage in their
+It does no input or output and imports only tempo_say, tempo_flow_gates and the four modules of stage rules, which do
+none either, so each rule is tested with a made-up state. tempo_next.py gathers the facts and prints the answer. A stage in their
 STAGES is answered by its rule; any other one is read from the sections it names.
 
 next_action(state, facts) -> {"task", "dir", "stage", "action", "do": [str], "then", "why"}. `state` is the stored
@@ -13,6 +13,7 @@ import shlex
 from pathlib import PurePath
 
 import tempo_flow_build
+import tempo_flow_gates
 import tempo_flow_plan
 import tempo_flow_review
 import tempo_flow_ship
@@ -337,27 +338,30 @@ def _paused(state, facts):
 
 
 def _waiting(state, facts):
-    dir, skill = facts["dir"], facts["skill"]
+    dir = facts["dir"]
     quoted = shlex.quote(dir)
     clear = state_cmd(facts, "wait", quoted, "--clear")
     name = one(state.get("waiting") or "")
     agents = agent_lines(state, dir, facts["scripts"])
     if state.get("stage") == "CI-WAIT" and name == "pr.md":
-        do = [clear, f"then watch the PR: read {skill}/references/pr-watch.md, 3.12.1 step 1, and ask again", *agents]
+        do = [clear, f"then watch the PR: read {facts['skill']}/references/pr-watch.md, 3.12.1 step 1, and ask again",
+              *agents]
         return ("RUN wait-clear", do, "ask again: the PR is watched",
                 "stage CI-WAIT waits on pr.md, left by an older TEMPO: no question is open")
     file = in_task(name, dir) if name else None
-    do = [state_cmd(facts, "wait", quoted),
-          f"send the question of {file} as SKILL.md §4.2 says" if file else "send the question as SKILL.md §4.2 says"]
+    base = name.rsplit("/", 1)[-1]
+    question = state.get("wait_kind") not in ("pause", "external")
+    do = [state_cmd(facts, "wait", quoted)]
+    if question:
+        do.append((f"the question is in {file}: " if file else "") + tempo_flow_gates.message(state, facts, base))
     if state.get("explain"):
         where = facts["held"].get("3.6.1")
         do.append("the stop carries the explanation: §3.6.1 of " +
-                  (f"{skill}/references/{where}" if where else f"{skill}/SKILL.md"))
-    if state.get("autopilot"):
-        do.append("§4.5.1 first: autopilot is on")
+                  (f"{facts['skill']}/references/{where}" if where else f"{facts['skill']}/SKILL.md"))
+    if question and file and state.get("autopilot"):
+        do += _judged_again(state, facts, file, base)
     if state.get("flow") in FLOW_SECTIONS:
         do.append(f"read {_reading(state, facts, sections(state))}")
-    base = name.rsplit("/", 1)[-1]
     if base.startswith("esc-"):
         record = f"record the answer in {file} §6 Answer"
     elif base == "explain.md":
@@ -366,6 +370,18 @@ def _waiting(state, facts):
         record = f"record the answer in {file}" if file else "record the answer"
     why = "the task waits on Jorge" + ("" if file else ", and no file is stored with the wait")
     return "ASK waiting", [*do, *agents], f"{record}, then {clear}", why
+
+
+def _judged_again(state, facts, file, base):
+    """What autopilot may do with a question that waits; nothing for one that only Jorge answers."""
+    if state.get("explain") or state.get("flow") in FLOW_SECTIONS \
+            or base == "plan.md" and state.get("mode") == "PLAN-ONLY":
+        return []
+    command = f"python3 {shlex.quote(facts['scripts'] + '/tempo_asks.py')} critical {shlex.quote(file)}"
+    return [command,
+            "autopilot is on: only `CRITICAL: NO` lets the recommendation be taken, never for a GATE-CLARIFY question: "
+            f"record it as {facts['skill']}/references/autopilot.md 4.5.2 and 4.5.3 say, with its decide, after the wait "
+            "is cleared. With any other result the question stays Jorge's"]
 
 
 def _in_flight(state, facts, stage, agents):
@@ -387,6 +403,16 @@ def _in_flight(state, facts, stage, agents):
 def _running(state, facts, stage):
     dir = facts["dir"]
     agents = agent_lines(state, dir, facts["scripts"])
+    stop = tempo_flow_gates.open_stop(state, facts)
+    if stop:
+        action, do, then, why = stop
+        if state.get("flow") in FLOW_SECTIONS:
+            do = [*do, f"read {_reading(state, facts, sections(state))}"]
+        return action, [*do, *agents], then, why
+    if not agents:
+        gated = tempo_flow_gates.gate_plan(state, facts)
+        if gated:
+            return gated
     if has_rule(state):
         answer = _in_flight(state, facts, stage, agents) if agents else STAGES[stage](state, facts)
         action, do, then, why = answer
@@ -419,7 +445,8 @@ def _running(state, facts, stage):
 
 
 def next_action(state, facts):
-    """The answer for one task. The first that holds: claimed, ended, paused, waiting, agents in flight, the stage."""
+    """The answer for one task. The first that holds: claimed, ended, paused, waiting, an open stop, agents in flight, the
+    gate of the plan, the stage."""
     state = state or {}
     stage, task = "NIL", facts["label"]
     if facts["claimed"]:

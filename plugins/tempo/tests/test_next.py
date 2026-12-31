@@ -428,7 +428,7 @@ class Walk(Base):
         self.env.update(TEMPO_LOCK_DIR=str(self.tmp / "locks"), TEMPO_HEAVY_MAX_LOAD="0")
         self.init_task()
         self.live, self.fixes, self.failed = False, 0, set()  # what the agents of the walk write
-        self.spec, self.order, self.blocked = SPEC, WORK_ORDER, False
+        self.spec, self.order, self.blocked, self.card = SPEC, WORK_ORDER, False, CARD
 
     def init_task(self, *options):
         self.d = self.root / self.state("claim", self.root).split("TASK:")[1].split()[0]
@@ -475,6 +475,116 @@ class Walk(Base):
         path = self.d / name
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text(text, encoding="utf-8")
+
+    # ---------- stops and gates on autopilot ----------
+
+    sleeper, kill_and_compare = Killed.sleeper, Killed.kill_and_compare
+
+    def to_the_spec_gate(self):
+        """A lane L task on autopilot, walked to the gate of a Spec with two open decisions."""
+        self.init_task("--autopilot")
+        self.card = CARD.replace("Lane: M", "Lane: L").replace("Size: M", "Size: L")
+        self.spec = SPEC.replace("- Done-when map: DW-1 → AC-1\n", "- Done-when map: DW-1 → AC-1\n" + "".join(
+            f"- D-{n}: Which label {n}? Options: (a) short (b) long. Recommended: a, because it fits. Critical: NO.\n"
+            for n in (1, 2)))
+        seen = []
+        for _ in range(40):
+            a = self.ask()
+            seen.append(f"{a['stage']} {a['action']}")
+            if a["action"] == "RUN accept-gate":
+                return a
+            self.act(a)
+        self.fail("\n".join(seen))
+
+    def decides(self, a):
+        return [x for x in self.commands(a) if " decide " in x]
+
+    def accept(self, command):
+        self.run_printed(command, **{"the question": "which label", "the recommended option": "a",
+                                     "its reason": "it fits", "the best option not taken": "b",
+                                     "what changes if the choice turns out wrong": "a longer label"})
+
+    def test_a_lane_l_task_on_autopilot_passes_the_spec_gate(self):
+        a = self.to_the_spec_gate()
+        first, second = self.decides(a)
+        self.accept(first)
+        a = self.ask()
+        self.assertEqual(a["action"], "RUN accept-gate", a)
+        self.assertEqual(len(self.decides(a)), 1, a)
+        self.assertIn("D-2: ", self.decides(a)[0])
+        self.accept(self.decides(a)[0])
+        a = self.ask()
+        self.assertEqual(a["action"], "RUN spec-done", a)
+        self.act(a)
+        for _ in range(10):
+            a = self.ask()
+            if a["stage"] == "BUILD":
+                break
+            self.act(a)
+        self.assertEqual(a["stage"], "BUILD", a)
+        self.assertEqual([x["kind"] for x in tempo_state.read_stored(self.d)["decisions"]], ["GATE-SPEC", "GATE-SPEC"])
+
+    def test_the_same_answer_after_a_kill_at_an_open_stop(self):
+        a = self.to_the_spec_gate()
+        self.accept(self.decides(a)[0])
+        self.assertEqual([x["from"] for x in tempo_state.read_stored(self.d)["decisions"]], ["spec.md D-1"])
+        self.kill_and_compare(self.d)  # a partly accepted gate
+        a = self.ask()
+        self.assertEqual(a["action"], "RUN accept-gate")
+        self.assertEqual([("D-2: " in x, "'spec.md D-2'" in x) for x in self.decides(a)], [(True, True)], a)
+        self.write("esc-1.md", "# Escalation\n\n## 2 Kind\nASK\nCritical: DATA\n\n## 6 Answer\nNIL\n")
+        self.kill_and_compare(self.d)  # an open stop
+        self.assertEqual(self.ask()["action"], "ASK stop")
+        self.state("wait", self.d, "esc-1.md")
+        self.kill_and_compare(self.d)  # a wait
+        self.assertEqual(self.ask()["action"], "ASK waiting")
+
+    def test_a_session_pick_of_the_whole_gate_is_not_asked_again(self):
+        self.to_the_spec_gate()
+        self.state("set", self.d, "--autopilot", "off")
+        self.state("wait", self.d, "spec.md")
+        self.state("wait", self.d, "--clear")
+        self.state("decide", self.d, "GATE-SPEC", "--session-pick", "--question",
+                   "Approve spec.md with its recommendations (D-1 to D-2)?", "--choice", "a", "--why", "it fits",
+                   "--from", "spec.md")
+        a = self.ask()
+        self.assertNotIn(a["action"], ("ASK gate-spec", "RUN accept-gate"), a)
+
+    def test_a_plan_only_workspace_is_moved_to_planned_and_then_asked(self):
+        self.d = self.root / self.state("claim", self.root).split("TASK:")[1].split()[0]
+        self.state("init", self.d, "--task", self.d.name, "--title", "Show the total", "--flow", "WORKSPACE",
+                   "--mode", "PLAN-ONLY", "--base-branch", "develop", "--base-commit", self.base)
+        self.state("set", self.d, "--stage", "PLAN")
+        self.write("plan.md", "# Plan\n")
+        a = self.ask()
+        self.assertEqual(a["action"], "RUN plan-done", a)
+        self.run_printed(a["do"][-1])
+        for _ in range(2):
+            a = self.ask()
+            self.assertEqual((a["stage"], a["action"]), ("PLANNED", "ASK gate-plan"), a)
+
+    def test_a_stop_answered_after_build_cleared_the_plan_wait_does_not_raise_the_plan_gate_again(self):
+        step = "3.14 build approved: run 3.14 again"
+        for flow in ("FEATURE", "WORKSPACE"):
+            with self.subTest(flow):
+                self.d = self.root / self.state("claim", self.root).split("TASK:")[1].split()[0]
+                self.state("init", self.d, "--task", self.d.name, "--title", "Show the total", "--flow", flow,
+                           "--mode", "PLAN-ONLY", "--base-branch", "develop", "--base-commit", self.base)
+                self.state("set", self.d, "--stage", "PLANNED")
+                self.write("plan.md", "# Plan\n")
+                self.state("wait", self.d, "plan.md")
+                self.state("wait", self.d, "--clear")
+                self.state("set", self.d, "--next", step)
+                esc = "# Escalation\n\n## 2 Kind\nASK\nCritical: SCOPE\n\n## 6 Answer\n{}\n"
+                self.write("esc-1.md", esc.format("NIL"))
+                self.state("wait", self.d, "esc-1.md")
+                self.assertEqual(self.ask()["action"], "ASK waiting")
+                self.write("esc-1.md", esc.format("(b), ship it as it is"))
+                self.state("wait", self.d, "--clear")
+                self.kill_and_compare(self.d)
+                a = self.ask()
+                self.assertEqual((a["stage"], a["action"]), ("PLANNED", "READ section"), a)
+                self.assertIn(step, " ".join(a["do"]))
 
     def test_a_task_walks_from_triage_to_review(self):
         seen = []
@@ -775,7 +885,11 @@ class Walk(Base):
     def work(self, label):
         """What the agent `label` leaves behind."""
         if label == "triage":
-            self.write("task.md", CARD)
+            self.write("task.md", self.card)
+        elif label.startswith("scout-"):
+            self.write(f"explore/{label.partition('-')[2]}.md", "# Scout\n\n- `src/total.py`: the total\n")
+        elif label == "reviewer-precheck":
+            self.write("review/spec-precheck.md", "# Pre-check\n\n## 2 Candidate findings\nNIL\n")
         elif label == "architect":
             live = "Live: CLI `cat src/total.py` · Expect: the new total" if self.live else "Live: NONE (docs: a constant)"
             self.write("spec.md", self.spec.replace("Live: NONE (docs: a constant)", live, 1))

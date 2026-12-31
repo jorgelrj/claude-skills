@@ -17,13 +17,17 @@ ORCH = _skill.ORCH
 REFERENCES = ORCH / "references"
 sys.path.insert(0, str(ORCH / "scripts"))
 import tempo_flow  # noqa: E402
+import tempo_ledger  # noqa: E402
+import tempo_next  # noqa: E402
 import tempo_say  # noqa: E402
+# Both ledgers as one: no run imports the second.
+LEDGER = {**tempo_flow.RULES, **tempo_ledger.RULES}
 # A number after one of these is another document's: `docs skill §7.8`, `triage-rubric 3.11.6`, `resume step 4.2`, `qa 1.4.1`.
 OTHERS = re.compile(r"(?:rubric|review-rules|document-standard|skill|config|qa|resume|architect|builder|integrator|reviewer|"
                     r"triage|campaign|fleet|HANDOFF|SPEC|AMEND|PLAN|MERGE|before|TEMPO|older than)(?: step)?s?,? *§? *$")
 NUMBER = re.compile(r"(?<![\w.#/-])(\d+(?:\.\d+)+)(?![\w%])")
-LIMIT = 82_000
-FLOOR = 841  # 20 below the citations counted after the sections left the skill
+LIMIT = 19_999
+FLOOR = 895  # 20 below the citations counted after the skill was cut to its short lines
 
 # Every rule of each section that left SKILL.md (§2, §3, 3.1 to 3.14, §9, §10, §11) and of the four files under
 # references/ that were trimmed with them: a numbered rule by its number, a bullet by its section and first words, a
@@ -83,6 +87,19 @@ MOVED_RULES = """
 3.12.2; 3.12.2.1; 3.12.2.1.1; 3.12.2.2; 3.12.2.2.1; 3.12.2.2.2; 3.12.2.2.3; 3.12.2.3; 3.12.2.4; 3.12.2.5; 3.12.2.6
 3.12.2.7; 3.12.3
 10; 10.1; 10.2; 10.3; 10.4; 10.5; 10.6; 10.7; 10.7.1; 10.8; 10.9; 11; 11.1; 11.2; 11.2.1; 11.3
+0.1; 0.2; 0.3; 0.4; 0.5; 0.5.0; 0.5.1; 0.5.2; 0.6; 0.7; 0.8; 0.9; 0.26; 0.26.1; 0.26.2; 0.27; 0.28; 0.29; 0.30; 0.31
+0.32; 0.33; 0.34; 0.35; 0.36; 0.38; 0.10; 0.11; 0.11.2; 0.11.3; 0.11.1; 0.12; 0.13; 0.14; 0.15; 0.16; 0.17; 0.18
+0.19; 0.20; 0.21; 0.22; 0.23; 0.24; 0.25
+1.0; 1.0.1; 1.0.2; 1.0.3; 1.0.4; 1.0.5; 1.0.6; 1.0.7; 1.0.8; 1.0.9; 1.0.10; 1.0.11; 1.1; 1.1.1; 1.1.2; 1.1.3
+1.2; 1.2.1; 1.2.2; 1.3; 1.3.0; 1.3.0.1; 1.3.0.2; 1.3.0.3; 1.3.1; 1.3.1.0; 1.3.1.1; 1.3.1.2; 1.3.1.3; 1.3.1.4; 1.3.2
+1.3.4; 1.3.3; 1.3.3.1; 1.4; 1.5; 1.6; 1.6.0; 1.6.4; 1.6.1
+4.1; 4.1.1; 4.1.2; 4.2; 4 1. Write; 4 1.0.1 §3; 4 1.1 LOOP-LIMIT and; 4 1.1.2 LOOP-LIMIT from; 4 1.1.3 LOOP-LIMIT from
+4 1.1.1 MISSING-SOURCE; 4 1.2 GATE-PR; 4 1.3 No; 4 2. Run; 4 3. Send; 4 3.1 IF; 4 3.2 The; 4 4. End
+4.0; 4.0.0; 4.0.1; 4.2.1; 4.3; 4.3.0; 4.3.1; 4.4
+4.5; 4.5.1; 4.5 1. Write; 4.5 2. Run; 4.5 3. IF; 4.5 4. These; 4.5.1.1; 4.5.1.2; 4.5.2; 4.5.3; 4.5.4; 4.5.5; 4.5.6
+4.5.6.1; 4.5.7
+5.1; 5.2; 5.2.1; 5.2.2; 5.2.3; 5.2.4; 5.3; 5.4; 5.5; 5.6; 5.7; 5.8; 5.9; 5.9.1
+8.1; 8.2; 8.3; 8.4; 8.5; 8.6; 8.7; 8.8; 8.9; 8.10
 """
 MOVED_RULES = [x.strip() for line in MOVED_RULES.strip().splitlines() for x in line.split(";")]
 
@@ -218,6 +235,12 @@ test_flow_ship.CiWait.refused_bump: 3.12.1.2 CI-STUCK
 test_flow_ship.CiWait.round_push_goes_through_the_audit: 3.12.1.3
 test_state.ReviewAudit.qa_is_refused_while_a_lens_is_missing: 3.11 Reviewed head
 test_state.ShipNeedsQa.no_report_a_fail_a_blocked_and_a_missing_criterion_are_refused: 3.12 SHIP SHALL NOT run
+test_flow_gates.OpenStop.it_is_asked_at_every_stage_before_agents_and_the_stage_rule: 4.0
+test_flow_gates.Gates.the_plan_of_a_workspace_is_accepted_on_autopilot_and_asked_off_it: 4.4
+test_flow_gates.Autopilot.a_code_is_asked_and_named: 4.5.1
+test_flow_gates.Autopilot.a_verdict_of_none_is_accepted_with_its_decide: 4.5.2
+test_flow_gates.Autopilot.the_kinds_that_are_always_asked_and_what_cannot_be_read: 4.5 4. These
+test_flow_gates.Gates.a_plan_only_plan_is_always_asked: 4.5.5
 """.strip().splitlines():
     name, _, listed = test.partition(": ")
     TESTED.update({x.strip(): name for x in listed.split(";")})
@@ -275,7 +298,99 @@ def cited(text):
 
 def known():
     """Every number a citation may name: the rules of the skill and its references/, and those the engine holds."""
-    return _skill.numbers() | set(tempo_flow.RULES)
+    return _skill.numbers() | set(LEDGER)
+
+
+# The lines of SKILL.md that keep a rule's number and its core, in their order.
+SHORT_LINES = """
+0.1 0.5.0 0.5.1 0.7 0.8 0.11 0.12 0.38
+1.0 1.1 1.2 1.3 1.0.9 1.0.10 1.0.11 1.3.0 1.3.1 1.3.2 1.3.4 1.3.3 1.3.3.1 1.4 1.5 1.6 1.6.0 1.6.4 1.6.1 1.9
+4.1 4.2 4.0 4.2.1 4.3 4.3.0 4.3.1 4.4.1
+4.5.1 4.5.1.1 4.5.7
+5.2.3 5.2.4 5.4 5.6 5.9
+""".split()
+
+# The names of section 0 that a command or a file under references/ may use.
+NAMES = ("orch", "cfg", "state", "bl", "audit", "sens", "find", "prompt", "slice", "int", "affected", "land", "asks",
+         "search", "cost", "lane", "crit", "next", "br", "run", "procs", "report", "base", "ci", "distill", "ev", "docs",
+         "ticket", "inv", "fleet", "campaign", "notify", "stale")
+# What tempo_next.held() gave for each section a stage or a flow reads, before the rules left the skill.
+HELD = {"3.1": "plan.md", "3.2": "plan.md", "3.3": "bug.md", "3.4": "bug.md", "3.5": "bug.md", "3.6": "plan.md",
+        "3.6.1": "explain.md", "3.7": "plan.md", "3.8": "build.md", "3.9": "integrate.md", "3.13": "plan-only.md",
+        "3.14": "plan-only.md", "6.5": "workspaces.md", "6.6": "workspaces.md", "6.7": "workspaces.md",
+        "9": "split-tasks.md", "12": "standalone-qa.md", "13": "investigation.md"}
+
+
+def defines(text, name):
+    """Whether a text says what `<name>` is: ``<name>` is ...`, or `This skill's directory is `<name>``."""
+    return bool(re.search(rf"`<{name}>` is |directory is `<{name}>`", text))
+
+
+class Names(unittest.TestCase):
+    """A path that is taken from "section 0", the compaction note and the sections the engine names still lead to text."""
+
+    def setUp(self):
+        skill = (ORCH / "SKILL.md").read_text(encoding="utf-8")
+        self.zero = skill[skill.index("## 0 "):skill.index("## 1 ")]
+        self.named = {f: (REFERENCES / f).read_text(encoding="utf-8") for f in ("scripts.md", "session-scripts.md")}
+
+    def test_section_0_names_the_two_files_of_the_scripts(self):
+        for name in self.named:
+            self.assertIn(f"references/{name}", self.zero)
+
+    def test_section_0_says_which_file_holds_each_group(self):
+        line = next(x for x in self.zero.splitlines() if x.startswith("0.5.0 "))
+        for number in re.findall(r"(?m)^(0\.\d+) ", self.named["session-scripts.md"]):
+            if number != "0.5.0":
+                self.assertIn(number, line.partition("session-scripts.md")[2], number)
+
+    def test_every_name_a_command_or_a_file_uses_is_defined(self):
+        missing = []
+        for p in [*sorted((PLUGIN / "commands").glob("*.md")), *sorted(REFERENCES.glob("*.md"))]:
+            text = p.read_text(encoding="utf-8")
+            for name in NAMES:
+                if f"<{name}>" in text and not any(defines(x, name) for x in (text, self.zero, *self.named.values())):
+                    missing.append(f"{p.name}: <{name}>")
+        self.assertEqual(missing, [])
+
+    def test_each_section_is_held_where_it_was(self):
+        held = tempo_next.held()
+        wanted = {s for secs in (*tempo_flow.SECTIONS.values(), *tempo_flow.FLOW_SECTIONS.values()) for s in secs}
+        self.assertEqual({s: held.get(s) for s in wanted | {"3.6.1"}}, {s: HELD[s] for s in wanted | {"3.6.1"}})
+        self.assertEqual(held.get("4.5"), "autopilot.md")
+
+    def test_the_start_of_an_integrator_passes_its_mode_file(self):
+        rule = (REFERENCES / "stacked.md").read_text(encoding="utf-8")
+        line = next(x for x in rule.splitlines() if "call `integrator` in mode START" in x)
+        for words in ("`BASE: AGENT`", "`Mode file: <orch>/../../modes/integrator-start.md`", "absolute path"):
+            self.assertIn(words, line)
+
+
+class Commands(unittest.TestCase):
+    """What the commands say of a stop: resume takes an open stop and an accept on autopilot from the engine."""
+
+    def setUp(self):
+        self.resume = (PLUGIN / "commands" / "resume.md").read_text(encoding="utf-8").splitlines()
+
+    def line(self, start):
+        return next(x for x in self.resume if x.startswith(start))
+
+    def test_an_accept_on_autopilot_is_the_engines(self):
+        line = self.line("   - IF no answer is given and autopilot is ON")
+        for words in ("`<next> <dir>`", "`CRITICAL: NO`"):
+            self.assertIn(words, line)
+        self.assertNotIn("4.5.1 says that the open stop is not critical", "\n".join(self.resume))
+
+    def test_an_open_stop_is_the_engines(self):
+        line = self.line("7. ")
+        for words in ("`ASK stop`", "`RUN accept-stop`", "wait"):
+            self.assertIn(words, line)
+
+    def test_no_other_order_of_the_steps(self):
+        for p in sorted((PLUGIN / "commands").glob("*.md")):
+            text = p.read_text(encoding="utf-8")
+            self.assertNotIn("as the escalation rules say", text, p.name)
+        self.assertNotRegex(self.line("4.2 CI-WAIT"), r"show me its question, options and recommendation again and stop")
 
 
 class SkillReferences(unittest.TestCase):
@@ -299,7 +414,7 @@ class SkillReferences(unittest.TestCase):
     def test_every_rule_that_other_files_cite_exists(self):
         missing, seen = [], 0
         for folder, kind in (("commands", "*.md"), ("agents", "*.md"), ("hooks", "*.py"), ("skills", "**/*.md"), ("skills", "**/*.py"),
-                             ("docs", "*.md")):
+                             ("docs", "*.md"), ("modes", "*.md")):
             for p in sorted((PLUGIN / folder).glob(kind)):
                 for m in re.finditer(r"orchestrator(?: skill)?(?:'s)?(?: section| step)? §?(\d+(?:\.\d+)*)", p.read_text(encoding="utf-8")):
                     seen += 1
@@ -325,7 +440,7 @@ class SkillReferences(unittest.TestCase):
                 text = (REFERENCES / f).read_text(encoding="utf-8")
                 n = m[1] if m else head
                 self.assertRegex(text, rf"(?m)^(?:#{{2,4}} | *- |){re.escape(n)} ", f"{f} does not hold {n}")
-        named |= {r.where.partition("/")[2] for r in tempo_flow.RULES.values() if r.where.startswith("references/")}
+        named |= {r.where.partition("/")[2] for r in LEDGER.values() if r.where.startswith("references/")}
         self.assertEqual(named, {p.name for p in REFERENCES.glob("*.md")},
                          "a file that neither the skill nor the ledger names is never read")
 
@@ -338,10 +453,13 @@ class SkillReferences(unittest.TestCase):
 class Ledger(unittest.TestCase):
     """`RULES` holds each rule that left the skill: its number, kind, place and words."""
 
+    def test_no_number_is_in_both_ledgers(self):
+        self.assertEqual(sorted(tempo_flow.RULES.keys() & tempo_ledger.RULES.keys()), [])
+
     def test_every_row_has_a_kind_words_and_a_place_that_is_there(self):
-        modules = ("tempo_flow", "tempo_flow_plan", "tempo_flow_build", "tempo_flow_review", "tempo_flow_ship", "tempo_say",
-                   "tempo_state")
-        for n, rule in tempo_flow.RULES.items():
+        modules = ("tempo_flow", "tempo_flow_gates", "tempo_flow_plan", "tempo_flow_build", "tempo_flow_review",
+                   "tempo_flow_ship", "tempo_say", "tempo_state")
+        for n, rule in LEDGER.items():
             with self.subTest(n):
                 self.assertIn(rule.kind, ("CHECK", "REFUSE", "PRINT", "JUDGE", "AGENT", "DROP"))
                 self.assertTrue(rule.words.strip())
@@ -363,12 +481,12 @@ class Ledger(unittest.TestCase):
 
     def test_every_rule_of_the_removed_sections_has_a_row(self):
         self.assertEqual(len(MOVED_RULES), len(set(MOVED_RULES)))
-        self.assertEqual([n for n in MOVED_RULES if n not in tempo_flow.RULES], [])
+        self.assertEqual([n for n in MOVED_RULES if n not in LEDGER], [])
 
     def test_every_rule_a_step_cites_is_in_its_file(self):
         """The stage rules name a file and rules of it: `ref(facts, 'x.md', '3.6 Gate')`, `t.read("x.md", "3.8 step 6")`."""
         cited_in, seen = [], 0
-        for module in ("tempo_flow_plan.py", "tempo_flow_build.py", "tempo_say.py"):
+        for module in ("tempo_flow_gates.py", "tempo_flow_plan.py", "tempo_flow_build.py", "tempo_say.py"):
             source = (ORCH / "scripts" / module).read_text(encoding="utf-8")
             cited_in += re.findall(r"""(?:ref\(facts, |t\.read\()["']([\w-]+\.md)["'], ["']([^"']+)["']""", source)
         for name, rule in cited_in:
@@ -391,7 +509,7 @@ class Ledger(unittest.TestCase):
         """The stage rules after the integrate name a file and a rule of it: `_ref(t, "review.md", "3.10.5")`."""
         files = {"_ship_ref": "ship.md", "_ci_ref": "ci-rounds.md", "_watch_ref": "pr-watch.md"}
         cited_in = []
-        for module in ("tempo_flow_review.py", "tempo_flow_ship.py"):
+        for module in ("tempo_flow_gates.py", "tempo_flow_review.py", "tempo_flow_ship.py"):
             source = (ORCH / "scripts" / module).read_text(encoding="utf-8")
             cited_in += re.findall(r"""_ref\(t, ["']([\w-]+\.md)["'], ["']([^"']+)["']\)""", source)
             cited_in += [(files[f], x) for f, x in re.findall(r"""(_ship_ref|_ci_ref|_watch_ref)\(t, ["']([^"']+)["']\)""", source)]
@@ -420,8 +538,8 @@ class Ledger(unittest.TestCase):
     def test_every_file_and_rule_a_step_names_in_its_text_is_there(self):
         """Also the places a step writes without `ref` or `read`: `SKILL.md §4.2 step 1.1.3`, `split-tasks.md 9.3`."""
         named = []
-        for module in ("tempo_flow_plan.py", "tempo_flow_build.py", "tempo_flow_review.py", "tempo_flow_ship.py",
-                       "tempo_say.py"):
+        for module in ("tempo_flow_gates.py", "tempo_flow_plan.py", "tempo_flow_build.py", "tempo_flow_review.py",
+                       "tempo_flow_ship.py", "tempo_say.py"):
             lines = (ORCH / "scripts" / module).read_text(encoding="utf-8").split("# ---------- the ledger ----------")[0]
             for name, number, step in re.findall(
                     r"(SKILL\.md|[a-z-]+\.md)`?,? \(?§?(\d+(?:\.\d+)+)(?: steps? (\d+(?:\.\d+)*))?", lines):
@@ -435,7 +553,7 @@ class Ledger(unittest.TestCase):
                                 or re.search(rf"(?m)^#{{2,4}} {re.escape(number)} ", text))
 
     def test_each_check_and_refusal_names_its_test(self):
-        rules = tempo_flow.RULES
+        rules = LEDGER
         self.assertEqual(sorted(TESTED), sorted(n for n, r in rules.items() if r.kind in ("CHECK", "REFUSE")))
         classes = {}
         for n, name in TESTED.items():
@@ -449,11 +567,11 @@ class Ledger(unittest.TestCase):
     def test_the_skill_holds_no_removed_rule(self):
         lines = (ORCH / "SKILL.md").read_text(encoding="utf-8").splitlines()
         self.assertEqual([x for x in lines if x.startswith("## 7 ")], [])
-        dotted = [n for n in tempo_flow.RULES if "." in n and " " not in n]
+        dotted = [n for n in LEDGER if "." in n and " " not in n]
         # an indented line is a sub-step of a section that stays (3.12.1 step 2.1), not the rule of that number
         starts = [x.removeprefix("- ").split(" ")[0].rstrip(".") for x in lines if not x.startswith(" ")]
-        self.assertEqual([n for n in starts if n in dotted], ["1.9", "4.4.1"],
-                         "the pointers to references/start.md and references/explain.md")
+        self.assertEqual([n for n in starts if n in dotted], SHORT_LINES,
+                         "the short lines: the whole rule is in references/")
 
     def test_the_moved_sections_are_gone(self):
         lines = (ORCH / "SKILL.md").read_text(encoding="utf-8").splitlines()
@@ -537,6 +655,30 @@ class Texts(unittest.TestCase):
         self.assertIn("raise that gate again", explain)
         self.assertIn("raise no new stop", spec)
         self.assertNotIn("raise the gate again", text)
+
+    def test_build_clears_the_plan_wait_before_a_step_that_can_raise_another_stop(self):
+        """A second wait would replace the one on plan.md and leave GATE-PLAN with no answer."""
+        resume = (REFERENCES / "plan-only.md").read_text(encoding="utf-8").partition("### 3.14 ")[2].split("\n### ")[0]
+        self.assertEqual(resume.count("wait <dir> --clear"), 1)
+        clear = resume.index("wait <dir> --clear")
+        self.assertLess(resume.index("BASE: STOP"), clear)
+        for words in ("SPEC-PRECHECK", "1.7.0.1", "Card check"):
+            self.assertLess(clear, resume.index(words), words)
+        repos = (REFERENCES / "workspaces.md").read_text(encoding="utf-8").partition("\n6.6 ")[2].split("\n6.7 ")[0]
+        self.assertEqual(repos.count("wait <dir> --clear"), 1)
+        self.assertLess(repos.index("wait <dir> --clear"), repos.index("Card check"))
+
+    def test_the_workspace_plan_gate_is_asked_of_the_engine(self):
+        """A session that judges the plan itself goes on to REPOS with no GATE-PLAN recorded."""
+        plan = self.rule("workspaces.md", "6.5 PLAN:")
+        order = [plan.index(x) for x in ("`<state> log <dir> PLAN plan.md PASS`", "`<next> <dir>`", "`set --stage REPOS`")]
+        self.assertEqual(order, sorted(order))
+        for words in ("Do not raise or accept it from your own reading", "`RUN accept-gate`", "`<cost>`",
+                      "`Explain: PENDING`", "PLAN-ONLY"):
+            self.assertIn(words, plan)
+        repos = self.rule("workspaces.md", "6.6 REPOS:")
+        sentence = repos.index("did not come through `build`")
+        self.assertIn("`<next> <dir>`", repos[sentence:repos.index("ticket sync `start`")])
 
     def test_an_amend_lets_the_builder_go_on_only_after_the_plan_checks(self):
         for start in ("3.8.6.1 Acting", "3.8.7 Amending"):

@@ -121,7 +121,7 @@ def note(d, s, held):
             f"before the next step. Then run {command} and do the one action it prints.")
     if s.get("status") == "WAITING-ON-JORGE" and s.get("waiting"):
         line += f" It waits on Jorge: {(d / s['waiting']).as_posix()}; "
-        line += "that command says how to ask again." if moved else "ask again only as §4.2 says."
+        line += "that command says how to ask again."
     elif s.get("next"):
         line += f" Next action: {s['next']}"
     return line

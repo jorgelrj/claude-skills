@@ -26,7 +26,7 @@ Run `/tempo:feature`, `/tempo:bug` or `/tempo:plan` from the workspace folder. T
 2. Triages the request against the workspace's repo list.
 3. Sends one CROSS-REPO scout per candidate repo. Each reports what its repo must change and every contract it shares with the others (shared DTOs, HTTP or message APIs, copied migrations, config keys), with the file on both sides.
 4. Has the architect write `plan.md`: one slice per repo, typed dependencies, and external blockers.
-5. Stops at GATE-PLAN. Autopilot accepts the plan, except while an explanation is pending.
+5. Stops at GATE-PLAN. On autopilot `tempo_next.py` accepts the plan with `decide`, and asks you when the critical script finds a choice on the [critical list](flows.md#autopilot) or cannot tell, or an explanation is pending. The plan of a plan-only run is always asked.
 6. Runs one child task per repo, in `<repo>/.tempo/<task-id>/`, each ending in its own draft PR. An S or M slice goes straight to Work Orders from its plan slice; an L slice, or one with an open decision, runs its own triage, explore and spec. `tracker.md` in the workspace task folder holds the cross-repo status.
 7. Runs a joint QA across the task branches with `validation.steps`, then `validation.teardown`.
 8. Marks the PRs ready, except one that must merge after another: that one stays a draft, and the final message says after which merge to mark it ready. Each child then watches its own PR, and the task ends when all of them are green and quiet. The ticket moves to merged only once every PR merged.
