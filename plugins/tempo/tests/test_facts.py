@@ -28,7 +28,7 @@ import tempo_state  # noqa: E402
 KEYS = {"files", "card", "repro", "spec", "split", "orders", "reports", "precheck", "order_checks", "decided", "runs",
         "log", "holds", "fix_round", "limits", "git", "integration", "integrate_run", "sync_due", "names", "judged",
         "ship", "review", "extra", "bumps", "findings", "qa", "criteria", "docs_checks", "pr_md", "prs", "ci",
-        "subjects", "parent_watch"}
+        "subjects", "parent_watch", "open_stop", "gates"}
 
 CARD = """# Task Card: T-001
 Lane: M · Issued by: orchestrator
@@ -201,6 +201,7 @@ class Files(Base):
         for key in ("split", "runs", "log", "holds"):
             self.assertEqual(got[key], [], key)
         self.assertEqual(got["judged"], {})
+        self.assertEqual((got["open_stop"], got["gates"]), ({}, {}))
         self.assertEqual(got["files"], frozenset({".task"}))
 
     def test_a_folder_that_is_not_there_holds_no_file(self):

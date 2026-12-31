@@ -20,6 +20,7 @@ The steps tell agents apart by their output file:
 import re
 
 import tempo_say
+from tempo_flow_gates import raise_stop
 from tempo_flow_build import Task, Unknown, _leaf, cmd, known, q
 from tempo_say import flat, one, rules
 
@@ -122,13 +123,6 @@ def _flying(t, pattern):
     return [one(aid) for aid, a in t.agents.items() if re.fullmatch(pattern, _leaf(a.get("output")))]
 
 
-def _ask(t, code, kind, words, why):
-    do = [*words, f"raise {kind}: write esc-<N>.md from its template, then {_state(t, 'wait', 'esc-<N>.md')}, and send "
-                  "the question to Jorge as the escalation rules say"]
-    then = f"record the answer in esc-<N>.md §6, then {_state(t, 'wait', '--clear')}"
-    return code, do, then, why
-
-
 def _git(t, *words):
     return cmd(" ".join(["git", "-C", q(t.repo), *words]))
 
@@ -199,7 +193,7 @@ def ask_loop_limit(t):
     if bump["refused"] != 1 or _answered(t, "LOOP-LIMIT", bump["position"]) \
             or _judged_since(t, f"loop-limit:r{t.n}", bump["position"]):
         return None
-    return _ask(t, "ASK loop-limit", "LOOP-LIMIT",
+    return raise_stop(t.state, t.facts, "loop-limit", "LOOP-LIMIT",
                 [f"run no reviewer before the answer; {_ref(t, 'review.md', '3.10.2')}"],
                 f"review round {t.n} is past the limit {t.counters.get('review_limit')}")
 
@@ -422,8 +416,9 @@ def ask_reading(t):
     kind = "BEHAVIOUR-CHANGE" if t.state.get("flow") == "BUG" else "OUT-OF-ORDER-DECISION"
     words = ["when the request, the ticket and its sources show which reading Jorge meant, ask nothing: record "
              f"{_judge(t, f'reading:r{t.n}')} (plan: the other reading is the one he meant)",
-             f"else only Jorge can say: {_ref(t, 'review.md', '3.10.5.2.2')}; the question's §5 is NIL"]
-    return _ask(t, "ASK reading", kind, words, "a blocking READING finding has no answer")
+             f"else only Jorge can say: {_ref(t, 'review.md', '3.10.5.2.2')}"]
+    return raise_stop(t.state, t.facts, "reading", kind, words, "a blocking READING finding has no answer",
+                      recommended=False)
 
 
 def judge_reading(t):
@@ -445,7 +440,7 @@ def ask_fix_chain(t):
     since = _bump(t)["position"]
     if not _fix_chain(t) or _answered(t, "FIX-CHAIN", since) or _judged_since(t, f"fix-chain:r{t.n}", since):
         return None
-    return _ask(t, "ASK fix-chain", "FIX-CHAIN",
+    return raise_stop(t.state, t.facts, "fix-chain", "FIX-CHAIN",
                 [f"no second patch: the last fix introduced a blocking finding; {_ref(t, 'review.md', '3.10.5.1')}"],
                 f"round {t.n} holds a blocking finding the last fix introduced")
 
@@ -796,7 +791,8 @@ def ask_missing_source(t):
         return None
     words = [f"never send it to BUILD: give what QA tried for {', '.join(one(x) for x in tags)}, from "
              f"{t.dir}/{one(report['file'])}", _ref(t, "qa.md", "3.11 Kinds of not-PASS")]
-    return _ask(t, "ASK missing-source", "MISSING-SOURCE", words, "a criterion is BLOCKED on what only Jorge can give")
+    return raise_stop(t.state, t.facts, "missing-source", "MISSING-SOURCE", words,
+                      "a criterion is BLOCKED on what only Jorge can give")
 
 
 def known_limit(t):
@@ -826,7 +822,7 @@ def ask_qa_limit(t):
     since = _since(t)
     if _answered(t, "LOOP-LIMIT", since) or _judged_since(t, f"loop-limit:qa{t.m}", since):
         return None
-    return _ask(t, "ASK loop-limit", "LOOP-LIMIT", [_ref(t, "qa.md", "3.11")],
+    return raise_stop(t.state, t.facts, "loop-limit", "LOOP-LIMIT", [_ref(t, "qa.md", "3.11")],
                 f"QA round {t.m} failed at the limit of {t.counters.get('qa_limit')} rounds")
 
 
@@ -934,14 +930,14 @@ def ask_audit(t, code):
             return None
         words = ["open or edit no PR", _state(t, "set", "--next", q(AUDIT_NEXT[code])),
                  _ref(t, "ship.md", "3.12 Audit")]
-        return _ask(t, "ASK audit", "AUDIT", words, f"the audit of {head[:7]} stops")
+        return raise_stop(t.state, t.facts, "audit", "AUDIT", words, f"the audit of {head[:7]} stops")
     answer = _answered(t, "GATE-PR", at)
     if not answer:
         next_ = "SHIP: HIGH risk answered -> (a) open the PR / (b) one more round"
         words = ["give the finding, what goes wrong in use, and the options: (a) open the PR with the risk named, (b) "
                  "one more round, (c) stop with the branch kept", _state(t, "set", "--next", q(next_)),
                  _ref(t, "review.md", "3.10.6.1.1")]
-        return _ask(t, "ASK gate-pr", "GATE-PR", words, f"the audit of {head[:7]} holds a HIGH risk")
+        return raise_stop(t.state, t.facts, "gate-pr", "GATE-PR", words, f"the audit of {head[:7]} holds a HIGH risk")
     n = _count(t)
     ruled = f"gate-pr:r{n}"
     if not _judged_since(t, ruled, answer["position"]):

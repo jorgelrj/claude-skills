@@ -19,6 +19,7 @@ import re
 import shlex
 
 import tempo_say
+from tempo_flow_gates import raise_stop
 from tempo_say import flat, one, rules
 
 NEEDS = {"BUILD": ("orders", "reports", "order_checks", "runs", "log", "holds", "fix_round", "git", "names", "judged"),
@@ -335,11 +336,9 @@ def loop_limit(t):
     last = known(t.facts.get("decided"), "decided").get("LOOP-LIMIT")
     if last and last["position"] > fix["position"]:
         return None
-    wait = cmd(t.state_cmd("wait", "esc-<N>.md"))
-    do = [f"raise LOOP-LIMIT with the options of {t.facts['skill']}/SKILL.md §4.2 step 1.1.3: run no REVIEW or QA on a "
-          f"red head. Write esc-<N>.md, then {wait}, and send the question as §4.2 says"]
-    then = f"record the answer in esc-<N>.md §6, then {cmd(t.state_cmd('wait', '--clear'))}"
-    return "ASK loop-limit", do, then, f"the review count {counters['review']} is past the limit {limit}"
+    words = ["its options are those of a LOOP-LIMIT from an integrate FAIL: run no REVIEW or QA on a red head"]
+    return raise_stop(t.state, t.facts, "loop-limit", "LOOP-LIMIT", words,
+                      f"the review count {counters['review']} is past the limit {limit}")
 
 
 def _round(t):

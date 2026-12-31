@@ -72,6 +72,13 @@ class Classes(unittest.TestCase):
                 got = self.one([init(), nxt], answer(action, then=then))
                 self.assertEqual(got, Counter({("TRIAGE", "REGRESSION"): 1}))
 
+    def test_a_stop_written_on_autopilot_agrees_with_its_wait_or_its_decide(self):
+        for nxt, wanted in ((ev("wait", file="esc-1.md"), "AGREES"), (ev("decide", kind="ASK"), "AGREES"),
+                            (ev("log", stage="TRIAGE", artifact="task.md", result="PASS"), "REGRESSION")):
+            with self.subTest(nxt["ev"]):
+                got = self.one([init(), nxt], answer("RUN stop-file", then="then ask again"))
+                self.assertEqual(got, Counter({("TRIAGE", wanted): 1}))
+
     def test_agrees_assumed(self):
         def decide(state, facts):
             if "external" not in (state.get("judgements") or {}):

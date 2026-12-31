@@ -28,6 +28,11 @@ integrate_run  {id, status: "running", "ended" or "dead", position, started}: th
                started: when its opts.json says it did (epoch seconds, as `at`), None once that is gone
 sync_due       whether a move to BUILD would be refused now for the ticket's start sync
 names          {repo, base_branch, task_branch, worktree_root, cfg}
+open_stop      {file, kind (None when it cannot be read), critical: None or [code, why] (tempo_asks.critical), judged
+               (False when there is no verdict)} of the esc-<N>.md with the highest N, when no `wait` and no `decide
+               --from` event names it and its §6 Answer is empty, cannot be read or starts with `Autopilot: accepted`;
+               {} without one
+gates          {"spec.md" and "plan.md", each when it is there: {critical, judged, open: [D-n]}}
 
 The facts below are read at REVIEW, QA, SHIP and CI-WAIT only; at another stage each is None (`ship`: each value).
 `head` below is the head of the task branch.
@@ -299,6 +304,16 @@ def _events(d):
     return tempo_state.stored_events(d)
 
 
+def _moved_events(d):
+    """The events of a task that was moved, found by its marker as tempo_next.py finds its state. It records nothing."""
+    if tempo_state.read_by_marker(d) is None:
+        raise Unparsed()
+    uid = tempo_state._read_marker(tempo_state._place(d)[2])
+    with tempo_state._backend().read() as db:
+        return [tempo_state._loads(r["value"])
+                for r in db.all("SELECT value FROM events WHERE task_uid = ? ORDER BY position", (uid,))]
+
+
 def log_of(events):
     return [{"stage": e.get("stage"), "artifact": e.get("artifact"), "result": e.get("result"), "to": e.get("to"),
              "position": i} for i, e in enumerate(events) if e.get("ev") == "log"]
@@ -559,6 +574,58 @@ def _integrate_run(events):
     opts = _text(run / "opts.json")
     return {"id": e.get("id"), "status": now, "position": i,
             "started": None if opts is None else json.loads(opts).get("started")}
+
+
+# ---------- stops ----------
+
+def _verdict(path, state):
+    """(critical: None or [code, why], judged) of the stop's file."""
+    try:
+        found = tempo_asks.critical(path, state.get("refused"))
+    except Exception:
+        return None, False
+    return list(found) if found else None, True
+
+
+def _leaf_name(path):
+    words = str(path or "").split()
+    return words[0].replace("\\", "/").rpartition("/")[2] if words else ""
+
+
+def _open_stop(d, state, events):
+    found = _numbered_in(d, r"esc-(\d+)\.md")
+    if not found:
+        return {}
+    path = found[-1][1]
+    named = {_leaf_name(e.get("file") if e.get("ev") == "wait" else e.get("source"))
+             for e in events if e.get("ev") in ("wait", "decide")}
+    if path.name in named:
+        return {}
+    try:
+        text = path.read_text(encoding="utf-8")
+    except (OSError, ValueError):
+        return {"file": path.name, "kind": None, "critical": None, "judged": False}
+    if re.search(r"^##\s+6\s", text, re.M):
+        said = tempo_state.section(text, 6).strip()
+        if said and not re.fullmatch(r"[-*\s]*(?:NIL\.?|\{\{.*\}\})", said, re.S | re.I) \
+                and not re.match(r"[-*\s]*Autopilot: accepted", said):
+            return {}
+    kind = tempo_asks._kind_in(text)
+    critical, judged = _verdict(path, state) if kind else (None, False)
+    return {"file": path.name, "kind": kind, "critical": critical, "judged": judged}
+
+
+def _gates(d, state):
+    out = {}
+    for name in ("spec.md", "plan.md"):
+        path = d / name
+        if not path.exists():
+            continue
+        found = tempo_asks._decisions(path, tempo_asks.GATES[name])
+        critical, judged = _verdict(path, state)
+        out[name] = {"critical": critical, "judged": judged and found is not None,
+                     "open": list(dict.fromkeys(x[0] for x in found or []))}
+    return out
 
 
 # ---------- config and git ----------
@@ -1083,6 +1150,8 @@ def gather(state, d):
         "order_checks": guard(lambda: _order_checks(d)),
         "decided": of_events(lambda ev: decided_of(ev, _kind_of(d))),
         "judged": of_events(judged_of),
+        "open_stop": guard(lambda: _open_stop(d, state, _moved_events(d) if events is None else events)),
+        "gates": guard(lambda: _gates(d, state)),
         "runs": of_events(runs_of),
         "log": of_events(log_of),
         "holds": of_events(holds_of),

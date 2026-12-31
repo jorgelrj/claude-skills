@@ -669,6 +669,9 @@ class CiWait(Base):
         self.assertIn("ship-audit:" + H7, text)
         text = self.round("ASK audit", [*judged, ("ship-audit:" + H7, "stop", 58)], files, qa=qa())
         self.assertIn("CI round 1: AUDIT answered ->", text)
+        text = self.round("RUN stop-file", [*judged, ("ship-audit:" + H7, "stop", 58)], files, qa=qa(),
+                          st={"autopilot": True})
+        self.assertIn("CI round 1: AUDIT answered ->", text)
         text = self.round("RUN ci-round", [*judged, ("ship-audit:" + H7, "pass", 58)], files, qa=qa())
         self.assertIn("--force-with-lease=feat/x:", text)
         self.assertIn(f"pushed:{H7} yes", text)
