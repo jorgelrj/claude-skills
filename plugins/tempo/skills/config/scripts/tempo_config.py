@@ -7,6 +7,9 @@
 
 Files, later wins:
   1. <plugin>/skills/config/defaults.yaml
+  1b. the user config file            ~/.config/tempo/config.yaml ($XDG_CONFIG_HOME/tempo/config.yaml): your settings
+                                      for every project. The keys of config.yaml except docs: (ignored with a WARN);
+                                      version is optional; a literal notify: secret in it fails, as in a committed file
   2. <workspace>/.tempo/workspace.yaml  defaults:      (found by walking up)
   3. the toolchain named by the merged settings      (workspace toolchains:)
   4. <workspace>/.tempo/workspace.yaml  repos.<name>:  (matched by path)
@@ -175,9 +178,10 @@ Commands:
                                          on since is LEFT:. UNCLAIMED:/LEFT:/WARN: lines, exit 0
   keys    [PREFIX ...] [--format tsv|json]
                                          one line per config key in the schema: key, resolved value (JSON), the
-                                         file that set it (default|workspace|config|local|unset), the source
+                                         file that set it (default|user|workspace|config|local|unset), the source
                                          /tempo:init recorded (detected|answered|guess|default|machine) and a
-                                         flag: CHANGED (value differs from the record), GUESS, UNRECORDED or -
+                                         flag: CHANGED (value differs from the record), GUESS, UNRECORDED or -. With a
+                                         user config file, stderr gets NOTE: user config: <path>
   record  --source S KEY ... [--note N]  record each key's resolved value and where it came from in
                                          .tempo/init-answers.yaml; an unchanged entry keeps its date
   notify-destinations                    print, as JSON, {file, destinations, errors}: each Slack destination of the user
@@ -190,7 +194,7 @@ Commands:
                                          env:<VAR> or envref:<NAME>), warnings (the user notify file readable by
                                          others, a Slack destination the file lacks, a TEMPO_SLACK_* variable that is set but
                                          not read) and project (the repo root, else the workspace root). With no repo at --repo or the working directory it merges the defaults,
-                                         the user notify file and the env only. An invalid file or an unset ${env:NAME}:
+                                         the user config file, the user notify file and the env only. An invalid file or an unset ${env:NAME}:
                                          the file and key on stderr, exit 1
   machine [--format lines|json]          this machine's CPUs, memory and load, and the concurrency to suggest
                                          for config.local.yaml (SUGGEST: lines) plus TEST_WORKERS per test run
@@ -342,13 +346,21 @@ def validate(data, path):
     return errors
 
 
+def user_dir():
+    """The user's TEMPO folder: $XDG_CONFIG_HOME/tempo, else ~/.config/tempo."""
+    xdg = os.environ.get("XDG_CONFIG_HOME")
+    return (Path(xdg).expanduser() if xdg else Path.home() / ".config") / "tempo"
+
+
+def user_config_file():
+    """The user config file: config.yaml in user_dir()."""
+    return user_dir() / "config.yaml"
+
+
 def notify_file():
     """The user notify file: $TEMPO_NOTIFY_FILE, else $XDG_CONFIG_HOME/tempo/notify.yaml, else ~/.config/tempo/notify.yaml."""
     given = os.environ.get("TEMPO_NOTIFY_FILE")
-    if given:
-        return Path(given).expanduser()
-    xdg = os.environ.get("XDG_CONFIG_HOME")
-    return (Path(xdg).expanduser() if xdg else Path.home() / ".config") / "tempo" / "notify.yaml"
+    return Path(given).expanduser() if given else user_dir() / "notify.yaml"
 
 
 def validate_notify_file(data, path):
@@ -1883,6 +1895,11 @@ def resolve_slack_destination(merged, info, nsrc, upath):
                                      f"{unset_tail(merged, project)}")
 
 
+def user_docs_warning(path):
+    return (f"{path}: docs: ignored here; the docs belong to a project, not to a user. "
+            "Move the block to .tempo/config.yaml or delete it.")
+
+
 def resolve(repo_arg):
     """Return (config, info). info lists the files used and warnings."""
     start = Path(repo_arg or ".").resolve()
@@ -1900,7 +1917,21 @@ def resolve(repo_arg):
     layers_before_tc = [defaults]
     layers_after_tc = []
     doc_layers = []  # (root, docs block); paths in a block are relative to its root
+    cpath = user_config_file()  # the user's own settings: over the defaults, under every project file
+    if cpath.is_file():
+        uf = load_yaml(cpath)
+        uf.setdefault("version", 1)  # optional here: the file only overrides
+        errors += validate(uf, cpath)
+        uf.pop("version", None)
+        if uf.pop("docs", None) is not None:
+            info["warnings"].append(user_docs_warning(cpath))
+        labeled.append(("user", copy.deepcopy(uf)))
+        notify_layer(uf, cpath, nsrc, errors, nctx)
+        layers_before_tc.append(uf)
+        info["files"].append(str(cpath))
+        info["_user_config"] = str(cpath)
     ws = None
+    tc_label_at = None  # where the toolchain goes in labeled: after the workspace defaults
     if ws_root:
         wpath = ws_root / WORKSPACE_FILE
         ws = load_yaml(wpath)
@@ -1910,6 +1941,7 @@ def resolve(repo_arg):
         layers_before_tc.append(ws.get("defaults") or {})
         wdocs = {**((ws.get("defaults") or {}).get("docs") or {}), **(ws.get("docs") or {})}
         labeled.append(("workspace", copy.deepcopy({**(ws.get("defaults") or {}), **({"docs": wdocs} if wdocs else {})})))
+        tc_label_at = len(labeled)
         if ws.get("docs"):
             doc_layers.append((ws_root, ws["docs"]))
         if repo and (ws.get("defaults") or {}).get("docs"):  # defaults: apply to each repo, so relative to its root
@@ -2021,7 +2053,7 @@ def resolve(repo_arg):
         else:
             try:
                 tc = toolchain_layer(ws, tc_name)
-                labeled.insert(2, ("workspace", copy.deepcopy(tc)))  # merge order: after the workspace defaults
+                labeled.insert(tc_label_at, ("workspace", copy.deepcopy(tc)))  # merge order: after the workspace defaults
                 merged = {}
                 for layer in layers_before_tc + [tc] + layers_after_tc:
                     merged = deep_merge(merged, layer)
@@ -3299,7 +3331,12 @@ def main(argv=None):
                             print("WARN: " + notify_perm_warning(f))
                         continue
                     data = load_yaml(f)
+                    user = Path(f).resolve() == user_config_file().resolve()
+                    if user:
+                        data.setdefault("version", 1)  # optional in the user config file
                     errs += validate(data, f)
+                    if user and "docs" in data:
+                        print("WARN: " + user_docs_warning(f))
                     if Path(f).name == LOCAL_FILE.name and "docs" in data:
                         print(f"WARN: {f}: docs: ignored here; the docs are shared, not per machine. "
                               "Move the block to .tempo/config.yaml or delete it.")
@@ -3656,6 +3693,8 @@ def main(argv=None):
             rows = key_rows(cfg, info, a.prefixes)
             if a.prefixes and not rows:
                 print(f"keys: no config key matches {' '.join(a.prefixes)}", file=sys.stderr); return 1
+            if info.get("_user_config"):
+                print(f"NOTE: user config: {info['_user_config']}", file=sys.stderr)
             if a.format == "json":
                 print(json.dumps(rows, indent=2, ensure_ascii=False)); return 0
             for r in rows:

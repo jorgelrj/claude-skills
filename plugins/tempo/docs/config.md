@@ -9,10 +9,11 @@ Read this when you set TEMPO up for a repo, tune it after a few runs, or wonder 
 YAML, checked against `skills/config/schema/tempo-config.schema.json`. Later files win:
 
 1. `skills/config/defaults.yaml`, built in. Do not edit it per project.
-2. `<workspace>/.tempo/workspace.yaml`: shared defaults, named toolchains, and the repos of a multi-repo workspace with their `depends_on` order ([workspaces.md](workspaces.md)).
-3. `<repo>/.tempo/config.yaml`: this repo.
-4. The user notify file, `~/.config/tempo/notify.yaml` (`$XDG_CONFIG_HOME/tempo/notify.yaml` when set; `$TEMPO_NOTIFY_FILE` overrides both): the keys of `notify:` at its top level, secrets included, and `slack_destinations`, the named Slack destinations. It is read after the repo layers and before `config.local.yaml`; a missing file adds nothing ([Notify](#notify)).
-5. `<repo>/.tempo/config.local.yaml`: this machine. Kept out of git, merged last, and read from the main checkout by a worktree that has none. Concurrency, heavy-run limits and local commands belong here.
+2. The user config file, `~/.config/tempo/config.yaml` (`$XDG_CONFIG_HOME/tempo/config.yaml` when set): your own settings for every project. It takes the keys of `config.yaml`, `version` optional, except `docs:`, which is ignored with a `WARN:`. A literal `notify:` secret in it fails `check` as in a committed file; use `${env:NAME}`. `machine.json` (session cap, store location) and `notify.yaml` keep their keys and their own files, and `notify.yaml` wins over this file for `notify:` keys.
+3. `<workspace>/.tempo/workspace.yaml`: shared defaults, named toolchains, and the repos of a multi-repo workspace with their `depends_on` order ([workspaces.md](workspaces.md)).
+4. `<repo>/.tempo/config.yaml`: this repo.
+5. The user notify file, `~/.config/tempo/notify.yaml` (`$XDG_CONFIG_HOME/tempo/notify.yaml` when set; `$TEMPO_NOTIFY_FILE` overrides both): the keys of `notify:` at its top level, secrets included, and `slack_destinations`, the named Slack destinations. It is read after the repo layers and before `config.local.yaml`; a missing file adds nothing ([Notify](#notify)).
+6. `<repo>/.tempo/config.local.yaml`: this machine. Kept out of git, merged last, and read from the main checkout by a worktree that has none. Concurrency, heavy-run limits and local commands belong here.
 
 `/tempo:init` writes them ([commands.md](commands.md)). It infers what it can from the code, the CI files, the remote branches and the machine, asks about the rest, and records each value's source in `.tempo/init-answers.yaml`, so a rerun asks only about what is new, guessed or contradicted.
 
