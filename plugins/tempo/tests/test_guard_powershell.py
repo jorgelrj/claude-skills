@@ -116,6 +116,47 @@ class Pushes(unittest.TestCase):
                 self.assertEqual(self.bad(command), [])
 
 
+    def test_gh_stack(self):
+        for command, denied in (
+            ("gh stack push", True),
+            ("gh stack submit", True),
+            ("& gh.exe stack sync", True),
+            (r"& 'C:\Program Files\GitHub CLI\gh.exe' stack submit", True),
+            ("cmd /c gh stack sync", True),
+            ("bash -c 'gh stack sync'", True),
+            ("timeout 60 gh.exe stack sync", True),
+            ("pwsh -c { gh stack submit }", True),
+            ("gh stack link feat/a develop", True),
+            ("gh stack link $branch feat/a", True),
+            ("Set-Location $dir; gh stack link feat/a", True),
+            ("gh stack link --base develop feat/a feat/b", False),
+            ("gh stack link 10 20", False),
+            ("gh stack view", False),
+            ("gh stack push --help", False),
+            ("Write-Host 'gh stack push'", False),
+        ):
+            with self.subTest(command=command):
+                self.assertEqual(bool(self.bad(command)), denied)
+        self.assertEqual(guard_push.bad_pushes(Reading("gh stack submit").shell, self.repo), [])  # no tempo/ branch
+
+    def test_gh_stack_behind_a_wrapper_keeps_the_push(self):
+        for command in (  # a ref that ends in /gh, next to a branch named stack, is not the gh program
+            "timeout 60 git push origin tempo/gh stack",
+            "env git push origin tempo/gh stack",
+            "timeout 60 git push origin HEAD:tempo/gh stack",
+            "env -S 'git push origin' tempo/gh stack",
+        ):
+            with self.subTest(command=command):
+                self.assertTrue(self.bad(command))
+                self.assertTrue(guard_push.bad_pushes(Reading(command).shell, self.repo))  # outside a session too
+        self.assertTrue(self.bad("env git push origin +feat/gh stack"))
+
+    def test_gh_stack_behind_a_wrapper_named_with_exe(self):
+        for command in ("env.exe gh.exe stack push", "timeout.exe 60 gh stack sync", "sudo -u git gh.exe stack push",
+                        "sudo -u gh gh.exe stack push"):
+            with self.subTest(command=command):
+                self.assertEqual(len(self.bad(command)), 1)
+
 class Starts(unittest.TestCase):
     def test_denied(self):
         for command in (

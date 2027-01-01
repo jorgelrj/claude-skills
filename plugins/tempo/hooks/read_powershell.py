@@ -1,9 +1,9 @@
 """Reads a command of the PowerShell tool for the two checks of guard_bash.py. Not a hook itself.
 
 `Reading(command)` gives:
-- `shell`: the pushes of the command as POSIX shell lines, with the `cd`s and GIT_DIR changes before them, which
-  guard_push.py then reads as it reads a Bash command. A word that PowerShell would fill in at run time keeps its `$`,
-  so the push check says that it cannot read it.
+- `shell`: the pushes and `gh stack` commands of the command as POSIX shell lines, with the `cd`s and GIT_DIR changes
+  before them, which guard_push.py then reads as it reads a Bash command. A word that PowerShell would fill in at run
+  time keeps its `$`, so the push check says that it cannot read it.
 - `starts`: each start of a process that outlives the command, as words for the refusal.
 - `scripts`: the scripts given to `bash -c` and the like, which guard_spawn.py reads as Bash.
 
@@ -585,12 +585,25 @@ class Reading:
                 k = next((k for k, a in enumerate(args[:-1]) if re.fullmatch(r"-[A-Za-z]*c[A-Za-z]*", a)), None)
                 if k is not None:
                     self.scripts.append(args[k + 1])
-            if any(re.search(r"\bpush\b", a) for a in args):
+            if name == "gh" and "stack" in args:
+                self._line("gh", *args)  # gh.exe and a full path too
+                return
+            # a shell or wrapper can also hold a whole `gh stack` command in one string
+            held = name in SHELLS | WRAPPERS and any(re.search(r"\bstack\b", a) for a in args)
+            lines = []
+            if held or any(re.search(r"\bpush\b", a) for a in args):
                 k = 0  # the program alone gets its plain name: a folder or a branch may end in /git too
                 if name in WRAPPERS:
                     k = next((k for k, a in enumerate(words) if stem(a) in SHELLS | {"git"}), 0)
                 plain = stem(words[k])
-                self._line(*([name] if k else []), *words[1:k], plain if plain in SHELLS | {"git"} else words[k], *words[k + 1:])
+                lines.append([*([name] if k else []), *words[1:k], plain if plain in SHELLS | {"git"} else words[k], *words[k + 1:]])
+            if name in WRAPPERS and "stack" in args:
+                # A wrapped gh gets a line of its own. The line above stays as it is: a ref may end in /gh, and so
+                # may a wrapper's value, and rewriting either there would let a refused push through.
+                lines += [[name, *words[1:k], "gh", *words[k + 1:]] for k, a in enumerate(words) if k and stem(a) == "gh"]
+            for k, line in enumerate(lines):
+                if line not in lines[:k]:
+                    self._line(*line)
 
     def _powershell(self, args, piped):
         k = 0
