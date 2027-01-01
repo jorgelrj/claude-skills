@@ -538,7 +538,7 @@ class Landing:
 
     def ticket(self):
         """Move the ticket once, and with a ledger each card whose items are all done."""
-        if self.st.get("parent") or "merged" in (self.st.get("synced") or {}):
+        if self.st.get("parent") or self.st.get("no_sync") or "merged" in (self.st.get("synced") or {}):
             return
         repo = root_of(self.d)
         tried = int((self.st.get("landing") or {}).get("ticket_tries") or 0)

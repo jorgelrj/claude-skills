@@ -1449,6 +1449,44 @@ class TicketSync(Base):
         self.sync("--task", str(self.d))
         self.state("set", "--mode", "FULL", "--stage", "BUILD")
 
+    def test_no_sync_is_stored_and_shown(self):
+        line = "Ticket sync off: --no-sync"
+        self.init("--no-sync")
+        self.assertIs(self.json()["no_sync"], True)
+        for _ in range(2):
+            self.assertIn(line, self.state("show"))
+        shutil.rmtree(self.d)
+        state_seed.use(self, self.tmp / "cache-set")
+        self.env["TEMPO_CACHE"] = str(self.tmp / "cache-set")
+        self.init()
+        self.assertNotIn("Ticket sync off:", self.state("show"))
+        self.state("set", "--no-sync", "on")
+        self.assertIn(line, self.state("show"))
+        for flow in ("QA", "INV"):
+            with self.subTest(flow):
+                self.d = self.repo / ".tempo" / f"T-{flow}"
+                r = subprocess.run(self.cmd("init", "--task", flow, "--flow", flow, "--title", "x", "--base-branch",
+                                            "main", "--base-commit", "abc", "--no-sync"),
+                                   capture_output=True, text=True, env=self.env)
+                self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+                self.assertIn("--no-sync", r.stderr)
+
+    def test_no_sync_task_is_not_stopped_for_the_start_sync(self):
+        def next_step():
+            r = subprocess.run([sys.executable, str(SCRIPTS / "tempo_next.py"), str(self.d)],
+                               capture_output=True, text=True, env=self.env)
+            self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+            return r.stdout
+
+        self.init()
+        self.assertIn("ticket-sync", next_step())  # the control: without the flag the step is there
+        self.state("set", "--no-sync", "on")
+        self.assertNotIn("ticket-sync", next_step())
+        for stage in ("BUILD", "SLICES", "REPOS"):
+            with self.subTest(stage):
+                state_seed.seed_task(self.d.parent, self.d.name, {**self.json(), "stage": "TRIAGE"})
+                self.state("set", "--stage", stage)
+
     def test_tasks_that_never_sync_are_not_stopped(self):
         cases = {"a child": dict(extra=("--parent", "/x/.tempo/POD-7"), title="POD-7: Tidy up"),
                  "no ticket in the request": dict(extra=(), title="Tidy up the scan", task="T-004")}

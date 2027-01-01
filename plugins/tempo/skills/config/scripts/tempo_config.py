@@ -1005,6 +1005,21 @@ def not_imported(r):
     return next((x for x in lines if x.startswith("NOT IMPORTED:")), None)
 
 
+def sync_gate(task, what):
+    """What `sync` and `ticket-comment` say instead of writing to the ticket, or None to go on (orchestrator 1.0.12):
+    (`<what>: OFF (--no-sync)`, True) for a task that holds the choice, (a WARN: line, False) for a state that cannot
+    be read. No task, and old files not imported yet, go on."""
+    try:
+        r = state_command("show", task, "--json")
+        if r.returncode == 4 or (r.returncode and "is not a task" in r.stderr):
+            return None
+        if r.returncode:
+            raise RuntimeError(((r.stderr or r.stdout).strip().splitlines() or [f"exit {r.returncode}"])[-1])
+        return (f"{what}: OFF (--no-sync)", True) if json.loads(r.stdout).get("no_sync") else None
+    except Exception as e:
+        return f"WARN: nothing written to the ticket: the state of {task} could not be read: {' '.join(str(e).split())}", False
+
+
 def record_sync(task, event, lines):
     """Record in the task's state that the event's sync ran, whatever it printed: tempo_state.py refuses BUILD,
     SLICES and REPOS to a task with no parent while a due start sync is unrecorded (orchestrator 1.9.1). Returns (the
@@ -3686,6 +3701,9 @@ def main(argv=None):
             print(text); return code
 
         if a.cmd == "ticket-comment":
+            gate = sync_gate(a.task, "TICKET-COMMENT")
+            if gate:
+                print(gate[0]); return 0
             print(ticket_comment(cfg, info.get("repo") or a.repo, a.key, a.task, a.body_file)); return 0
 
         if a.cmd == "ticket-state":
@@ -3698,9 +3716,10 @@ def main(argv=None):
             print(f"TICKET: {key}\nTRACKER: {tr['type']}" if key else "TICKET: NONE"); return 0
 
         if a.cmd == "sync":
-            out = sync_ticket(cfg, info.get("repo") or a.repo, a.event, a.text, a.check, a.forward)
+            gate = sync_gate(a.task, "SYNC") if a.task and not a.check else None
+            out = [gate[0]] if gate else sync_ticket(cfg, info.get("repo") or a.repo, a.event, a.text, a.check, a.forward)
             code = 0
-            if a.task and not a.check:
+            if a.task and not a.check and (not gate or gate[1]):  # a state that could not be read records nothing
                 code, line = record_sync(a.task, a.event, out)
                 out.append(line)
             print("\n".join(out)); return code

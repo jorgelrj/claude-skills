@@ -23,9 +23,9 @@ Each line here is short. The whole rule, under the same number, is in `reference
 
 ## 1 Start of every run
 
-The start of a run, in order. Each line is short: the whole rule, under the same number, binds. 1.0 to 1.0.11 are in `references/flags.md`, 1.1 to 1.6.4 in `references/before-claim.md`: read both before the first command.
+The start of a run, in order. Each line is short: the whole rule, under the same number, binds. 1.0 to 1.0.12 are in `references/flags.md`, 1.1 to 1.6.4 in `references/before-claim.md`: read both before the first command.
 
-1.0 Flags. Take each flag off the request (`--plan-only` or `/tempo:plan`, `--lane`, `--quick`, `--auto`, `--no-auto`, `--offline`, `--explain`, `--base`, `--draft`, `--onto`, `--from`, `--needs`, `--fast`, `--no-fast`, `--brief`) as `references/flags.md` says.
+1.0 Flags. Take each flag off the request (`--plan-only` or `/tempo:plan`, `--lane`, `--quick`, `--auto`, `--no-auto`, `--offline`, `--explain`, `--base`, `--draft`, `--onto`, `--from`, `--needs`, `--fast`, `--no-fast`, `--brief`, `--no-sync`) as `references/flags.md` says.
 1.1 Find the repository. Not inside one: `<cfg> repos`; repos listed make it a workspace task (section 6, in place of 1.2 to 3). No repository and no workspace file: stop, tell Jorge, offer `/tempo:init`.
 1.2 Run `<cfg> check --repo <repo>`. On FAIL show Jorge the findings and stop. Handle its warnings (1.2.1, 1.2.2).
 1.3 Run `<cfg> resolve --repo <repo>` once. "From config" means a value of it.

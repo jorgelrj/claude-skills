@@ -342,6 +342,16 @@ class Land(unittest.TestCase):
         self.run_land()
         self.assertEqual(tempo_state.read(d)["synced"]["merged"]["result"], "MOVED: AB-1 -> In QA")
 
+    def test_a_no_sync_task_lands_without_a_ticket_move(self):
+        d = self.task("T-001", "feat/a", 1, no_sync=True)
+        self.merge(1, "main")
+        self.run_land()
+        state = tempo_state.read(d)
+        self.assertEqual((self.synced, state["stage"], state["status"]), ([], "DONE", "DONE"))
+        self.assertTrue(state["landing"]["done"])
+        self.assertNotIn("merged", state.get("synced") or {})
+        self.assertNotIn("feat/a", self.branches())
+
     def test_a_workspace_task_lands_when_its_last_child_did(self):
         ws = self.tmp / "ws"
         parent = ws / ".tempo" / "W-1"

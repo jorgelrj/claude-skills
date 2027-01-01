@@ -648,6 +648,20 @@ class Texts(unittest.TestCase):
         self.assertRegex(gone, r"without `-B`[^.]*only when[^.]*no passed integrate took the order in since its last build")
         self.assertIn("After SHIP, a fold, a rebase or an update", gone)
 
+    def test_no_sync_rules_are_there(self):
+        rule = self.rule("flags.md", "1.0.12 ")
+        for words in ("remove it", "`--no-sync` to `init`", "`--onto`", "`<state> set <dir> --no-sync on`", "Ticket sync: off"):
+            self.assertIn(words, rule)
+        for words in ("1.0.7.1", "1.0.7.2", "not on a refused `--onto`", "before any other step of the round"):
+            self.assertIn(words, rule)  # a refused `--onto` must not turn the sync off
+        self.assertIn("6.2", rule)
+        self.assertIn("`--no-sync`", self.rule("workspaces.md", "6.2 "))  # a workspace task runs 6.2, not 1.9
+        cards = self.rule("ticket-ledger.md", "  - 1.10.2.2 ")
+        for words in ("Ticket sync off:", "run none of this step", "move no card"):
+            self.assertIn(words, cards[:300])
+        skill = (ORCH / "SKILL.md").read_text(encoding="utf-8")
+        self.assertIn("`--no-sync`", next(x for x in skill.splitlines() if x.startswith("1.0 Flags")))
+
     def test_a_change_at_the_spec_gate_raises_no_new_stop(self):
         text = self.rule("explain.md", "- Answer.")
         explain, _, spec = text.partition("A change at GATE-SPEC:")

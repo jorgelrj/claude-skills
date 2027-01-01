@@ -83,7 +83,7 @@ def _new_state(e):
                                e.get("base_commit"), e.get("task_branch"), e.get("mode", "FULL"), e.get("parent"),
                                e.get("review_limit", 3), e.get("qa_limit", 3), e.get("review_extensions", 1),
                                bool(e.get("autopilot")), e.get("ci_limit", 0))
-    st.update({k: True for k in ("explain", "fast", "keep_lane") if e.get(k)})
+    st.update({k: True for k in ("explain", "fast", "keep_lane", "no_sync") if e.get(k)})
     return st
 
 
@@ -98,7 +98,7 @@ def _apply(st, e):
         for key in ("lane", "next", "mode", "title", "pr", "task_branch", "base_branch", "base_commit", "flow"):
             if e.get(key) is not None:
                 st[key] = e[key]
-        for key in ("autopilot", "critical", "pattern", "fast", "explain"):
+        for key in ("autopilot", "critical", "pattern", "fast", "explain", "no_sync"):
             if e.get(key):
                 st[key] = e[key] == "on"
         if st.get("lane") in ("M", "L"):
