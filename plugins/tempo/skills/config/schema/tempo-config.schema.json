@@ -789,6 +789,12 @@
           "maximum": 64,
           "description": "Machine-wide slots for heavy runs (whole suites, platform targets, builds): at most this many run at once. 0: CPUs / 6, at least 1. Per machine: set it in config.local.yaml (/tempo:init machine suggests it). Env TEMPO_HEAVY_SLOTS and tempo_run.py --slots override it."
         },
+        "quick_slots": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 8,
+          "description": "Slots on top of heavy_slots, only for a heavy command whose last run in this checkout (or a worktree of it) took under 60 seconds, so that it does not queue behind a whole suite. The load and memory checks still hold it. 0 turns it off."
+        },
         "heavy_nice": {
           "type": "integer",
           "minimum": 0,

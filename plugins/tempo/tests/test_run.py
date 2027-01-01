@@ -425,6 +425,22 @@ class Leases(Base):
         (self.tmp / "go-b").touch()
         self.assertEqual([first.wait(timeout=60), second.wait(timeout=60)], [0, 0])
 
+    def test_a_command_known_to_be_short_does_not_wait_for_the_suite(self):
+        d = self.task("version: 1\nlimits:\n  heavy_slots: 1\n")
+        subprocess.run(["git", "-C", str(self.tmp / "repo"), "-c", "user.name=t", "-c", "user.email=t@example.test", "-c",
+                        "commit.gpgsign=false", "commit", "-q", "--allow-empty", "-m", "x"], check=True)
+        call = lambda *more: self.run_py(SCRIPTS / "tempo_run.py", "--heavy", "--again", "--task", d, "--in", self.tmp / "repo", *more, "--", "echo quick")
+        self.assertIn("EXIT: 0", call().stdout)  # its first run: the length is learned
+        first, _ = self.holding()
+        again = call("--max", "40")
+        self.assertIn("EXIT: 0", again.stdout)
+        self.assertIsNone(first.poll())
+        self.assertEqual([e["quick"] for e in self.events(d, "run")], [False, True])
+        (d.parent / "config.yaml").write_text("version: 1\nlimits:\n  heavy_slots: 1\n  quick_slots: 0\n")
+        self.assertIn("RUNNING", call("--max", "3").stdout)
+        (self.tmp / "go").touch()
+        first.wait(timeout=60)
+
     def test_a_run_started_under_a_slot_takes_none(self):
         inner = shlex.join([sys.executable, str(SCRIPTS / "tempo_run.py"), "--heavy", "--slots", "1", "--max", "0", "--",
                             f"touch {self.tmp}/inner"])
@@ -592,6 +608,35 @@ class Load(Base):
         self.assertEqual(gates, [False])
         self.assertEqual((out[1], out[3]), (60, True))  # 30 s before the pool filled, 30 s after
         self.assertGreater(out[0], 400)
+
+    def test_a_quick_slot_is_free_while_the_heavy_ones_are_taken(self):
+        room, done = {"max_load": 0}, self.hold("heavy:0")
+        slot, *_, = tempo_run.take_slot("heavy", 1, "x", room, quick=1)
+        self.assertTrue(tempo_state.leased("heavy:quick-0"))
+        tempo_run.release(slot)
+        c = self.Clock([(10, done)])
+        slot, _, waited, *_ = tempo_run.take_slot("heavy", 1, "x", room, clock=c.now, sleep=c.sleep)  # not known to be short
+        self.assertEqual(waited, 10)
+        tempo_run.release(slot)
+
+    def test_the_last_length_of_a_command_is_known_in_every_worktree(self):
+        at = lambda top, line="make build": tempo_run.length_key("/r/.git", {"line": f"cd {top} && {line}", "top": top, "at": "."})
+        here, there = at("/r"), at("/r/.tempo/worktrees/a")
+        self.assertEqual(here, there)
+        self.assertNotEqual(here, at("/r", "make test"))
+        self.assertIsNone(tempo_run.length_key(None, {"line": "x", "top": None}))
+        self.assertFalse(tempo_run.known_short(None))
+        for code, seconds, want in ((1, 3, False), (0, 20, True), (1, 3, True), (1, 90, False), (0, 59, True), (0, 61, False)):
+            tempo_run.remember_length(here, code, seconds)
+            self.assertEqual(tempo_run.known_short(there), want, (code, seconds))
+        with mock.patch.object(tempo_run, "LENGTHS", 2), mock.patch.object(tempo_run.time, "time", side_effect=(10 ** 10 + i for i in range(99))):
+            for name in "abc":
+                tempo_run.remember_length((here[0], name), 0, 5)
+        self.assertEqual(sorted(tempo_state.record("claims", here[0])), ["b", "c"])
+        with mock.patch.object(tempo_state, "record", side_effect=tempo_state.StoreError("x")), \
+                mock.patch.object(tempo_state, "change_record", side_effect=tempo_state.StoreError("x")):
+            tempo_run.remember_length(here, 0, 5)  # neither fails a run
+            self.assertFalse(tempo_run.known_short(here))
 
     def test_admit_and_check_leases_are_machine_wide(self):
         for name in ("admit", "check:0"):

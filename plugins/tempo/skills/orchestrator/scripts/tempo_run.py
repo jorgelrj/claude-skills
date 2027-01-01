@@ -26,6 +26,9 @@ own machine-wide slots:
           TEMPO_HEAVY_SLOTS or --slots)
   check   typecheck, lint and analyze: default CPUs / 4 or one per 12 GB of memory, the lower, at least 1
           (limits.check_slots, env TEMPO_CHECK_SLOTS)
+A heavy command that is known to be short has one slot more (limits.quick_slots, default 1; 0 turns it off), so it does
+not queue behind a suite: its last run in this checkout, or a worktree of it, took under QUICK seconds. The first run
+of a command, and one whose last run was longer, take the heavy slots only.
 The wait happens inside the worker and is reported as WAITED. Scoped test runs (one package, a few test files) take
 no slot and never wait.
 
@@ -649,6 +652,44 @@ def check_slots(limits=None, env=None):
     return max(1, n if mb is None else min(n, round(mb / 1024) // 12))
 
 
+QUICK = 60  # seconds: a command whose last run took less may use a quick slot
+LENGTHS = 300  # commands remembered per checkout, the newest
+
+
+def length_key(common, key):
+    """(the store's record for this checkout's run lengths, this command's name in it), or None outside a git repo. The
+    path of the worktree is no part of the command: each task has its own."""
+    if not common:
+        return None
+    line = key["line"].replace(key["top"], ".") if key.get("top") else key["line"]
+    name = lambda text: hashlib.sha256(text.encode("utf-8", "surrogatepass")).hexdigest()[:16]
+    return f"run-lengths/{name(os.path.realpath(common))}", name(f"{key.get('at')}\0{line}")
+
+
+def known_short(where):
+    """Whether the last run of this command took under QUICK seconds. False when that is not known."""
+    import tempo_state
+    try:
+        seconds = (tempo_state.record("claims", where[0]) or {}).get(where[1]) if where else None
+        return bool(seconds) and seconds[0] < QUICK
+    except (tempo_state.StoreError, TypeError, IndexError):
+        return False
+
+
+def remember_length(where, code, seconds):
+    """Keep how long this command took. A quick failure says nothing about a run that passes, so it is left out."""
+    import tempo_state
+    if not where or (code and seconds < QUICK):
+        return
+
+    def put(rec):
+        rec[where[1]] = [round(seconds, 1), round(time.time())]
+        for old in sorted(rec, key=lambda k: rec[k][1])[:-LENGTHS]:
+            del rec[old]
+    with contextlib.suppress(tempo_state.StoreError, TypeError, IndexError):  # a length never fails a run
+        tempo_state.change_record("claims", where[0], put)
+
+
 ROOM = {"max_load": 1.0, "min_free_mb": 0, "wait_minutes": 20}  # defaults.yaml limits.heavy_*: the same values
 ROOM_KEYS = {"max_load": ("heavy_max_load", "TEMPO_HEAVY_MAX_LOAD"),
              "min_free_mb": ("heavy_min_free_mb", "TEMPO_HEAVY_MIN_FREE_MB"),
@@ -718,8 +759,10 @@ def busy(room):
     return None
 
 
-def take_slot(pool, slots, label, room, on_slot=None, on_room=None, clock=time.monotonic, sleep=time.sleep):
-    """Wait until one of `slots` leases of `pool` is free and the machine has room, holding neither while it waits.
+def take_slot(pool, slots, label, room, on_slot=None, on_room=None, clock=time.monotonic, sleep=time.sleep,
+              quick=0):
+    """Wait until a slot is free and the machine has room, holding neither while it waits. The slots are `slots` leases of
+    `pool`, and `quick` more for a command known to be short.
     One waiter at a time looks at the machine (the lease `admit`), never one whose pool is full, so a check never holds
     up a heavy run. After room's wait_minutes with a free slot it starts anyway.
     Return (the slot, the `admit` lease to keep for SETTLE seconds or None, seconds waited for a slot, who held one
@@ -732,8 +775,8 @@ def take_slot(pool, slots, label, room, on_slot=None, on_room=None, clock=time.m
         if since is not None:
             blocked, since = blocked + clock() - since, None
         slot = None
-        for i in range(slots):
-            held = tempo_state.lease(f"{pool}:{i}", wait=0, note=note_of(label))
+        for name in [*range(slots), *(f"quick-{i}" for i in range(quick))]:
+            held = tempo_state.lease(f"{pool}:{name}", wait=0, note=note_of(label))
             if held.__enter__():
                 slot = held
                 break
@@ -795,7 +838,7 @@ def worker(run, opts, cmd):
             (run / "state").write_text("waiting for a slot", encoding="utf-8")
             lock, gate, waited, holder, load_wait, why, capped = take_slot(
                 pool, max(1, opts["slots"]), opts["label"], opts.get("room") or {"max_load": 0}, waits_for("a slot"),
-                lambda w: (run / "state").write_text(f"waiting for {w}", encoding="utf-8"))
+                lambda w: (run / "state").write_text(f"waiting for {w}", encoding="utf-8"), quick=opts.get("quick") or 0)
     except tempo_state.StoreError as e:  # no run without the slot or name it needs
         named_wait, unheld = time.monotonic() - t0, f"CANNOT START: {e}"[:300]
     waited += named_wait
@@ -858,6 +901,8 @@ def worker(run, opts, cmd):
         code = -(code >> 8)  # Git Bash exits with signal n << 8 when a signal kills it
     if code < 0:
         code = 128 - code  # died from a signal: the code a shell reports
+    if proc:
+        remember_length(opts.get("length"), code, took)
     killed = code in (137, 143) and not (run / "stopped").exists()
     stopped, kept = ([], []) if cannot else reap_leftovers(run.name, proc, started=began, job=job, command=command_of(run))
     tempo_os.close_job(job)
@@ -1198,6 +1243,8 @@ def main(argv=None):
             ended = time.strftime("%Y-%m-%d %H:%M", time.localtime((found[0] / "result.txt").stat().st_mtime))
             print(f"REUSED: {found[0].as_posix()}  ENDED: {ended}")
             return wait(found[0], a.max)
+    length = length_key(common, key) if heavy else None
+    quick = int(limits.get("quick_slots", 1) or 0) if known_short(length) else 0
     slots = check_slots(limits) if pool == "check" else a.slots or default_slots(limits)
     # a hung run ends on its own; the default clears a whole suite or package folder several times over under load
     a.timeout = a.timeout or DEFAULT_TIMEOUT
@@ -1211,7 +1258,7 @@ def main(argv=None):
     if steps:
         head, tidy = tree(where)
     lock = re.sub(r"[^A-Za-z0-9_.-]+", "-", a.lock).strip("-.") if a.lock else None
-    opts = {"label": label, "log": log.as_posix(), "heavy": heavy, "pool": pool, "lock": lock, "slots": slots, "tail": a.tail,
+    opts = {"label": label, "log": log.as_posix(), "heavy": heavy, "pool": pool, "lock": lock, "slots": slots, "quick": quick, "length": length, "tail": a.tail,
             "timeout": a.timeout, "room": room_settings(limits), "nice": limits.get("heavy_nice", NICE), "cmd": with_env(cmd, env, tool_dirs(where, top)),
             "cwd": where, "started": time.time(), "task": os.path.abspath(task) if task else None, "head": head,
             "clean": tidy, "top": top, "before": before, "key": key}
@@ -1223,7 +1270,7 @@ def main(argv=None):
             tempo_procs.register(task, owner)
         except tempo_state.StoreError:  # the run is wanted all the same, as when its event cannot be added
             pass
-        tempo_procs.event(task, ev="run", id=run.name, dir=str(run), label=label, heavy=heavy, pool=pool)
+        tempo_procs.event(task, ev="run", id=run.name, dir=str(run), label=label, heavy=heavy, pool=pool, quick=bool(quick))
     env = tempo_procs.task_env(task, owner, run=run.name)
     w = tempo_os.spawn([sys.executable, os.path.abspath(__file__), "--worker", str(run)],
                        stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, env=env,
