@@ -21,6 +21,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 CONFIG = Path(__file__).resolve().parents[1] / "skills" / "config"
 STATE_DIR = CONFIG.parent / "orchestrator" / "scripts"
@@ -241,6 +242,48 @@ class StoreThroughState(unittest.TestCase):
         named = {name for node in ast.walk(ast.parse(source)) if isinstance(node, (ast.Import, ast.ImportFrom))
                  for name in ([a.name for a in node.names] if isinstance(node, ast.Import) else [node.module])}
         self.assertEqual(named & {"tempo_state", "tempo_db", "sqlite3"}, set())
+
+    @unittest.skipIf(os.name == "nt", "the gh stub is a script with a shebang")
+    def test_no_sync_task_writes_nothing_to_its_ticket(self):
+        self.write(OLD.split("task:")[0] + NO_SYNC_TRACKER)
+        (self.tmp / "bin").mkdir()
+        log = self.tmp / "gh.log"
+        (self.tmp / "bin" / "gh").write_text(
+            f"#!{sys.executable}\nimport sys\nopen({str(log)!r}, 'a').write(' '.join(sys.argv[1:]) + '\\n')\n")
+        (self.tmp / "bin" / "gh").chmod(0o755)
+        self.env["PATH"] = f"{self.tmp / 'bin'}{os.pathsep}{self.env['PATH']}"
+        body = self.tmp / "body.md"
+        body.write_text("QA passed\n")
+
+        def task(name, *extra):
+            d = self.repo / ".tempo" / name
+            r = subprocess.run([sys.executable, str(STATE_DIR / "tempo_state.py"), "init", str(d), "--task", name,
+                                "--flow", "FEATURE", "--title", "#417 x", "--base-branch", "main", "--base-commit",
+                                "abc", *extra], capture_output=True, text=True, env=self.env)
+            self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+            return d
+
+        off = task("T-001", "--no-sync")
+        for event in ("start", "pr", "merged"):
+            with self.subTest(event):
+                out = Config.cfg(self, "sync", event, "--text", "#417", "--task", off)
+                self.assertEqual(out.splitlines()[0], "SYNC: OFF (--no-sync)")
+        self.assertEqual(Config.cfg(self, "ticket-comment", "417", "--task", off, "--body-file", body),
+                         "TICKET-COMMENT: OFF (--no-sync)\n")
+        self.assertFalse(log.exists())
+
+        if _TC is not None:  # a state that cannot be read writes nothing and records nothing
+            broken = subprocess.CompletedProcess([], 5, "", "REFUSED: the TEMPO database is busy\n")
+            with mock.patch.object(_TC, "state_command", return_value=broken) as read:
+                for args in (("sync", "start", "--text", "#417"), ("ticket-comment", "417", "--body-file", body)):
+                    out = Config.cfg(self, *args, "--task", off)
+                    self.assertRegex(out, r"^WARN: .*busy\n$")
+            self.assertEqual({c.args[0] for c in read.call_args_list}, {"show"})
+            self.assertFalse(log.exists())
+
+        out = Config.cfg(self, "sync", "start", "--text", "#417", "--task", task("T-002"))  # the unflagged control
+        self.assertIn("ASSIGNED: 417 to you\n", out)
+        self.assertIn("issue edit 417 --add-assignee @me", log.read_text())
 
     def test_the_sync_of_a_task_whose_state_is_not_imported_hands_on_exit_4(self):
         d = self.repo / ".tempo" / "T-009"
@@ -2658,6 +2701,14 @@ class Tickets(unittest.TestCase):
         self.assertTrue(out.startswith("TICKETS: FAILED HTTP 404"), out)
         self.assertIn("Fix: gh auth status", out)
 
+
+NO_SYNC_TRACKER = """\
+task:
+  trackers:
+    - type: github
+      ticket_pattern: "#(\\\\d+)"
+      sync: {assign: true, pr: In Review, merged: Done, qa_comment: true}
+"""
 
 TRACKERS = """\
 task:

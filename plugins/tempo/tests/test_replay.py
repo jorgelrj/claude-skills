@@ -139,6 +139,19 @@ class Classes(unittest.TestCase):
         self.assertIsNone(seen[0][2])
         self.assertEqual(seen[0][5:7], (False, []))
 
+    def test_replay_keeps_no_sync(self):
+        seen = []
+
+        def decide(state, facts):
+            seen.append((bool(state.get("no_sync")), facts["sync_due"]))
+
+        later = ev("synced", event="start")  # a replayed start sync is due only when the task recorded one later
+        self.one([init(no_sync=True), start(), later], decide)
+        self.assertEqual(set(seen), {(True, False)})
+        seen.clear()
+        self.one([init(), ev("set", no_sync="on"), start(), later], decide)
+        self.assertEqual(seen[:2], [(False, True), (True, False)])
+
     def test_the_flow_and_the_judgements_come_from_the_events(self):
         seen = []
 

@@ -427,7 +427,7 @@ N25's budget for what stays, to keep the skill under 20,000 characters:
 |---|---|---|
 | the preamble | 800 | 879 |
 | section 0: the engine, state, run and process scripts only | 2,000 | 1,889 |
-| the start block: the steps before the claim (section 1, about 18,400 characters at the base) | 4,000 | 3,758 |
+| the start block: the steps before the claim (section 1, about 18,400 characters at the base) | 4,000 | 3,771 |
 | how to run the loop (ask `tempo_next.py`, do the action, record it) | 1,000 | 292 |
 | the judgement rules left by N22 to N24 (no part of their own: the loop says to judge from the files) | 3,500 | 0 |
 | section 4: how to raise a question and record its answer | 3,500 | 3,045 |
@@ -435,9 +435,9 @@ N25's budget for what stays, to keep the skill under 20,000 characters:
 | section 5 | 2,300 | 926 |
 | section 8 | 500 | 374 |
 | sections 6, 12 and 13, pointers | 600 | 589 |
-| Total | 19,400 | 12,419 |
+| Total | 19,400 | 12,432 |
 
-The skill is now 12,419 characters (12,424 bytes). The preamble is over its budget by 79 characters; it is unchanged from the base. Section 6 is a pointer that stays.
+The skill is now 12,432 characters (12,437 bytes). The preamble is over its budget by 79 characters; it is unchanged from the base. Section 6 is a pointer that stays.
 
 Files under `references/` are loaded on demand and are not counted in the 20,000. Text moved there is not saved for a task that needs it.
 

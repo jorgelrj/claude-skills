@@ -21,7 +21,7 @@ Usage: tempo_state.py <command> <task-dir> [args]
             [--task-branch NAME] [--mode FULL|PLAN-ONLY] [--parent DIR] [--review-limit N] [--qa-limit N]
             [--review-extensions N] [--autopilot] [--ci-limit N] [--explain]
             [--pr-base B] [--below COMMIT:BRANCH:URL]... [--draft] [--from ID] [--fast [--keep-lane]]
-            [--brief PATH]
+            [--brief PATH] [--no-sync]
                                                  (--pr-base: this run's PR base (`--base`, orchestrator 1.0.5), shown
                                                   by `show` in §1; unset, SHIP uses the config's pr.base. --draft: the
                                                   PR opens as a draft and the task never enters CI-WAIT (1.0.6); refused on
@@ -33,6 +33,8 @@ Usage: tempo_state.py <command> <task-dir> [args]
                                                   stored absolute, shown in §1 as `Brief:`, refused like --from.
                                                   --fast: the task runs the fast lane (1.0.10), one repo, never a
                                                   child task or plan-only; --keep-lane: Jorge set lane S himself.
+                                                  --no-sync: the task writes nothing to its ticket (1.0.12),
+                                                  shown in §1 as `Ticket sync off:`; refused with flow QA or INV.
                                                   Flow QA (/tempo:qa) starts at stage QA and flow INV
                                                   (/tempo:investigate) at INVESTIGATE; each moves only to DONE:
                                                   they report and never build, orchestrator 12 and 13.
@@ -43,6 +45,7 @@ Usage: tempo_state.py <command> <task-dir> [args]
             [--task-branch B] [--base-commit H] [--pr URL] [--review-limit N] [--review-extensions N] [--ci-limit N]
             [--autopilot on|off] [--critical on|off [--gate ANSWER]] [--pattern on|off] [--review-hold off]
             [--draft on|off] [--from ID] [--fast on|off]
+            [--no-sync on]                       (turn the task's ticket writes off; nothing turns them on again)
             [--linked on|off]                    (tempo_base.py link sets it: the PR is in one GitHub stack with those below)
             [--base-branch B] [--pr-base B] [--below COMMIT:BRANCH:URL]...
                                                  (the options tempo_base.py below prints once the work under the task
@@ -734,6 +737,7 @@ def render(s):
       + ([f"Pull request: {shown_pr(s)}"] if shown_pr(s) else [])
       + [pr_line(e) for e in s.get("prs", []) if e["url"] != shown_pr(s)]
       + [f"Follow-up {f['id']} [{f['status']}]{pr_after(f)}: {f['text']}" + (f" (dropped: {f['why']})" if f.get("why") else "") for f in s.get("followups", [])]
+      + (["Ticket sync off: --no-sync"] if s.get("no_sync") else [])
       + ([("Ticket sync: " + ", ".join(f"{k} at {v['at']}" for k, v in s["synced"].items()))] if s.get("synced") else [])
       + landing_lines(s))
     section(2, "Stage", [f"Current: {s['stage']}", f"Status: {s['status']}"]
@@ -763,7 +767,7 @@ def render(s):
 
 def sync_due(d, st, target, mode):
     """Whether moving to `target` asks the config if the ticket's start sync is due: a call of another process."""
-    return not (target not in START_STAGES or st.get("parent") or mode != "FULL" or st["stage"] in BUILT_STAGES
+    return not (target not in START_STAGES or st.get("parent") or st.get("no_sync") or mode != "FULL" or st["stage"] in BUILT_STAGES
                 or st["stage"] == "DONE" or "start" in (st.get("synced") or {})
                 or Path(d).resolve().parent.name != ".tempo")
 
@@ -5302,6 +5306,7 @@ def _edit(a, d, st, slow, out):
         if a.fast: st["fast"] = a.fast == "on"
         if a.lane in ("M", "L"): st.pop("fast", None)  # only an S lane is fast, whoever raised it
         if a.explain: st["explain"] = a.explain == "on"
+        if a.no_sync: st["no_sync"] = True
         if a.draft: st["draft"] = a.draft == "on"
         if a.linked: st["linked"] = a.linked == "on"
         if a.from_task: st["from"] = a.from_task
@@ -5863,6 +5868,7 @@ def _run(argv, importing):
     i.add_argument("--review-limit", type=int, default=3); i.add_argument("--qa-limit", type=int, default=3)
     i.add_argument("--review-extensions", type=int, default=1); i.add_argument("--autopilot", action="store_true")
     i.add_argument("--explain", action="store_true", help="--explain: stop once before the build (orchestrator 1.0.4, 3.6.1)")
+    i.add_argument("--no-sync", action="store_true", help="write nothing to the task's ticket (orchestrator 1.0.12)")
     i.add_argument("--ci-limit", type=int, default=0, help="limits.ci_rounds: CI-WAIT fix rounds (0: the PR is not watched)")
     s_ = sp.add_parser("set"); s_.add_argument("dir")
     s_.add_argument("--lane", choices=["S", "M", "L", "TBD"]); s_.add_argument("--stage", choices=STAGES)
@@ -5881,6 +5887,7 @@ def _run(argv, importing):
     s_.add_argument("--gate", help="Jorge's answer to the gate that turned critical on or off after TRIAGE")
     s_.add_argument("--draft", choices=["on", "off"], help="the PR opens or stays a draft (orchestrator 1.0.6)")
     s_.add_argument("--linked", choices=["on", "off"], help="whether the PR and those below it are one GitHub stack; tempo_base.py link sets it")
+    s_.add_argument("--no-sync", choices=["on"], help="write nothing more to the task's ticket (orchestrator 1.0.12)")
     s_.add_argument("--from", dest="from_task", help="the investigation task this one builds on (orchestrator 1.0.8)")
     wa = sp.add_parser("watch"); wa.add_argument("dir"); wa.add_argument("--file", required=True, action="append", help="an agent's live output file; repeat it, each with its --agent, to watch several")
     wa.add_argument("--idle", type=float, default=900); wa.add_argument("--poll", type=float, default=30)
@@ -6022,6 +6029,8 @@ def _run(argv, importing):
         st["flow_rules"] = FLOW_RULES
         if a.flow in REPORT_FLOWS and (a.parent or a.mode != "FULL" or a.explain or a.draft or a.pr_base or a.from_task or a.brief):
             sys.exit(f"tempo_state: flow {a.flow} reports only: no --parent, --mode PLAN-ONLY, --explain, --draft, --pr-base, --from or --brief")
+        if a.flow in REPORT_FLOWS and a.no_sync:
+            sys.exit(f"tempo_state: flow {a.flow} reports only: no --no-sync")
         if a.brief:
             brief = Path(a.brief).resolve()
             if brief.is_dir():
@@ -6038,6 +6047,7 @@ def _run(argv, importing):
         if a.fast: st["fast"] = True
         if a.keep_lane: st["keep_lane"] = True
         if a.explain: st["explain"] = True
+        if a.no_sync: st["no_sync"] = True
         if a.pr_base: st["pr_base"] = a.pr_base
         if below_entries(a.below or ()): st["below"] = below_entries(a.below)
         if a.draft: st["draft"] = True

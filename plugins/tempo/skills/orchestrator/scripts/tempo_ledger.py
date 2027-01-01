@@ -74,6 +74,7 @@ RULES = {
         ("1.0.9", "`--needs <branches>`"),
         ("1.0.10", "the fast lane flags"),
         ("1.0.11", "`--brief <path>`"),
+        ("1.0.12", "`--no-sync`"),
     )),
     **rules("AGENT", "references/before-claim.md", (
         ("1.1", "find the repository"),
