@@ -44,6 +44,12 @@ NPM = {"commands": {"test": "npm test", "test_one": None, "lint": "npm run lint"
 APP = "cd flutter-client/apps/coach"
 
 
+def until_there(path, folder):
+    """Shell text that waits for the file `path`. It ends by itself when the test's folder is gone, and after 5 minutes: a
+    test that was killed leaves no loop behind (#401)."""
+    return f"i=0; while [ ! -e {path} ] && [ -d {folder} ] && [ $i -lt 3000 ]; do i=$((i+1)); sleep 0.1; done"
+
+
 class Base(unittest.TestCase):
     def setUp(self):
         self.tmp = Path(tempfile.mkdtemp(prefix="tempo-run-test-")).resolve()
@@ -209,6 +215,22 @@ class Heavy(Base):
         self.assertEqual(pool("bash big.sh"), "heavy")  # one pass over a long quoted argument
         self.assertLess(time.monotonic() - start, 5)
 
+    def test_heavy_slots_leave_cpus_free(self):
+        for n, want in ((2, 1), (8, 1), (12, 2), (24, 4)):
+            with mock.patch.object(tempo_run.os, "cpu_count", return_value=n):
+                self.assertEqual(tempo_run.default_slots(env={}), want, n)
+        self.assertEqual(tempo_run.default_slots({"heavy_slots": 3}, {}), 3)
+
+    @unittest.skipIf(sys.platform == "win32", "no nice value there")
+    def test_a_heavy_run_has_a_lower_priority_and_a_scoped_one_does_not(self):
+        show = [sys.executable, "-c", "import os; print('NICE', os.nice(0))"]
+        was, d = os.nice(0), self.task("version: 1\n")
+        nice = lambda *flags: int(self.run_py(SCRIPTS / "tempo_run.py", *flags, "--", *show).stdout.split("NICE ")[-1].split()[0])
+        self.assertEqual(nice(), was)
+        self.assertEqual(nice("--heavy"), min(was + 10, 19))
+        (d.parent / "config.yaml").write_text("version: 1\nlimits:\n  heavy_nice: 0\n")
+        self.assertEqual(nice("--heavy", "--task", d, "--in", self.tmp / "repo"), was)
+
     def test_check_slots_count_memory(self):
         with mock.patch.object(tempo_run.os, "cpu_count", return_value=12):
             for mb, want in ((16384, 1), (36864, 3), (131072, 3), (4096, 1), (None, 3)):
@@ -362,7 +384,7 @@ class Leases(Base):
     def holding(self, name="first", **env):
         """A heavy run that holds the slot until the file `go` is there."""
         up = self.tmp / f"up-{name}"
-        run = self.start(name, f"touch {up}; while [ ! -e {self.tmp}/go ]; do sleep 0.1; done", **env)
+        run = self.start(name, f"touch {up}; {until_there(self.tmp / 'go', self.tmp)}", **env)
         self.until(up.exists)
         return run
 
@@ -375,7 +397,7 @@ class Leases(Base):
     def tool(self, name):
         """A stand-in for a checker: `<name> UP GO` touches UP and stays until GO is there."""
         (self.tmp / "bin").mkdir(exist_ok=True)
-        (self.tmp / "bin" / name).write_text('#!/bin/sh\ntouch "$1"\nwhile [ ! -e "$2" ]; do sleep 0.1; done\n')
+        (self.tmp / "bin" / name).write_text('#!/bin/sh\ntouch "$1"\n' + until_there('"$2"', f"'{self.tmp}'") + "\n")
         (self.tmp / "bin" / name).chmod(0o755)
         return str(self.tmp / "bin")
 
@@ -772,7 +794,7 @@ class SameRun(Base):
         self.assertIn("REUSED: ", r.stdout)
 
     def test_a_run_that_still_goes_is_joined(self):
-        (self.repo / "t.sh").write_text(f"echo x >> '{self.log.as_posix()}'\nwhile [ ! -f '{(self.tmp / 'go').as_posix()}' ]; do sleep 0.1; done\n")
+        (self.repo / "t.sh").write_text(f"echo x >> '{self.log.as_posix()}'\n" + until_there(f"'{(self.tmp / 'go').as_posix()}'", f"'{self.tmp.as_posix()}'") + "\n")
         self.commit()
         _, _, first = self.call("sh t.sh a_test.py", "--max", "1")
         run = first.stdout.split("ID: ")[1].split("  ")[0]
@@ -784,6 +806,25 @@ class SameRun(Base):
         self.assertEqual((w.returncode, w.stdout.startswith("RUNNING (no result yet): ")), (0, True), w.stdout)
         (self.tmp / "go").touch()
         self.assertEqual(self.call("sh t.sh a_test.py")[1:2], (1,))
+
+    def test_a_run_that_ends_while_it_is_looked_at_is_reused(self):
+        """#403: the run ended after the look for its result and before the look at its process, so it ran twice."""
+        run = self.tmp / "tempo-run-ending"
+        run.mkdir()
+        key, up = {"line": "x", "top": str(self.repo)}, [True]
+        (run / "opts.json").write_text(json.dumps({"head": "abc", "clean": True, "key": key, "pid": 1}))
+        (run / "stamp").write_text("same")
+        tempo_state.add_event(self.d, ev="run", dir=str(run))
+
+        def ends(top):
+            (run / "code").write_text("0")
+            (run / "steady").touch()
+            (run / "result.txt").write_text("RUN: x")
+            up[0] = False
+            return "same"
+        with mock.patch.object(tempo_run, "stamp", side_effect=ends), mock.patch.object(tempo_run, "alive", side_effect=lambda pid: up[0]):
+            self.assertEqual(tempo_run.twin(self.d, key, "abc", "commit"), (run, True))  # joined: wait() prints its result
+            self.assertEqual(tempo_run.twin(self.d, key, "abc", "commit"), (run, False))
 
     def test_only_tests_and_checks_are_reused(self):
         cfg = {"commands": {"test_one": "cd {package} && melos {tests}", "typecheck_scoped": "tsc -p {package}", "build": "npm run test-build"},

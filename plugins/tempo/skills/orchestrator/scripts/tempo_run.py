@@ -22,7 +22,7 @@ reused, nor is a pass that is older than such a failure. So after a shell that d
 
 Admission. A run is heavy, a check, or neither, and waits only when it is heavy or a check. Each kind has its
 own machine-wide slots:
-  heavy   whole suites, platform targets and builds: default CPUs / 4, at least 1 (limits.heavy_slots, env
+  heavy   whole suites, platform targets and builds: default CPUs / 6, at least 1 (limits.heavy_slots, env
           TEMPO_HEAVY_SLOTS or --slots)
   check   typecheck, lint and analyze: default CPUs / 4 or one per 12 GB of memory, the lower, at least 1
           (limits.check_slots, env TEMPO_CHECK_SLOTS)
@@ -34,12 +34,15 @@ place (QA's Playwright install in <git.worktree_root>/.qa-tools) take turns inst
 The wait is reported as WAITED, like a slot's.
 
 Load. Before it takes its slot, a heavy run or a check also waits while the machine is busy: the 1-minute load
-average per CPU above limits.heavy_max_load (default 1.5; 0 turns it off), or free memory under
+average per CPU above limits.heavy_max_load (default 1.0; 0 turns it off), or free memory under
 limits.heavy_min_free_mb (default 0, off). One waiter passes at a time (the lease `admit`), and one that had to wait
 keeps the next back for the first SETTLE seconds of its command, so the load can catch up. After
 limits.heavy_load_wait_minutes (default 20) with a free slot it starts anyway: a busy machine delays a run, never
 blocks it. Env TEMPO_HEAVY_MAX_LOAD, TEMPO_HEAVY_MIN_FREE_MB and TEMPO_HEAVY_LOAD_WAIT_MINUTES override the config.
 Windows has no load average: there only the memory check (GlobalMemoryStatusEx) holds a run.
+
+Priority. A run that took a slot, and all it starts, runs at a lower CPU priority (limits.heavy_nice, default 10; 0
+turns it off), so a suite that uses every CPU leaves the computer usable. On an idle machine it is as fast as before.
 
 What is what (decide_pool), with or without --task. The command line is read one command at a time, shell scripts
 it runs included. Heavy: the config's whole test command, a target's whole command, commands.build and
@@ -610,7 +613,7 @@ def summary(log, tail):
 
 
 def default_slots(limits=None, env=None):
-    """Heavy slots: env TEMPO_HEAVY_SLOTS, then limits.heavy_slots (above 0), then CPUs / 4, at least 1."""
+    """Heavy slots: env TEMPO_HEAVY_SLOTS, then limits.heavy_slots (above 0), then CPUs / 6, at least 1."""
     env = os.environ if env is None else env
     for v in (env.get("TEMPO_HEAVY_SLOTS") or None, (limits or {}).get("heavy_slots") or None):
         try:
@@ -618,7 +621,7 @@ def default_slots(limits=None, env=None):
                 return int(v)
         except (TypeError, ValueError):
             continue
-    return max(1, (os.cpu_count() or 4) // 4)
+    return max(1, (os.cpu_count() or 4) // 6)
 
 
 def total_mb():
@@ -646,10 +649,11 @@ def check_slots(limits=None, env=None):
     return max(1, n if mb is None else min(n, round(mb / 1024) // 12))
 
 
-ROOM = {"max_load": 1.5, "min_free_mb": 0, "wait_minutes": 20}  # defaults.yaml limits.heavy_*: the same values
+ROOM = {"max_load": 1.0, "min_free_mb": 0, "wait_minutes": 20}  # defaults.yaml limits.heavy_*: the same values
 ROOM_KEYS = {"max_load": ("heavy_max_load", "TEMPO_HEAVY_MAX_LOAD"),
              "min_free_mb": ("heavy_min_free_mb", "TEMPO_HEAVY_MIN_FREE_MB"),
              "wait_minutes": ("heavy_load_wait_minutes", "TEMPO_HEAVY_LOAD_WAIT_MINUTES")}
+NICE = 10  # defaults.yaml limits.heavy_nice: the same value
 POLL = 5  # seconds between load checks
 SETTLE = 45  # seconds of a command that had to wait during which no other waiter passes: the 1-minute load lags
 
@@ -803,6 +807,8 @@ def worker(run, opts, cmd):
             if now[0]:
                 opts["head"], opts["clean"] = now
         (run / "stamp").write_text(mark if watched else "", encoding="utf-8")
+    if lock:
+        tempo_os.lower_priority(opts.get("nice") or 0)  # the command inherits it
     (run / "state").write_text("running", encoding="utf-8")
     start = time.monotonic()
     log, code, job, began, cannot, proc = Path(opts["log"]), 0, None, time.time(), None, None
@@ -951,6 +957,8 @@ def twin(task, key, head, repeats):
         if o.get("head") != head or not o.get("clean") or {**was, "top": ""} != {**key, "top": ""}:
             continue
         here = was["top"] == key["top"]
+        # asked before the result: a run that ends in between has its result by then, and is not run again
+        going = alive(o.get("pid")) and not (run / "stopped").exists()
         if (run / "result.txt").exists():
             if not here and repeats != "commit":
                 continue
@@ -966,7 +974,7 @@ def twin(task, key, head, repeats):
             with contextlib.suppress(FileNotFoundError):  # not written yet: the command has not started
                 if (run / "stamp").read_text(encoding="utf-8") != stamp(key["top"]):
                     return None
-            return (run, True) if alive(o.get("pid")) and not (run / "stopped").exists() else None
+            return (run, True) if going else None
     return None
 
 
@@ -1139,7 +1147,7 @@ def main(argv=None):
     p.add_argument("--heavy", action="store_true", help="queue for a heavy slot")
     p.add_argument("--task", help="the task folder, .tempo/<task-id>")
     p.add_argument("--in", dest="where", help="run the command in this folder (default: the current one)")
-    p.add_argument("--slots", type=int, help="heavy slots (default: env TEMPO_HEAVY_SLOTS, limits.heavy_slots, CPUs / 4)")
+    p.add_argument("--slots", type=int, help="heavy slots (default: env TEMPO_HEAVY_SLOTS, limits.heavy_slots, CPUs / 6)")
     p.add_argument("--lock", help="hold this machine-wide lock for the whole run (runs that share one install folder)")
     p.add_argument("--label", help="a few words naming the run (default: the command)")
     p.add_argument("--log-dir", help="folder for the log (default: a new private temp folder)")
@@ -1204,7 +1212,7 @@ def main(argv=None):
         head, tidy = tree(where)
     lock = re.sub(r"[^A-Za-z0-9_.-]+", "-", a.lock).strip("-.") if a.lock else None
     opts = {"label": label, "log": log.as_posix(), "heavy": heavy, "pool": pool, "lock": lock, "slots": slots, "tail": a.tail,
-            "timeout": a.timeout, "room": room_settings(limits), "cmd": with_env(cmd, env, tool_dirs(where, top)),
+            "timeout": a.timeout, "room": room_settings(limits), "nice": limits.get("heavy_nice", NICE), "cmd": with_env(cmd, env, tool_dirs(where, top)),
             "cwd": where, "started": time.time(), "task": os.path.abspath(task) if task else None, "head": head,
             "clean": tidy, "top": top, "before": before, "key": key}
     (run / "opts.json").write_text(json.dumps(opts), encoding="utf-8")

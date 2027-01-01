@@ -985,6 +985,15 @@ class Sweep(unittest.TestCase):
             proc(13, 1, "vim claude.md --watch"))}
         self.assertEqual(self.sweep(table), {10, 13})
 
+    def test_an_orphaned_wait_loop_is_suspect_and_a_login_shell_is_not(self):
+        """#401: `bash -c <text>` was skipped as if it were an interactive shell."""
+        loop = "touch /t/up; while [ ! -e /t/go ]; do sleep 0.1; done"
+        table = {p["pid"]: dict(p, age_s=3 * 3600) for p in (
+            proc(1, 0, "/sbin/launchd"), proc(10, 1, f"bash -c {loop}"), proc(11, 1, f"/bin/zsh -lc {loop}"),
+            proc(12, 1, f"sh -e -c {loop}"), proc(13, 1, "-zsh"), proc(14, 1, "bash -l"), proc(15, 1, "fish"),
+            proc(16, 1, "tmux new -s x --watch"), proc(17, 1, "bash -c true"), proc(18, 1, "bash --norc --watch"))}
+        self.assertEqual(self.sweep(table), {10, 11, 12})
+
     def test_dropped_task_is_leftover(self):
         tmp = Path(tempfile.mkdtemp())
         self.addCleanup(shutil.rmtree, tmp, True)

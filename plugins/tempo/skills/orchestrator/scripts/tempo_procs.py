@@ -115,14 +115,15 @@ SUSPECT_RE = re.compile(
     r"qemu-system|/emulator(\s|$)|emulator\s+-avd|\bjava\b.*\s-jar\s|spring-boot|bootRun|"
     r"--watch\b|\bnodemon\b|\bvite\b|next(-server|\s+dev)|nest\s+start|webpack(-dev-server|\s+serve)|tsx\s+watch|"
     r"ts-node-dev|flutter_tester|\bflutter\s+(run|drive|test)|frontend_server|dart.*devtools|chromedriver|"
-    r"--remote-debugging-port|--user-data-dir=/(tmp|var/folders|private)|tail\s+-f\s+/dev/null|sleep\s+infinity|"
+    r"--remote-debugging-port|--user-data-dir=/(tmp|var/folders|private)|tail\s+-f\s+/dev/null|sleep\s+infinity|\b(while|until)\b.*\bdo\s+sleep\s|"
     r"http\.server|uvicorn|gunicorn|xcrun\s+simctl|Simulator\.app|playwright|"
     r"build_runner\s+watch|melos\s+run|npm\s+(run\s+)?(dev|start|serve)|pnpm\s+(run\s+)?(dev|start)|yarn\s+(dev|start)")
 # Parents an orphan is handed to: init, launchd, or a container's subreaper.
 REAPER_RE = re.compile(r"^(/\S*/)?(init|launchd|tini|dumb-init|systemd)(\s|$)")
 # Never suspects: shells, system and editor processes. Claude Code itself is told by is_claude, not by the word:
 # a dev server under a repo's .claude/ folder is as much a suspect as any other.
-NEVER_RE = re.compile(r"^(-?(ba|z|fi)?sh|login|tmux|screen)(\s|$)|/System/|/usr/libexec/|/Applications/(?!.*Simulator)|"
+# an interactive or login shell, not `bash -c <text>`: that one runs a command and can be left over like any other
+NEVER_RE = re.compile(r"^(-?(ba|z|fi)?sh(?!(\s+-\S+)*?\s+-\w*c\w*\s)|login|tmux|screen)(\s|$)|/System/|/usr/libexec/|/Applications/(?!.*Simulator)|"
                       r"watchman|ssh-agent|gpg-agent|launchd|Code Helper|Cursor")
 
 
