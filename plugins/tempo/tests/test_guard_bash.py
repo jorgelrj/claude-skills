@@ -96,6 +96,15 @@ class OneAnswer(Bash):
         self.assertEqual((r.returncode, r.stdout, r.stderr), (0, "", ""))
 
 
+class GhStack(Bash):
+    def test_gh_stack_reaches_the_push_check(self):
+        self.task()
+        for sub in ("push", "submit", "sync"):
+            with self.subTest(sub=sub):  # submit and sync name neither push nor merge
+                self.assertIn(f"gh stack {sub} (", self.reason(self.bash(f"gh stack {sub}")))
+        self.assertEqual(self.bash("gh stack view"), "")
+
+
 class PowerShell(Bash):
     """The PowerShell tool: the same hook, its command read by read_powershell.py (#379)."""
 
