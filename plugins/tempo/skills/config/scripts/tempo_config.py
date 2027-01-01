@@ -2845,6 +2845,24 @@ def ci_gaps(cfg):
     return out
 
 
+# an option or variable that limits how many CPUs a test or build command uses
+CPU_CAP = re.compile(r"(?:^|\s)(?:-j|-n|-c|-w|-T|--(?:jobs|test-threads|maxWorkers|max-workers|workers|numprocesses|concurrency|parallel))[= ]?\d+%?(?=\s|$)|"
+                     r"(?:^|\s)(?:--runInBand|-i)(?=\s|$)|\b(?:CARGO_BUILD_JOBS|RUST_TEST_THREADS|GOMAXPROCS|CMAKE_BUILD_PARALLEL_LEVEL|VITEST_MAX_\w+|forkCount)=")
+CPU_ENV = {"CARGO_BUILD_JOBS", "RUST_TEST_THREADS", "GOMAXPROCS", "CMAKE_BUILD_PARALLEL_LEVEL"}
+PARALLEL_BUILD = re.compile(r"\b(?:cargo|go|ninja|bazel|xcodebuild|gradlew?)\b")  # builds that take every CPU unless told otherwise
+
+
+def cpu_gaps(cfg):
+    """test_one limits its workers and the whole test or build command does not: the longest runs take every CPU."""
+    c = cfg.get("commands") or {}
+    capped = next((k for k in ("test_local", "test_one") if CPU_CAP.search(c.get(k) or "")), None)
+    if not capped or CPU_ENV & set(cfg.get("env") or {}):
+        return []
+    open_ = [k for k in ("test", "build") if c.get(k) and not CPU_CAP.search(c[k]) and (k == "test" or PARALLEL_BUILD.search(c[k]))]
+    return [f"commands.{capped} limits its workers, but no limit shows in {' and '.join('commands.' + k for k in open_)}: a whole run "
+            "can use every CPU. Give it the same kind of option, in config.local.yaml when it is for this machine only"] if open_ else []
+
+
 def setting_notes(cfg):
     """NOTE: lines of `check`: settings TEMPO no longer reads."""
     out = []
@@ -3157,11 +3175,11 @@ def win_memory():
 
 def machine_suggest(f):
     """Concurrency for this machine, from its facts. A starting point, tuned after a few runs:
-    a builder wants about 3 CPUs and 6 GB, a heavy run about 4 CPUs and 8 GB."""
+    a builder wants about 3 CPUs and 6 GB, a heavy run about 6 CPUs and 8 GB."""
     cpus, mem_gb = f["cpus"], (f["memory_mb"] or 0) / 1024
     fits = max(1, min(cpus // 3, int(mem_gb // 6) if f["memory_mb"] else cpus))  # builders the whole machine holds
     builders = min(4, fits)
-    slots = max(1, min(4, cpus // 4, int(mem_gb // 8) if f["memory_mb"] else 4))
+    slots = max(1, min(4, cpus // 6, int(mem_gb // 8) if f["memory_mb"] else 4))
     # workspace children multiply the builders: keep children x builders within what the machine holds
     limits = {"max_parallel_builders": builders, "max_parallel_children": max(1, min(4, fits // builders)),
               "heavy_slots": slots}
@@ -3299,7 +3317,7 @@ def main(argv=None):
                                         "so builders and QA see every file; a large repo's worktree takes longer to add")
             if info.get("_notify_perm"):
                 info["warnings"].append(info["_notify_perm"])
-            for w in info["warnings"] + worktree_gaps(info.get("repo"), cfg) + link_gaps(info.get("repo"), cfg) + ci_gaps(cfg):
+            for w in info["warnings"] + worktree_gaps(info.get("repo"), cfg) + link_gaps(info.get("repo"), cfg) + ci_gaps(cfg) + cpu_gaps(cfg):
                 print("WARN: " + w)
             moved = state_location_warning(cfg, info.get("repo") or Path(a.repo).resolve())
             if moved:

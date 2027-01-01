@@ -590,7 +590,7 @@ class Config(unittest.TestCase):
     def test_the_machine_override_merges_last_and_its_absence_changes_nothing(self):
         before = self.cfg("resolve")
         local = self.repo / ".tempo" / "config.local.yaml"
-        local.write_text("limits:\n  max_parallel_builders: 1\ncommands:\n  test_one: cd {package} && flutter test -j 2 {tests}\n")
+        local.write_text("limits:\n  max_parallel_builders: 1\ncommands:\n  test_one: cd {package} && flutter test -j 2 {tests}\n  test: flutter test -j 2\n")
         out = self.cfg("check")
         self.assertTrue(out.rstrip().endswith(str(local)), out)
         self.assertNotIn("WARN", out)
@@ -611,7 +611,7 @@ class Config(unittest.TestCase):
         self.assertEqual(self.cfg("resolve"), before)
 
     def test_the_heavy_load_keys_are_checked_per_machine(self):
-        self.assertIn('"heavy_max_load": 1.5', self.cfg("resolve"))  # the defaults
+        self.assertIn('"heavy_max_load": 1.0', self.cfg("resolve"))  # the defaults
         local = self.repo / ".tempo" / "config.local.yaml"
         local.write_text("limits:\n  heavy_max_load: 2.5\n  heavy_min_free_mb: 2048\n  heavy_load_wait_minutes: 10\n")
         self.assertNotIn("WARN", self.cfg("check"))
@@ -1322,6 +1322,19 @@ class Config(unittest.TestCase):
         self.assertEqual(flags["task.ticket_pattern"], ("GUESS", "guess", "two branches"))
         self.assertEqual(flags["limits.max_parallel_builders"][0], "")
         self.assertIn("PASS", self.cfg("check"))
+
+    def test_check_warns_when_only_the_single_test_is_capped(self):
+        f = self.repo / ".tempo" / "config.local.yaml"
+        for commands, want in (
+                ({"test_one": "cargo test {tests} -- --test-threads 3", "test": "cargo test", "build": "cargo build"}, "shows in commands.test and commands.build:"),
+                ({"test_one": "flutter test -j 3 {tests}", "test": "flutter test", "build": "npm run build"}, "shows in commands.test:"),
+                ({"test_one": "flutter test -j 3 {tests}", "test": "flutter test -j 3"}, None),
+                ({"test_one": "npx jest --maxWorkers=50% {tests}", "test": "npx jest --runInBand"}, None),
+                ({"test_one": "npx jest {tests}", "test": "npx jest"}, None)):
+            f.write_text(json.dumps({"commands": commands}))
+            out = self.cfg("check")
+            self.assertIn("PASS", out)
+            self.assertEqual(want in out if want else "no limit shows" not in out, True, (commands, out))
 
     def test_machine_suggests_keys_the_local_file_accepts(self):
         out = self.cfg("machine")
