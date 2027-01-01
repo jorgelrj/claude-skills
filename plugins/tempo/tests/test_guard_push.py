@@ -2,6 +2,7 @@
 
 Run: python3 -m unittest discover -s <plugin>/tests -v
 """
+import ast
 import importlib.util
 import io
 import json
@@ -430,6 +431,17 @@ class GhStack(unittest.TestCase):
 
     def tempo_branch(self):
         subprocess.run(["git", "branch", "tempo/x-wo-01"], cwd=self.repo, check=True)
+
+    def test_the_safety_row_names_the_gh_stack_pushes(self):
+        tree = ast.parse(HOOK.read_text(encoding="utf-8"))
+        strings = {n.value for n in ast.walk(tree) if isinstance(n, ast.Constant) and isinstance(n.value, str)}
+        covered = {s for s in strings if guard.stack_command(["gh", "stack", s])[0] == s}
+        self.assertLessEqual({"push", "submit", "sync", "link"}, covered)
+        doc = (HOOK.parents[1] / "docs" / "safety.md").read_text(encoding="utf-8")
+        row = next(line for line in doc.splitlines() if line.startswith("| `guard_bash.py`: push guard"))
+        for sub in sorted(covered):
+            with self.subTest(sub=sub):
+                self.assertIn(f"`gh stack {sub}`", row)
 
     def test_gh_stack_in_a_session(self):
         for command in (
