@@ -159,6 +159,7 @@ How: `infer` comes from §5 alone; `ask` is inferred first and asked in §6 when
 | `limits.heavy_slots` | machine | ask | 5.13, 6.5 |
 | `limits.check_slots` | machine | default | |
 | `limits.heavy_nice` | machine | default | |
+| `limits.quick_slots` | machine | default | |
 | `limits.ci_rounds` | ci | ask | 5.10, 6.1 |
 | `limits.order_check` | style | ask | 6.4 |
 | `fleet.backend` | machine | default | `auto` picks hc, else tmux, else headless; set only to force one |
