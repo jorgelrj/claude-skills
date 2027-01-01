@@ -406,6 +406,31 @@ class Config(unittest.TestCase):
         for args in (("check",), ("check", self.user)):
             self.assertIn("WARN: " + warn, self.cfg(*args))
 
+    def test_the_user_file_picks_no_slack_destination(self):
+        """Slack is set per project (#217): a repo that names no destination sends nothing there."""
+        self.write("version: 1\n")
+        notify = self.tmp / "notify.yaml"
+        notify.write_text("slack_destinations: {mine: {webhook_url: 'https://example.invalid/x'}}\n")
+        notify.chmod(0o600)
+        self.env["TEMPO_NOTIFY_FILE"], self.env["DUMMY_HOOK"] = str(notify), "https://example.invalid/y"
+        for text in ("destination: mine", "webhook_url: '${env:DUMMY_HOOK}'"):
+            with self.subTest(text):
+                self.user_file(f"notify: {{tick_minutes: 11, slack: {{{text}}}}}\n")
+                warn = f"WARN: {self.user}: notify.slack.{text.split(':')[0]}: ignored here"
+                r = self.run_cfg("resolve")
+                self.assertIn(warn, r.stderr)
+                config = json.loads(r.stdout)["config"]["notify"]
+                self.assertEqual((config["slack"]["destination"], config["slack"]["webhook_url"], config["tick_minutes"]),
+                                 (None, None, 11))
+                for args in (("check",), ("check", self.user)):
+                    self.assertIn(warn, self.cfg(*args))
+        self.write("version: 1\nnotify: {slack: {destination: mine}}\n")  # the project's own choice still counts
+        self.assertEqual(self.resolved()["config"]["notify"]["slack"]["destination"], "mine")
+        self.user_file("notify: {slack: {enabled: false}}\n")
+        r = self.run_cfg("resolve")
+        self.assertIs(json.loads(r.stdout)["config"]["notify"]["slack"]["enabled"], False)
+        self.assertNotIn("WARN", r.stderr)
+
     def test_resolve_check_and_keys_show_the_user_file(self):
         self.write("version: 1\n")
         self.user_file("limits: {qa_rounds: 5}\n")

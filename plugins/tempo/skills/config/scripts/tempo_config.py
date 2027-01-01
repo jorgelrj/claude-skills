@@ -8,7 +8,8 @@
 Files, later wins:
   1. <plugin>/skills/config/defaults.yaml
   1b. the user config file            ~/.config/tempo/config.yaml ($XDG_CONFIG_HOME/tempo/config.yaml): your settings
-                                      for every project. The keys of config.yaml except docs: (ignored with a WARN);
+                                      for every project. The keys of config.yaml except docs: and notify.slack, of
+                                      which only enabled counts (the rest ignored with a WARN);
                                       version is optional; a literal notify: secret in it fails, as in a committed file
   2. <workspace>/.tempo/workspace.yaml  defaults:      (found by walking up)
   3. the toolchain named by the merged settings      (workspace toolchains:)
@@ -1900,6 +1901,19 @@ def user_docs_warning(path):
             "Move the block to .tempo/config.yaml or delete it.")
 
 
+def drop_user_slack(data, path):
+    """Slack belongs to one project (#217), so the user config file must not pick a destination for every repo. Take
+    its notify.slack out of data, except enabled: false, which turns Slack off everywhere. Return the warnings."""
+    notify = data.get("notify")
+    slack = notify.get("slack") if isinstance(notify, dict) else None
+    if not isinstance(slack, dict):
+        return []
+    ignored = sorted(k for k in slack if k != "enabled")
+    notify["slack"] = {k: v for k, v in slack.items() if k == "enabled"}
+    return [f"{path}: notify.slack.{', notify.slack.'.join(ignored)}: ignored here; Slack is set per project. "
+            "Name a destination of notify.yaml in the project's .tempo/config.yaml."] if ignored else []
+
+
 def resolve(repo_arg):
     """Return (config, info). info lists the files used and warnings."""
     start = Path(repo_arg or ".").resolve()
@@ -1925,6 +1939,7 @@ def resolve(repo_arg):
         uf.pop("version", None)
         if uf.pop("docs", None) is not None:
             info["warnings"].append(user_docs_warning(cpath))
+        info["warnings"] += drop_user_slack(uf, cpath)
         labeled.append(("user", copy.deepcopy(uf)))
         notify_layer(uf, cpath, nsrc, errors, nctx)
         layers_before_tc.append(uf)
@@ -3337,6 +3352,8 @@ def main(argv=None):
                     errs += validate(data, f)
                     if user and "docs" in data:
                         print("WARN: " + user_docs_warning(f))
+                    for w in drop_user_slack(data, f) if user else []:
+                        print("WARN: " + w)
                     if Path(f).name == LOCAL_FILE.name and "docs" in data:
                         print(f"WARN: {f}: docs: ignored here; the docs are shared, not per machine. "
                               "Move the block to .tempo/config.yaml or delete it.")
