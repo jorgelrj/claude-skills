@@ -288,6 +288,15 @@ class CampaignClaims(Claiming, tcamp.Base):
         self.write_plan(plan)
         return self.run_("start", self.repo / ".tempo" / "campaigns" / "camp-1" / "plan.json")
 
+    def test_a_no_sync_node_is_not_claimed(self):
+        self.tracker(POD_1=card(subs=["POD-11"]), POD_11=card(), POD_2=card(subs=["POD-1", "POD-21"]), POD_21=card())
+        self.write_plan(self.plan([tcamp.node("POD-1", request="POD-1 do the thing --no-sync"), tcamp.node("POD-2")]))
+        self.run_("start", self.repo / ".tempo" / "campaigns" / "camp-1" / "plan.json")
+        claimed = {"POD-1": "To Do", "POD-11": "To Do", "POD-2": "In Progress", "POD-21": "In Progress"}
+        self.assertEqual(self.statuses(), claimed)
+        self.run_("claim", "camp-1")
+        self.assertEqual(self.statuses(), claimed)
+
     def test_start_claims_waiting_nodes_and_subtasks_and_a_plan_node_stays(self):
         out = self.begin()
         self.assertEqual(self.statuses(), {"POD-1": "In Progress", "POD-11": "In Progress", "POD-2": "In Progress",
@@ -402,6 +411,20 @@ class CampaignClaims(Claiming, tcamp.Base):
 
 @unittest.skipIf(tconf.SKIP, tconf.SKIP)
 class FleetClaims(Claiming, tfleet.Base):
+    def test_a_no_sync_item_is_not_claimed(self):
+        self.tracker(POD_1=card(subs=["POD-11"]), POD_11=card(), POD_2=card(subs=["POD-1", "POD-21"]), POD_21=card())
+        out = self.fleet("start", "POD-1", "--repo", self.repo, "--", "POD-1 add x --no-sync")
+        self.assertNotIn("CLAIMED", out)
+        self.assertEqual(set(self.statuses().values()), {"To Do"})
+        self.fleet("stop", "POD-1")
+        self.assertNotIn("CLAIMED", self.fleet("resume", "POD-1", "--", "go on"))
+        self.fleet("stop", "POD-1")  # no supervisor is left to write the status back
+        tfleet.tempo_fleet.update("POD-1", status="DONE")  # its PR is green, not merged: the ticket stays
+        self.fleet("start", "POD-2", "--repo", self.repo, "--", "POD-2 add y")
+        self.assertEqual(self.statuses(), {"POD-1": "To Do", "POD-11": "To Do",
+                                           "POD-2": "In Progress", "POD-21": "In Progress"})
+        self.assertEqual(tfleet.tempo_fleet.load("POD-1")["status"], "DONE")
+
     def test_start_claims_and_unclaim_hands_back_once_stopped(self):
         self.tracker(POD_1=card(subs=["POD-11"]), POD_11=card(), POD_2=card())
         self.assertIn("CLAIMED: POD-11", self.fleet("start", "POD-1", "--repo", self.repo, "--", "POD-1 add x"))

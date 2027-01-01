@@ -4419,12 +4419,14 @@ def claims_path(rec):
 
 def claim_nodes(rec, only=None):
     """Claim the tickets of every node still to finish (or of the nodes `only`), sub-tasks included, so nobody takes one
-    that waits for its turn (#282). A `plan` node builds nothing: its ticket stays."""
+    that waits for its turn (#282). A `plan` node builds nothing, and a --no-sync node writes nothing: its ticket
+    stays."""
+    import tempo_fleet  # one rule with the fleet's workers
     items, apart = [], []
     for p in rec["plan"]["nodes"]:
         text = f"{p.get('ticket') or ''} {p['request']}"
         takes = p["id"] in only if only else rec["nodes"][p["id"]]["status"] not in ("DONE", "SKIPPED", "FAILED", "ABORTED")
-        if p["flow"] != "plan" and takes:
+        if p["flow"] != "plan" and takes and not tempo_fleet.no_sync(p["request"]):
             items.append(f"{p['id']}={text}")
         else:
             apart.append(text)

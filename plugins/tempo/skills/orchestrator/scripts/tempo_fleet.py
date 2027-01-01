@@ -272,10 +272,18 @@ def claims_path(rec):
     return home() / "claims" / f"{rec['key']}.{short_hash(str(rec['repo']))}.json"
 
 
+def no_sync(request):
+    return "--no-sync" in request.split()
+
+
 def claim_ticket(rec):
-    """Claim the worker's ticket and its open sub-tasks. A plan's is claimed when its build starts."""
-    if rec["flow"] != "plan" and not rec.get("plan_only"):
-        for x in tempo_procs.tickets(rec["repo"], "claim", claims_path(rec), f"{rec['key']}={rec['request']}"):
+    """Claim the worker's ticket and its open sub-tasks. A plan's is claimed when its build starts. A --no-sync
+    item is never claimed, and its ticket is not taken as another item's sub-task."""
+    if rec["flow"] != "plan" and not rec.get("plan_only") and not no_sync(rec["request"]):
+        apart = [r["request"] for r in records()
+                 if r["repo"] == rec["repo"] and no_sync(r["request"])]
+        for x in tempo_procs.tickets(rec["repo"], "claim", claims_path(rec), f"{rec['key']}={rec['request']}",
+                                     apart=apart):
             print(x)
 
 
