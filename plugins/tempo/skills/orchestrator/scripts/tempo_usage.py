@@ -127,21 +127,27 @@ def from_rate_limits(rl):
 
 def record_events(infos, at, d=None):
     """Keep what headless `rate_limit_event`s said (their `rate_limit_info`: status, resetsAt, rateLimitType and,
-    when given, utilization, a fraction of 1 or a percent). A rejected run with no utilization is at 100%.
+    when given, utilization, a fraction of 1 or a percent). A rejected run with no utilization is at 100%. Claude Code
+    2.1.358 gives the use per window instead, in `unifiedWindows`: {window: {utilization, resetsAt, status}} (#420).
     The events carry no time of their own: `at` is when the log was read, and `merge` keeps a higher reading of
     the same window, or a newer window's, over them."""
     out = {}
     for i in infos or []:
-        if not isinstance(i, dict) or i.get("rateLimitType") not in WINDOWS:
+        if not isinstance(i, dict):
             continue
-        u = _num(i.get("utilization"))
-        if u is not None:
-            pct = u * 100 if u <= 1 else u
-        elif i.get("status") == "rejected":
-            pct = 100.0
-        else:
-            continue
-        out[i["rateLimitType"]] = {"used_pct": round(pct, 1), "resets_at": _num(i.get("resetsAt"))}
+        windows = i.get("unifiedWindows")
+        said = [(i.get("rateLimitType"), i)] + list(windows.items() if isinstance(windows, dict) else ())
+        for w, x in said:  # the event's own window first, so what unifiedWindows says of it wins
+            if w not in WINDOWS or not isinstance(x, dict):
+                continue
+            u = _num(x.get("utilization"))
+            if u is not None:
+                pct = u * 100 if u <= 1 else u
+            elif x.get("status") == "rejected":
+                pct = 100.0
+            else:
+                continue
+            out[w] = {"used_pct": round(pct, 1), "resets_at": _num(x.get("resetsAt"))}
     return store(out, at, "stream", d)
 
 

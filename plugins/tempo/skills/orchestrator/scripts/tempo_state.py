@@ -21,6 +21,7 @@ Usage: tempo_state.py <command> <task-dir> [args]
             [--task-branch NAME] [--mode FULL|PLAN-ONLY] [--parent DIR] [--review-limit N] [--qa-limit N]
             [--review-extensions N] [--autopilot] [--ci-limit N] [--explain]
             [--pr-base B] [--below COMMIT:BRANCH:URL]... [--draft] [--from ID] [--fast [--keep-lane]]
+            [--brief PATH] [--no-sync]
                                                  (--pr-base: this run's PR base (`--base`, orchestrator 1.0.5), shown
                                                   by `show` in §1; unset, SHIP uses the config's pr.base. --draft: the
                                                   PR opens as a draft and the task never enters CI-WAIT (1.0.6); refused on
@@ -28,17 +29,23 @@ Usage: tempo_state.py <command> <task-dir> [args]
                                                   --below: unmerged work the task builds on, shown in §1 as
                                                   `Builds on:`; the options tempo_base.py pick prints (1.0.9).
                                                   --from: the investigation task this one builds on (1.0.8).
+                                                  --brief: the brief.md, or its folder, the task was started from;
+                                                  stored absolute, shown in §1 as `Brief:`, refused like --from.
                                                   --fast: the task runs the fast lane (1.0.10), one repo, never a
                                                   child task or plan-only; --keep-lane: Jorge set lane S himself.
+                                                  --no-sync: the task writes nothing to its ticket (1.0.12),
+                                                  shown in §1 as `Ticket sync off:`; refused with flow QA or INV.
                                                   Flow QA (/tempo:qa) starts at stage QA and flow INV
                                                   (/tempo:investigate) at INVESTIGATE; each moves only to DONE:
                                                   they report and never build, orchestrator 12 and 13.
                                                   Under a tempo_fleet.py worker, $TEMPO_FLEET is kept as `fleet`:
                                                   the fleet finds the worker's task folder by it)
   set       <dir> [--lane L] [--stage S] [--status S] [--next TEXT] [--mode M] [--title T]
+            [--flow FEATURE|BUG]                 (only at TRIAGE, between these two: the Task Card's Type decides)
             [--task-branch B] [--base-commit H] [--pr URL] [--review-limit N] [--review-extensions N] [--ci-limit N]
             [--autopilot on|off] [--critical on|off [--gate ANSWER]] [--pattern on|off] [--review-hold off]
             [--draft on|off] [--from ID] [--fast on|off]
+            [--no-sync on]                       (turn the task's ticket writes off; nothing turns them on again)
             [--linked on|off]                    (tempo_base.py link sets it: the PR is in one GitHub stack with those below)
             [--base-branch B] [--pr-base B] [--below COMMIT:BRANCH:URL]...
                                                  (the options tempo_base.py below prints once the work under the task
@@ -52,7 +59,12 @@ Usage: tempo_state.py <command> <task-dir> [args]
                                                   tempo_procs.py. --stage other than DONE on a DONE, FAILED or
                                                   ABORTED task needs --status (RUNNING reopens it). --critical on
                                                   or off past TRIAGE needs --gate with Jorge's answer, which the state
-                                                  keeps)
+                                                  keeps.
+                                                  --stage SHIP is refused (exit 1, nothing written) when the task has
+                                                  no passing QA on its task branch, as check 3 of tempo_audit.py
+                                                  reads it: an accept of check 3 at the head's tree passes it. A task
+                                                  with flow_rules below 3, a QA or INV task, a workspace parent and a
+                                                  PLAN-ONLY one are not asked)
             (a task with no parent enters BUILD, SLICES or REPOS from an earlier stage, in FULL mode, only once
              the ticket sync `start` ran: `tempo_config.py sync start --task <dir>` records it, see `synced`.
              Refused while the config says the request's ticket syncs on start and none is recorded. Orchestrator
@@ -153,7 +165,7 @@ Usage: tempo_state.py <command> <task-dir> [args]
                                                   covers H. Owed lenses come from the lane, pattern, Critical and
                                                   slice flags as they are now (review-rules §2, 2.2), and security
                                                   from tempo_sensitive.py on the diff (a task whose state has
-                                                  flow_rules 2): only a FULL
+                                                  flow_rules 2 or more): only a FULL
                                                   round with every owed lens clears a debt; NARROW, ci and qa
                                                   rounds owe their own lenses and clear nothing. A lens ran when
                                                   review/<lens>-<round>.md exists and an `agent start` wrote it
@@ -181,6 +193,8 @@ Usage: tempo_state.py <command> <task-dir> [args]
                                                   (--to and --next move the stage and set the next step in the same
                                                    write, so a crash never leaves the log without its next step;
                                                    --to DONE is refused: `set` ends a task.
+                                                   --to SHIP is refused as `set --stage SHIP` is, without a passing QA;
+                                                   a log of SHIP with no --to stays free;
                                                    logging findings-rN.md raises the review count to N (a FAIL
                                                    whose every HIGH or MEDIUM not left open is INTRODUCED BY a fix
                                                    still counts, and is kept in `review_fix_only`, which `show`
@@ -206,6 +220,8 @@ Usage: tempo_state.py <command> <task-dir> [args]
                                                    not started (no reviewer `agent start`, no review/*-rN.md, no
                                                    findings-rN.md) reuses it: prints REUSED, exits 0, counts nothing.
                                                    ci counts CI-WAIT fix rounds; past --ci-limit it exits 1 and keeps the count: raise CI-STUCK.
+                                                   Its event holds `count`, the counter as stored after the command,
+                                                   and `refused`, the exit code (0, 1 or 2);
                                                    A DONE task set RUNNING again starts at no rounds used; the numbers go on)
   overlap   <dir> --head H                       (the integrate of H is still running and its review starts beside it,
                                                   orchestrator 3.9.1. Until INTEGRATE is logged PASS with a report whose
@@ -235,6 +251,10 @@ Usage: tempo_state.py <command> <task-dir> [args]
   agent     <dir> start ID --label L --output PATH [--prompt FILE]
                                                  (refuses a label or output with an unfilled placeholder)
   agent     <dir> done ID
+  judge     <dir> CODE CHOICE --why TEXT       (record a judgement the engine asked for, in `judgements`. CODE is
+                                                  <name> or <name>:<subject>, the subject a head, round or PR (as in
+                                                  audit:abc1234 or card-news:r1); tempo_say.py JUDGES holds the names
+                                                  and their choices. Refused on an ended task, with nothing written)
   child     <dir> NAME --folder DIR            (register a child task: a repo of a workspace task, or a slice S-n)
   child     <dir> NAME --drop                  (mark a child dropped from the plan: CHILD-STOPPED (b), orchestrator
                                                 6.6.9. It stays listed as DROPPED; the parent's later steps skip it)
@@ -292,6 +312,7 @@ from tempo_db import shown  # noqa: E402,F401 - for the scripts that may not imp
 import tempo_os  # noqa: E402
 import tempo_procs  # noqa: E402
 import tempo_python  # noqa: E402
+import tempo_say  # noqa: E402
 import tempo_sensitive  # noqa: E402
 import tempo_ticket  # noqa: E402
 from tempo_fence import quoted, section  # noqa: E402,F401
@@ -307,8 +328,13 @@ def teardown(d, services_only):
         lines, bad = tempo_procs.teardown(d, services_only=services_only, quiet=True)
         for line in lines:
             print(line)
-        if bad:
-            print(f"TEARDOWN: {bad} process(es) could not be stopped; run /tempo:sweep", file=sys.stderr)
+        # a process line has two spaces after its label, so one labelled "profile" is not taken for a folder
+        folders = sum(1 for line in lines if re.match(r"FAILED: \S+ profile (?! )", line))
+        if bad - folders > 0:
+            print(f"TEARDOWN: {bad - folders} process(es) could not be stopped; run /tempo:sweep", file=sys.stderr)
+        if folders:
+            print(f"TEARDOWN: {folders} browser profile folder(s) could not be deleted; see each FAILED profile line "
+                  "and delete the folder by hand", file=sys.stderr)
     except Exception as e:
         print(f"TEARDOWN: error {e}; run /tempo:sweep", file=sys.stderr)
 
@@ -712,9 +738,11 @@ def render(s):
          for x in s.get("below") or []]
       + (["Draft PR: yes (watched as a draft; Jorge marks it ready)"] if s.get("draft") else [])
       + ([f"From: {s['from']}"] if s.get("from") else [])
+      + ([f"Brief: {s['brief']}"] if s.get("brief") else [])
       + ([f"Pull request: {shown_pr(s)}"] if shown_pr(s) else [])
       + [pr_line(e) for e in s.get("prs", []) if e["url"] != shown_pr(s)]
       + [f"Follow-up {f['id']} [{f['status']}]{pr_after(f)}: {f['text']}" + (f" (dropped: {f['why']})" if f.get("why") else "") for f in s.get("followups", [])]
+      + (["Ticket sync off: --no-sync"] if s.get("no_sync") else [])
       + ([("Ticket sync: " + ", ".join(f"{k} at {v['at']}" for k, v in s["synced"].items()))] if s.get("synced") else [])
       + landing_lines(s))
     section(2, "Stage", [f"Current: {s['stage']}", f"Status: {s['status']}"]
@@ -744,7 +772,7 @@ def render(s):
 
 def sync_due(d, st, target, mode):
     """Whether moving to `target` asks the config if the ticket's start sync is due: a call of another process."""
-    return not (target not in START_STAGES or st.get("parent") or mode != "FULL" or st["stage"] in BUILT_STAGES
+    return not (target not in START_STAGES or st.get("parent") or st.get("no_sync") or mode != "FULL" or st["stage"] in BUILT_STAGES
                 or st["stage"] == "DONE" or "start" in (st.get("synced") or {})
                 or Path(d).resolve().parent.name != ".tempo")
 
@@ -1052,9 +1080,9 @@ def void_overlap(d, st):
     return f"VOID: the review and QA of {o['head']} count for nothing ({len(moved)} files moved to void/); run them again on the new head"
 
 
-# The rules a task started with, kept by `init`. 2: sensitive code owes a security review. No key: an older task, which
-# finishes with the checks it started with.
-FLOW_RULES = 2
+# The rules a task started with, kept by `init`. 2: sensitive code owes a security review. 3: a move to SHIP needs a
+# passing QA. No key: an older task, which finishes with the checks it started with.
+FLOW_RULES = 3
 GATE_FILES = {"GATE-SPEC": "spec.md", "GATE-PLAN": "plan.md"}
 
 
@@ -1191,6 +1219,18 @@ def owed_full(d, st, sensitive=False):
     if (st.get("critical") or sensitive) and depth != "SLICE" and "security" not in owed:  # review-rules 2.2
         owed.insert(1, "security")
     return depth, owed
+
+
+def owed_narrow(d, st, prev, sensitive):
+    """The lenses a NARROW round owes (review-rules 2.1.1): CORRECTNESS, SECURITY when its fix diff is `sensitive`, and
+    each lens with a confirmed finding in review round `prev` (None for a CI or QA round, which has none before it)."""
+    want = ["correctness", *(["security"] if sensitive else [])]
+    before = Path(d) / f"findings-r{prev}.md"
+    if prev is not None and before.is_file():
+        text = section(before.read_text(encoding="utf-8", errors="replace"), 2)
+        for lens in re.findall(r"^###\s+F-\d+:.*?Lens:\s*([A-Za-z, -]+)", text, re.M):
+            want += [x for x in re.findall(r"[a-z-]+", lens.lower()) if x in LENSES and x not in want]
+    return want
 
 
 def sensitive_in(repo, base, head):
@@ -1626,12 +1666,10 @@ def review_audit(d, st, head, repo, order_check, accepts_from=()):
             missing.append(f"{m.group(1)} findings (review files but no findings file)")
     for i in range(start, len(rounds)):
         _, tag, kind, f, text = rounds[i]
-        want = owed_full(d, st, bool(asks.get(i)))[1] if kind == "FULL" else ["correctness", *(["security"] if asks.get(i) else [])]
-        if kind == "NARROW" and tag.startswith("r"):  # review-rules 2.1.1: plus each lens with a confirmed finding last round
-            prev = d / f"findings-r{int(tag[1:]) - 1}.md"
-            if prev.is_file():
-                for lens in re.findall(r"^###\s+F-\d+:.*?Lens:\s*([A-Za-z, -]+)", section(prev.read_text(encoding="utf-8", errors="replace"), 2), re.M):
-                    want += [x for x in re.findall(r"[a-z-]+", lens.lower()) if x in LENSES and x not in want]
+        if kind == "FULL":
+            want = owed_full(d, st, bool(asks.get(i)))[1]
+        else:
+            want = owed_narrow(d, st, int(tag[1:]) - 1 if tag.startswith("r") else None, asks.get(i))
         listed = re.search(r"^\s*-\s*Lenses:\s*(.*)$", section(text, 1), re.M)
         for lens in re.findall(r"[A-Za-z]+", listed.group(1)) if listed else []:
             if lens.lower() in LENSES and lens.lower() not in want:
@@ -1782,6 +1820,30 @@ def qa_review_miss(d, st):
                       "Run a FULL review round with every owed lens first (orchestrator 3.10), or raise AUDIT: "
                       f"Jorge can accept this head with `decide {Path(d).as_posix()} --accept-audit 6 --hash {head} "
                       "--gate '<his answer>'`"])
+
+
+def ship_qa_miss(d, st):
+    """The refusal when a task would enter SHIP with no passing QA on its task branch, else None: what check 3 of the
+    audit accepts (tempo_audit.check_qa). A task from before flow_rules 3 finishes with the checks it started with."""
+    if (int(st.get("flow_rules") or 1) < 3 or st.get("flow") in REPORT_FLOWS or st.get("flow") == "WORKSPACE"
+            or st.get("mode") == "PLAN-ONLY"):
+        return None
+    branch = st.get("task_branch")
+    if branch in (None, "", "NIL"):
+        return ("tempo_state: SHIP needs a passing QA, and the state names no task branch: record it with "
+                f"`set {Path(d).as_posix()} --task-branch <branch>` first")
+    repo, head = task_head(d, branch)
+    if not head:
+        return (f"tempo_state: SHIP needs a passing QA, and {repo.as_posix()} has no branch {branch}: run this in "
+                "the task's repo, or correct the branch with `set --task-branch`")
+    import tempo_audit  # only here: it imports this module
+    why = tempo_audit.qa_miss(d, repo, head)
+    if not why:
+        return None
+    tree = (git(repo, "rev-parse", f"{head}^{{tree}}") or "").strip() or "<tree>"  # check 3 is accepted at the tree
+    return (f"tempo_state: {branch} at {head[:12]} has no passing QA, so it does not move to SHIP: {why}\n"
+            "Run QA (`references/qa.md` 3.11), or, when Jorge accepts this head as it is: "
+            f"`decide {Path(d).as_posix()} --accept-audit 3 --hash {tree} --gate '<his answer>'`")
 
 
 def audit_line(a):
@@ -2971,6 +3033,17 @@ def read_stored(dir):
         return _load(db, row)
 
 
+def claimed(dir):
+    """Whether `dir` is claimed and holds no state yet. It reads as `read_stored` does and records nothing."""
+    _require_import()
+    holder, folder, p = _place(dir)
+    if not _there(p):
+        return False
+    with _backend().read() as db:
+        row = _row_at(db, holder, folder)
+        return bool(row) and row["status"] == CLAIMED and _holds(row, _read_marker(p))
+
+
 def read_by_marker(dir):
     """For a hook: the state of the task that the Marker of `dir` names, at a place the store has not recorded, as after
     a move. None with no Marker, for a task the store does not hold or that has no state, and for a copy of a task's
@@ -3091,6 +3164,44 @@ def events(dir):
     with _backend().read() as db:
         return [_loads(r["value"])
                 for r in db.all("SELECT value FROM events WHERE task_uid = ? ORDER BY position", (row["uid"],))]
+
+
+def stored_events(dir):
+    """`events` of the task `read_stored` finds: no `git`, and nothing is recorded. [] for no task there."""
+    _require_import()
+    holder, folder, p = _place(dir)
+    if not _there(p):
+        return []
+    with _backend().read() as db:
+        row = _row_at(db, holder, folder)
+        if not row or row["status"] == CLAIMED or not _holds(row, _read_marker(p)):
+            return []
+        return [_loads(r["value"])
+                for r in db.all("SELECT value FROM events WHERE task_uid = ? ORDER BY position", (row["uid"],))]
+
+
+def is_machine_store(folder):
+    """Whether the store in `folder` is this machine's: at the default place or at the one the machine file names,
+    whatever TEMPO_CACHE says. It looks at names alone and opens no store."""
+    named = tempo_db._read_machine_file().get("state_db")
+    mine = [tempo_db._default_location()]
+    if isinstance(named, dict) and named.get("location"):
+        mine.append(Path(named["location"]).expanduser())
+    return any(tempo_db._same(Path(folder) / "tempo.db", own) or tempo_db._same(folder, own.parent) for own in mine)
+
+
+def stored_tasks():
+    """[(folder, events)] of every task in the store that has events, one whose folder is gone too. It reads through a
+    read-only connection, so no schema is brought up to date and no row is written."""
+    store = _backend()
+    store._refuse_affected()
+    with tempo_db._judged(store._path), store._open_file() as con:
+        tasks = con.execute("SELECT t.uid, c.path, t.folder FROM tasks t JOIN checkouts c ON c.uid = t.checkout_uid "
+                            "ORDER BY t.uid").fetchall()
+        found = {}
+        for uid, value in con.execute("SELECT task_uid, value FROM events ORDER BY task_uid, position"):
+            found.setdefault(uid, []).append(_loads(value))
+    return [(Path(path) / folder, found[uid]) for uid, path, folder in tasks if uid in found]
 
 
 def add_event(dir, /, **fields):
@@ -4990,7 +5101,8 @@ def _prepare(a, d, st):
     if target in ("QA", "SHIP"):  # as the state will be: a `set` can change what is owed in the same write
         new = {k: v for k in ("lane", "mode", "task_branch", "base_commit") if (v := getattr(a, k, None)) is not None}
         new.update({k: getattr(a, k) == "on" for k in ("critical", "pattern", "fast") if getattr(a, k, None)})
-        slow["review"] = lane_miss(d, {**st, **new}, target) or (qa_review_miss(d, {**st, **new}) if target == "QA" else None)
+        refusal = qa_review_miss if target == "QA" else ship_qa_miss
+        slow["review"] = lane_miss(d, {**st, **new}, target) or refusal(d, {**st, **new})
     if a.cmd == "set" and a.critical:
         slow["left_triage"] = any(not str(x.get("state", "TRIAGE/")).startswith("TRIAGE/") for x in events(d))
     if a.cmd == "pr" and a.action == "refresh":
@@ -5126,6 +5238,9 @@ def _edit(a, d, st, slow, out):
             st.setdefault("gates", []).append({"at": now(), "stage": st["stage"], "gate": f"critical {a.critical}", "answer": a.gate})
         if st["status"] in ENDED and a.stage and a.stage != "DONE" and a.status is None:  # a set on an ended task tears it down
             sys.exit(f"tempo_state: the task is {st['status']}; reopen it with --status RUNNING --stage {a.stage}")
+        if a.flow and (past or st.get("flow") not in ("FEATURE", "BUG")):
+            sys.exit(f"tempo_state: --flow is taken only at TRIAGE, of a FEATURE or a BUG task: this one is "
+                     f"{st.get('flow')} at {st['stage']}")
         miss = a.stage and _sync_miss(d, st, a.stage, a.mode or st.get("mode", "FULL"), slow)
         if miss:
             sys.exit(miss)
@@ -5158,7 +5273,7 @@ def _edit(a, d, st, slow, out):
                 st["counters"]["ci_base"] = st["counters"]["ci"]
             for e in st["prs"]:
                 e.pop("quiet", None)  # what the last watch saw is of the old change
-        for k in ("lane", "stage", "status", "next", "mode", "title", "pr"):
+        for k in ("flow", "lane", "stage", "status", "next", "mode", "title", "pr"):
             v = getattr(a, k)
             if v is not None:
                 st[k] = v
@@ -5196,6 +5311,7 @@ def _edit(a, d, st, slow, out):
         if a.fast: st["fast"] = a.fast == "on"
         if a.lane in ("M", "L"): st.pop("fast", None)  # only an S lane is fast, whoever raised it
         if a.explain: st["explain"] = a.explain == "on"
+        if a.no_sync: st["no_sync"] = True
         if a.draft: st["draft"] = a.draft == "on"
         if a.linked: st["linked"] = a.linked == "on"
         if a.from_task: st["from"] = a.from_task
@@ -5322,11 +5438,13 @@ def _edit(a, d, st, slow, out):
             if o:
                 o["took"] = "held"
             print(f"HELD: review round {c['review']} was counted already; review it")
+            out.extra.update(count=c["review"], refused=0)
             out.pause_line = True
             return 0
         if a.counter == "review" and not a.hold and c.get("review_open") == c["review"] and not _round_started(d, c["review"]):
             # the session died after the bump and before the reviewers started: resume runs 3.10.1 again
             print(f"REUSED: review round {c['review']} was counted and never started; review it")
+            out.extra.update(count=c["review"], refused=0)
             out.pause_line = True
             return 0
         if a.counter == "review":
@@ -5342,9 +5460,11 @@ def _edit(a, d, st, slow, out):
         if code:
             if a.counter == "ci" or (a.counter == "review" and code == 2 and not a.hold):
                 c[a.counter] -= 1  # no round ran: `ci-limit` or `review-limit <count + 1>` then gives exactly one more
+            out.extra.update(count=c[a.counter], refused=code)
             print(line)
             out.pause_line = True
             return code
+        out.extra.update(count=c[a.counter], refused=0)
         if a.next:
             st["next"] = a.next.replace("{n}", str(c[a.counter]))
     elif a.cmd == "overlap":
@@ -5513,6 +5633,20 @@ def _edit(a, d, st, slow, out):
                 st["agents"].pop(aid, None)
                 out.agents.append({"id": aid})
         remember_agents(st, [w.rpartition("=")[2] for w in a.id])
+    elif a.cmd == "judge":
+        name, colon, subject = a.code.partition(":")
+        choices = tempo_say.JUDGES.get(name)
+        allowed = (f"the choices of {name}: {', '.join(choices)}" if choices else
+                   "the codes and their choices: "
+                   + "; ".join(f"{k}: {', '.join(v)}" for k, v in tempo_say.JUDGES.items()))
+        refused = (f"no judgement '{name}'" if not choices else
+                   f"'{a.code}' is not <name> or <name>:<subject>" if colon and not re.fullmatch(r"[\w@.-]+", subject) else
+                   f"'{a.choice}' is no choice of it" if a.choice not in choices else
+                   "judge needs --why with the reason" if not (a.why or "").strip() else
+                   f"the task is {st['status']}" if st["status"] in ENDED or st["stage"] == "DONE" else None)
+        if refused:
+            sys.exit(f"tempo_state: {refused}; {allowed}")
+        st.setdefault("judgements", {})[a.code] = {"choice": a.choice, "why": a.why, "at": now()}
     elif a.cmd == "child":
         if a.drop:
             # a blocks-start dependent of a stopped child may never have been registered: list it as dropped
@@ -5733,14 +5867,17 @@ def _run(argv, importing):
     i.add_argument("--fast", action="store_true", help="the fast lane (orchestrator 1.0.10)")
     i.add_argument("--keep-lane", action="store_true", help="with --fast: Jorge set lane S himself, so no limit raises it")
     i.add_argument("--from", dest="from_task", help="the investigation task this one builds on (orchestrator 1.0.8)")
+    i.add_argument("--brief", help="the brief.md, or its folder, this task was started from")
     i.add_argument("--mode", default="FULL", choices=["FULL", "PLAN-ONLY"])
     i.add_argument("--task-branch"); i.add_argument("--parent")
     i.add_argument("--review-limit", type=int, default=3); i.add_argument("--qa-limit", type=int, default=3)
     i.add_argument("--review-extensions", type=int, default=1); i.add_argument("--autopilot", action="store_true")
     i.add_argument("--explain", action="store_true", help="--explain: stop once before the build (orchestrator 1.0.4, 3.6.1)")
+    i.add_argument("--no-sync", action="store_true", help="write nothing to the task's ticket (orchestrator 1.0.12)")
     i.add_argument("--ci-limit", type=int, default=0, help="limits.ci_rounds: CI-WAIT fix rounds (0: the PR is not watched)")
     s_ = sp.add_parser("set"); s_.add_argument("dir")
     s_.add_argument("--lane", choices=["S", "M", "L", "TBD"]); s_.add_argument("--stage", choices=STAGES)
+    s_.add_argument("--flow", choices=["FEATURE", "BUG"], help="only at TRIAGE, when the Task Card's Type differs")
     s_.add_argument("--status", choices=STATUSES); s_.add_argument("--next"); s_.add_argument("--mode", choices=["FULL", "PLAN-ONLY"])
     s_.add_argument("--title"); s_.add_argument("--task-branch"); s_.add_argument("--base-commit"); s_.add_argument("--pr")
     s_.add_argument("--base-branch"); s_.add_argument("--pr-base"); s_.add_argument("--below", action="append", help="the SET: line of tempo_base.py below, as it is")
@@ -5755,6 +5892,7 @@ def _run(argv, importing):
     s_.add_argument("--gate", help="Jorge's answer to the gate that turned critical on or off after TRIAGE")
     s_.add_argument("--draft", choices=["on", "off"], help="the PR opens or stays a draft (orchestrator 1.0.6)")
     s_.add_argument("--linked", choices=["on", "off"], help="whether the PR and those below it are one GitHub stack; tempo_base.py link sets it")
+    s_.add_argument("--no-sync", choices=["on"], help="write nothing more to the task's ticket (orchestrator 1.0.12)")
     s_.add_argument("--from", dest="from_task", help="the investigation task this one builds on (orchestrator 1.0.8)")
     wa = sp.add_parser("watch"); wa.add_argument("dir"); wa.add_argument("--file", required=True, action="append", help="an agent's live output file; repeat it, each with its --agent, to watch several")
     wa.add_argument("--idle", type=float, default=900); wa.add_argument("--poll", type=float, default=30)
@@ -5793,6 +5931,7 @@ def _run(argv, importing):
     nt.add_argument("--channel", required=True); nt.add_argument("--result", required=True)
     ag = sp.add_parser("agent"); ag.add_argument("dir"); ag.add_argument("action", choices=["start", "done"]); ag.add_argument("id", nargs="+", help="agent ids; for start also <label>=<id>, for a prompt tempo_prompt.py wrote")
     ag.add_argument("--label"); ag.add_argument("--output"); ag.add_argument("--prompt")
+    jg = sp.add_parser("judge"); jg.add_argument("dir"); jg.add_argument("code"); jg.add_argument("choice"); jg.add_argument("--why")
     ch = sp.add_parser("child"); ch.add_argument("dir"); ch.add_argument("repo"); ch.add_argument("--folder")
     ch.add_argument("--drop", action="store_true", help="mark the child dropped from the plan")
     tr = sp.add_parser("tracker"); tr.add_argument("dir")
@@ -5893,8 +6032,17 @@ def _run(argv, importing):
                        a.parent, a.review_limit, a.qa_limit, a.review_extensions, a.autopilot, a.ci_limit)
         st["next"] = f"Run {st['stage']}"
         st["flow_rules"] = FLOW_RULES
-        if a.flow in REPORT_FLOWS and (a.parent or a.mode != "FULL" or a.explain or a.draft or a.pr_base or a.from_task):
-            sys.exit(f"tempo_state: flow {a.flow} reports only: no --parent, --mode PLAN-ONLY, --explain, --draft, --pr-base or --from")
+        if a.flow in REPORT_FLOWS and (a.parent or a.mode != "FULL" or a.explain or a.draft or a.pr_base or a.from_task or a.brief):
+            sys.exit(f"tempo_state: flow {a.flow} reports only: no --parent, --mode PLAN-ONLY, --explain, --draft, --pr-base, --from or --brief")
+        if a.flow in REPORT_FLOWS and a.no_sync:
+            sys.exit(f"tempo_state: flow {a.flow} reports only: no --no-sync")
+        if a.brief:
+            brief = Path(a.brief).resolve()
+            if brief.is_dir():
+                brief = brief / "brief.md"
+            if not brief.is_file():
+                sys.exit(f"tempo_state: --brief {a.brief}: no such file: {brief}")
+            st["brief"] = a.brief = str(brief)
         if a.draft and (a.parent or a.flow == "WORKSPACE"):
             sys.exit(WORKSPACE_DRAFT)
         if a.keep_lane and not a.fast:
@@ -5904,6 +6052,7 @@ def _run(argv, importing):
         if a.fast: st["fast"] = True
         if a.keep_lane: st["keep_lane"] = True
         if a.explain: st["explain"] = True
+        if a.no_sync: st["no_sync"] = True
         if a.pr_base: st["pr_base"] = a.pr_base
         if below_entries(a.below or ()): st["below"] = below_entries(a.below)
         if a.draft: st["draft"] = True

@@ -21,6 +21,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 CONFIG = Path(__file__).resolve().parents[1] / "skills" / "config"
 STATE_DIR = CONFIG.parent / "orchestrator" / "scripts"
@@ -242,6 +243,48 @@ class StoreThroughState(unittest.TestCase):
                  for name in ([a.name for a in node.names] if isinstance(node, ast.Import) else [node.module])}
         self.assertEqual(named & {"tempo_state", "tempo_db", "sqlite3"}, set())
 
+    @unittest.skipIf(os.name == "nt", "the gh stub is a script with a shebang")
+    def test_no_sync_task_writes_nothing_to_its_ticket(self):
+        self.write(OLD.split("task:")[0] + NO_SYNC_TRACKER)
+        (self.tmp / "bin").mkdir()
+        log = self.tmp / "gh.log"
+        (self.tmp / "bin" / "gh").write_text(
+            f"#!{sys.executable}\nimport sys\nopen({str(log)!r}, 'a').write(' '.join(sys.argv[1:]) + '\\n')\n")
+        (self.tmp / "bin" / "gh").chmod(0o755)
+        self.env["PATH"] = f"{self.tmp / 'bin'}{os.pathsep}{self.env['PATH']}"
+        body = self.tmp / "body.md"
+        body.write_text("QA passed\n")
+
+        def task(name, *extra):
+            d = self.repo / ".tempo" / name
+            r = subprocess.run([sys.executable, str(STATE_DIR / "tempo_state.py"), "init", str(d), "--task", name,
+                                "--flow", "FEATURE", "--title", "#417 x", "--base-branch", "main", "--base-commit",
+                                "abc", *extra], capture_output=True, text=True, env=self.env)
+            self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+            return d
+
+        off = task("T-001", "--no-sync")
+        for event in ("start", "pr", "merged"):
+            with self.subTest(event):
+                out = Config.cfg(self, "sync", event, "--text", "#417", "--task", off)
+                self.assertEqual(out.splitlines()[0], "SYNC: OFF (--no-sync)")
+        self.assertEqual(Config.cfg(self, "ticket-comment", "417", "--task", off, "--body-file", body),
+                         "TICKET-COMMENT: OFF (--no-sync)\n")
+        self.assertFalse(log.exists())
+
+        if _TC is not None:  # a state that cannot be read writes nothing and records nothing
+            broken = subprocess.CompletedProcess([], 5, "", "REFUSED: the TEMPO database is busy\n")
+            with mock.patch.object(_TC, "state_command", return_value=broken) as read:
+                for args in (("sync", "start", "--text", "#417"), ("ticket-comment", "417", "--body-file", body)):
+                    out = Config.cfg(self, *args, "--task", off)
+                    self.assertRegex(out, r"^WARN: .*busy\n$")
+            self.assertEqual({c.args[0] for c in read.call_args_list}, {"show"})
+            self.assertFalse(log.exists())
+
+        out = Config.cfg(self, "sync", "start", "--text", "#417", "--task", task("T-002"))  # the unflagged control
+        self.assertIn("ASSIGNED: 417 to you\n", out)
+        self.assertIn("issue edit 417 --add-assignee @me", log.read_text())
+
     def test_the_sync_of_a_task_whose_state_is_not_imported_hands_on_exit_4(self):
         d = self.repo / ".tempo" / "T-009"
         d.mkdir()
@@ -259,7 +302,9 @@ class Config(unittest.TestCase):
         self.repo = self.tmp / "repo"
         self.env = {**os.environ, "TEMPO_CACHE": str(self.tmp / "cache"), "TMPDIR": str(self.tmp),
                     "TEMPO_LOCK_DIR": str(self.tmp / "locks"), "CLAUDE_CONFIG_DIR": str(self.tmp / "claude"),
-                    "TEMPO_NOTIFY_FILE": str(self.tmp / "no-notify.yaml")}  # HOME stays: uv keeps its packages there
+                    "TEMPO_NOTIFY_FILE": str(self.tmp / "no-notify.yaml"),  # HOME stays: uv keeps its packages there
+                    "XDG_CONFIG_HOME": str(self.tmp / "xdg")}  # empty: no test reads the real user config file
+        self.user = self.tmp / "xdg" / "tempo" / "config.yaml"
         for f in ("app/pubspec.yaml", "app/lib/foo.dart", "app/test/foo_test.dart", ".tempo/config.yaml"):
             (self.repo / f).parent.mkdir(parents=True, exist_ok=True)
             (self.repo / f).write_text("")
@@ -272,7 +317,7 @@ class Config(unittest.TestCase):
     def write(self, text):
         (self.repo / ".tempo" / "config.yaml").write_text(text)
 
-    def cfg(self, *args, code=0):
+    def run_cfg(self, *args, code=0):
         argv = ["--repo", str(self.repo), *map(str, args)]
         if _TC is not None:
             r = _inproc.run_main(_TC.main, argv, env=self.env)
@@ -280,7 +325,178 @@ class Config(unittest.TestCase):
             r = subprocess.run([*RUN, str(CONFIG / "scripts" / "tempo_config.py"), *argv],
                                capture_output=True, text=True, env=self.env)
         self.assertEqual(r.returncode, code, r.stdout + r.stderr)
-        return r.stdout
+        return r
+
+    def cfg(self, *args, code=0):
+        return Config.run_cfg(self, *args, code=code).stdout  # other classes borrow cfg
+
+    def user_file(self, text, path=None):
+        path = path or self.user
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(text)
+        return path
+
+    def resolved(self):
+        return json.loads(self.cfg("resolve"))
+
+    def kinds(self, prefix):
+        return {r["key"]: r["file"] for r in json.loads(self.cfg("keys", prefix, "--format", "json"))}
+
+    def test_the_user_file_sets_a_key_over_the_default(self):
+        self.write("version: 1\n")
+        self.assertEqual(self.resolved()["config"]["limits"]["max_parallel_builders"], 3)
+        for version in ("", "version: 1\n"):
+            with self.subTest(version=version):
+                self.user_file(version + "limits: {max_parallel_builders: 7}\n")
+                self.assertEqual(self.resolved()["config"]["limits"]["max_parallel_builders"], 7)
+        shutil.rmtree(self.repo / ".git")  # read with no git repo too
+        self.assertEqual(self.resolved()["config"]["limits"]["max_parallel_builders"], 7)
+
+    def test_every_project_layer_overrides_the_user_file_key_by_key(self):
+        layers = ("DEFAULTS", "TOOLCHAIN", "ENTRY", "REPO", "PACKAGE", "LOCAL")
+        self.user_file("env: {%s}\nnotify: {tick_minutes: 11, stale_after_days: 11}\n"
+                       % ", ".join(f"{k}: user" for k in (*layers, "KEPT")))
+        (self.tmp / ".tempo").mkdir()
+        (self.tmp / ".tempo" / "workspace.yaml").write_text(
+            "version: 1\nworkspace: {name: w}\ndefaults:\n  env: {DEFAULTS: defaults, TOOLCHAIN: defaults}\n"
+            "toolchains:\n  tc:\n    env: {TOOLCHAIN: toolchain, ENTRY: toolchain}\n"
+            "repos:\n  repo:\n    path: repo\n    toolchain: tc\n    env: {ENTRY: entry, REPO: entry}\n")
+        self.write("version: 1\nenv: {REPO: repo, PACKAGE: repo}\n")
+        (self.repo / "app" / ".tempo").mkdir()
+        (self.repo / "app" / ".tempo" / "config.yaml").write_text("version: 1\nenv: {PACKAGE: package, LOCAL: package}\n")
+        (self.repo / ".tempo" / "config.local.yaml").write_text("env: {LOCAL: local}\n")
+        notify = self.tmp / "notify.yaml"
+        notify.write_text("tick_minutes: 12\n")
+        notify.chmod(0o600)
+        self.env["TEMPO_NOTIFY_FILE"] = str(notify)
+        config = json.loads(self.cfg("resolve", "--repo", self.repo / "app"))["config"]
+        self.assertEqual(config["env"], {**{k: k.lower() for k in layers}, "KEPT": "user"})
+        self.assertEqual((config["notify"]["tick_minutes"], config["notify"]["stale_after_days"]), (12, 11))
+        rows = json.loads(self.cfg("keys", "env", "notify", "--repo", self.repo / "app", "--format", "json"))
+        files = {r["key"]: r["file"] for r in rows}
+        self.assertEqual((files["notify.tick_minutes"], files["notify.stale_after_days"]), ("local", "user"))
+        # the toolchain still counts as set by the workspace, above the user file
+        (self.tmp / ".tempo" / "workspace.yaml").write_text(
+            "version: 1\nworkspace: {name: w}\ntoolchains:\n  tc:\n    commands: {test_one: 'tc {tests}'}\n"
+            "repos:\n  repo: {path: repo, toolchain: tc}\n")
+        self.user_file("commands: {test_one: 'user {tests}'}\n")
+        self.write("version: 1\n")
+        (self.repo / "app" / ".tempo" / "config.yaml").unlink()
+        self.assertEqual(self.resolved()["config"]["commands"]["test_one"], "tc {tests}")
+        self.assertEqual(self.kinds("commands.test_one"), {"commands.test_one": "workspace"})
+
+    def test_the_user_file_follows_xdg_config_home_else_the_home_folder(self):
+        home = self.tmp / "home"
+        for name, args in (("UV_CACHE_DIR", ["cache", "dir"]), ("UV_PYTHON_INSTALL_DIR", ["python", "dir"])):
+            if RUN[0] == "uv" and not self.env.get(name):
+                self.env[name] = subprocess.run(["uv", *args], capture_output=True, text=True).stdout.strip()
+        self.env["HOME"], self.env["USERPROFILE"] = str(home), str(home)
+        self.write("version: 1\n")
+        at_home = self.user_file("limits: {qa_rounds: 5}\n", home / ".config" / "tempo" / "config.yaml")
+        at_xdg = self.user_file("limits: {qa_rounds: 6}\n")
+        for xdg, path, rounds in ((None, at_home, 5), ("", at_home, 5), (str(self.tmp / "xdg"), at_xdg, 6)):
+            with self.subTest(xdg=xdg):
+                self.env.pop("XDG_CONFIG_HOME", None)
+                if xdg is not None:
+                    self.env["XDG_CONFIG_HOME"] = xdg
+                out = self.resolved()
+                self.assertEqual((out["config"]["limits"]["qa_rounds"], out["sources"]["files"][1]), (rounds, str(path)))
+
+    def test_the_user_file_gets_the_schema_check(self):
+        self.write("version: 1\n")
+        for text, said in (("limits: {no_such_key: 1}\n", "no_such_key"), ("limits: [\n", "not valid YAML"),
+                           ("git: {branch: fixed}\n", "git.branch")):
+            with self.subTest(said):
+                self.user_file(text)
+                for args in (("check",), ("check", self.user), ("resolve",)):
+                    r = self.run_cfg(*args, code=1)
+                    self.assertIn(str(self.user), r.stdout + r.stderr)
+                    self.assertIn(said, r.stdout + r.stderr)
+        self.user_file("limits: {qa_rounds: 5}\n")
+        self.assertEqual(self.cfg("check", self.user), "PASS: 1 file(s)\n")
+        self.assertIn("PASS: ", self.cfg("check"))
+
+    def test_the_user_file_refuses_a_literal_secret(self):
+        self.write("version: 1\n")
+        for ch, key in (("pushover", "user_key"), ("pushover", "app_token"), ("slack", "webhook_url"), ("slack", "bot_token")):
+            with self.subTest(key=key):
+                self.user_file(f"notify: {{{ch}: {{{key}: dummy-literal-value}}}}\n")
+                for args in (("check",), ("check", self.user), ("resolve",)):
+                    r = self.run_cfg(*args, code=1)
+                    out = r.stdout + r.stderr
+                    self.assertIn(f"{self.user}: notify.{ch}.{key}: a secret in a committed file", out)
+                    self.assertNotIn("dummy-literal-value", out)
+        self.user_file("notify: {pushover: {user_key: '${env:DUMMY_KEY}'}}\n")
+        self.env["DUMMY_KEY"] = "x"
+        for args in (("check",), ("check", self.user), ("resolve",)):
+            self.run_cfg(*args)
+        self.user.unlink()
+        notify = self.tmp / "notify.yaml"
+        notify.write_text("pushover: {user_key: literal}\n")
+        notify.chmod(0o600)
+        self.env["TEMPO_NOTIFY_FILE"] = str(notify)
+        (self.repo / ".tempo" / "config.local.yaml").write_text("notify: {pushover: {app_token: literal}}\n")
+        self.assertIn("PASS: ", self.cfg("check"))
+
+    def test_a_docs_block_in_the_user_file_is_ignored_with_a_warning(self):
+        self.write("version: 1\n")
+        without = self.resolved()["config"]["docs"]
+        self.user_file("docs: {home: elsewhere}\n")
+        warn = f"{self.user}: docs: ignored here"
+        r = self.run_cfg("resolve")
+        self.assertEqual(json.loads(r.stdout)["config"]["docs"], without)
+        self.assertIn("WARN: " + warn, r.stderr)
+        for args in (("check",), ("check", self.user)):
+            self.assertIn("WARN: " + warn, self.cfg(*args))
+
+    def test_the_user_file_picks_no_slack_destination(self):
+        """Slack is set per project (#217): a repo that names no destination sends nothing there."""
+        self.write("version: 1\n")
+        notify = self.tmp / "notify.yaml"
+        notify.write_text("slack_destinations: {mine: {webhook_url: 'https://example.invalid/x'}}\n")
+        notify.chmod(0o600)
+        self.env["TEMPO_NOTIFY_FILE"], self.env["DUMMY_HOOK"] = str(notify), "https://example.invalid/y"
+        for text in ("destination: mine", "webhook_url: '${env:DUMMY_HOOK}'"):
+            with self.subTest(text):
+                self.user_file(f"notify: {{tick_minutes: 11, slack: {{{text}}}}}\n")
+                warn = f"WARN: {self.user}: notify.slack.{text.split(':')[0]}: ignored here"
+                r = self.run_cfg("resolve")
+                self.assertIn(warn, r.stderr)
+                config = json.loads(r.stdout)["config"]["notify"]
+                self.assertEqual((config["slack"]["destination"], config["slack"]["webhook_url"], config["tick_minutes"]),
+                                 (None, None, 11))
+                for args in (("check",), ("check", self.user)):
+                    self.assertIn(warn, self.cfg(*args))
+        self.write("version: 1\nnotify: {slack: {destination: mine}}\n")  # the project's own choice still counts
+        self.assertEqual(self.resolved()["config"]["notify"]["slack"]["destination"], "mine")
+        self.user_file("notify: {slack: {enabled: false}}\n")
+        r = self.run_cfg("resolve")
+        self.assertIs(json.loads(r.stdout)["config"]["notify"]["slack"]["enabled"], False)
+        self.assertNotIn("WARN", r.stderr)
+
+    def test_resolve_check_and_keys_show_the_user_file(self):
+        self.write("version: 1\n")
+        self.user_file("limits: {qa_rounds: 5}\n")
+        defaults = str(CONFIG / "defaults.yaml")
+        self.assertEqual(self.resolved()["sources"]["files"][:2], [defaults, str(self.user)])
+        self.assertIn(f"PASS: {defaults}, {self.user}, ", self.cfg("check"))
+        r = self.run_cfg("keys", "limits.qa_rounds")
+        self.assertEqual(r.stdout.split("\t")[:3], ["limits.qa_rounds", "5", "user"])
+        self.assertIn(f"NOTE: user config: {self.user}\n", r.stderr)
+        r = self.run_cfg("keys", "limits.qa_rounds", "--format", "json")
+        self.assertEqual(json.loads(r.stdout)[0]["file"], "user")
+        self.assertIn(f"NOTE: user config: {self.user}\n", r.stderr)
+
+    def test_without_a_user_file_nothing_changes(self):
+        self.write("version: 1\n")
+        files = [str(CONFIG / "defaults.yaml"), str(self.repo / ".tempo" / "config.yaml")]
+        self.assertEqual(self.resolved()["sources"]["files"], files)
+        out = self.cfg("check")
+        self.assertTrue(out.endswith(f"\nPASS: {', '.join(files)}\n"), out)
+        self.assertNotIn(str(self.user), out)
+        r = self.run_cfg("keys")
+        self.assertNotIn("NOTE: user config:", r.stderr)
+        self.assertNotIn("user", {line.split("\t")[2] for line in r.stdout.splitlines()})
 
     def test_a_0_21_0_config_passes_check(self):
         self.assertEqual(self.cfg("check"),
@@ -590,7 +806,7 @@ class Config(unittest.TestCase):
     def test_the_machine_override_merges_last_and_its_absence_changes_nothing(self):
         before = self.cfg("resolve")
         local = self.repo / ".tempo" / "config.local.yaml"
-        local.write_text("limits:\n  max_parallel_builders: 1\ncommands:\n  test_one: cd {package} && flutter test -j 2 {tests}\n")
+        local.write_text("limits:\n  max_parallel_builders: 1\ncommands:\n  test_one: cd {package} && flutter test -j 2 {tests}\n  test: flutter test -j 2\n")
         out = self.cfg("check")
         self.assertTrue(out.rstrip().endswith(str(local)), out)
         self.assertNotIn("WARN", out)
@@ -611,7 +827,7 @@ class Config(unittest.TestCase):
         self.assertEqual(self.cfg("resolve"), before)
 
     def test_the_heavy_load_keys_are_checked_per_machine(self):
-        self.assertIn('"heavy_max_load": 1.5', self.cfg("resolve"))  # the defaults
+        self.assertIn('"heavy_max_load": 1.0', self.cfg("resolve"))  # the defaults
         local = self.repo / ".tempo" / "config.local.yaml"
         local.write_text("limits:\n  heavy_max_load: 2.5\n  heavy_min_free_mb: 2048\n  heavy_load_wait_minutes: 10\n")
         self.assertNotIn("WARN", self.cfg("check"))
@@ -1322,6 +1538,19 @@ class Config(unittest.TestCase):
         self.assertEqual(flags["task.ticket_pattern"], ("GUESS", "guess", "two branches"))
         self.assertEqual(flags["limits.max_parallel_builders"][0], "")
         self.assertIn("PASS", self.cfg("check"))
+
+    def test_check_warns_when_only_the_single_test_is_capped(self):
+        f = self.repo / ".tempo" / "config.local.yaml"
+        for commands, want in (
+                ({"test_one": "cargo test {tests} -- --test-threads 3", "test": "cargo test", "build": "cargo build"}, "shows in commands.test and commands.build:"),
+                ({"test_one": "flutter test -j 3 {tests}", "test": "flutter test", "build": "npm run build"}, "shows in commands.test:"),
+                ({"test_one": "flutter test -j 3 {tests}", "test": "flutter test -j 3"}, None),
+                ({"test_one": "npx jest --maxWorkers=50% {tests}", "test": "npx jest --runInBand"}, None),
+                ({"test_one": "npx jest {tests}", "test": "npx jest"}, None)):
+            f.write_text(json.dumps({"commands": commands}))
+            out = self.cfg("check")
+            self.assertIn("PASS", out)
+            self.assertEqual(want in out if want else "no limit shows" not in out, True, (commands, out))
 
     def test_machine_suggests_keys_the_local_file_accepts(self):
         out = self.cfg("machine")
@@ -2472,6 +2701,14 @@ class Tickets(unittest.TestCase):
         self.assertTrue(out.startswith("TICKETS: FAILED HTTP 404"), out)
         self.assertIn("Fix: gh auth status", out)
 
+
+NO_SYNC_TRACKER = """\
+task:
+  trackers:
+    - type: github
+      ticket_pattern: "#(\\\\d+)"
+      sync: {assign: true, pr: In Review, merged: Done, qa_comment: true}
+"""
 
 TRACKERS = """\
 task:

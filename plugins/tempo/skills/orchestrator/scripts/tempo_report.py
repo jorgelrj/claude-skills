@@ -14,8 +14,8 @@ Usage: tempo_report.py <command> [args]
   file     --title T --body-file F [--label L ...] [--target OWNER/NAME] [--snapshot TASK_DIR] [--dry-run]
            [--repo DIR] [--review]
            On a public target (gh repo view --json visibility; unknown counts as public) the body is
-           scrubbed first: an absolute path, an email, a ticket key (the project's ticket_pattern), the
-           remote's org or repo name. A hit prints `SCRUB: <kind>: <text>` lines and exits 1 with
+           scrubbed first: an absolute path, an email, a ticket key (every ticket_pattern of the config
+           files that apply to the repo), the remote's org or repo name. A hit prints `SCRUB: <kind>: <text>` lines and exits 1 with
            nothing filed. A clean body is filed at once: the user's asking for the report is the go-ahead.
            With --review it is not filed: it prints `REVIEW: show the user the title and body, then file
            again without --review` and exits 3. (--no-review is still accepted and does nothing.)
@@ -100,29 +100,141 @@ def repo_visibility(repo):
     return out if code == 0 and out in ("PUBLIC", "PRIVATE", "INTERNAL") else "UNKNOWN"
 
 
-def ticket_regexes(tempo):
-    """Every ticket_pattern in .tempo/config.yaml (task.ticket_pattern and each task.trackers entry),
-    else the default shape. Returns (patterns, configured)."""
-    pats = []
+def _is_file(path):
+    try:
+        return path.is_file()
+    except OSError:
+        return False
+
+
+def config_files(root=None, start=None):
+    """The config files that can hold a ticket_pattern besides <tempo>/config.yaml: the user config file, the
+    workspace file, every .tempo/config.yaml of the repo and this machine's config.local.yaml. Listed as
+    tempo_config.py finds them (user_dir, find_workspace, local_file), which needs PyYAML and so is not imported."""
+    xdg = os.environ.get("XDG_CONFIG_HOME")
+    files = [(Path(xdg).expanduser() if xdg else Path.home() / ".config") / "tempo" / "config.yaml"]
+    base = root or start
+    ws = None
+    if base:
+        base = Path(os.path.realpath(base))
+        ws = next((d for d in [base, *base.parents] if _is_file(d / ".tempo" / "workspace.yaml")), None)
+    if ws:
+        files.append(ws / ".tempo" / "workspace.yaml")
+    if root:
+        for folder, dirs, _ in os.walk(root):
+            if ".tempo" in dirs:
+                files.append(Path(folder) / ".tempo" / "config.yaml")
+            dirs[:] = [d for d in dirs if d != ".tempo" and d not in SKIP_DIRS]
+    home = Path(root) if root else ws
+    if home:
+        local = home / ".tempo" / "config.local.yaml"
+        if root and not _is_file(local):  # a linked worktree: the main checkout's
+            code, common, _ = run(["git", "-C", str(root), "rev-parse", "--path-format=absolute",
+                                   "--git-common-dir"])
+            if code == 0 and Path(common).name == ".git":
+                local = Path(common).parent / ".tempo" / "config.local.yaml"
+        files.append(local)
+    return files
+
+
+def _ticket_values(path):
+    """(value as written, value without a trailing YAML comment, plain) of each ticket_pattern of a file. Plain is
+    a `ticket_pattern: value` line; otherwise the key is quoted or sits in a one-line flow map. A file that cannot
+    be read has none."""
+    try:
+        text = Path(path).read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return []
+    values = []
+    for line in text.splitlines():
+        m = re.match(r"""\s*(?:-\s*)?(["']?)ticket_pattern\1(\s*):(\s*)(.+?)\s*$""", line)
+        if not m:
+            if not line.lstrip().startswith("#"):
+                flow = re.finditer(r"""[{,]\s*(["']?)ticket_pattern\1\s*:(\s*)("(?:[^"\\]|\\.)*"|'(?:[^']|'')*'|"""
+                                   r"""[^,{}]+)""", line)
+                for f in flow:
+                    gap, value = f.group(2), f.group(3)
+                    if value[:1] not in "\"'":  # a plain value ends at a comment too
+                        value = re.split(r"\s+#", gap + value, maxsplit=1)[0]
+                    values.append((value.strip(), value.strip(), False))
+            continue
+        quote, before, gap, raw = m.groups()
+        if not raw.strip() or gap and raw.startswith("#"):  # YAML null: nothing, or only a comment
+            token = ""
+        elif raw[:1] in "\"'":
+            quoted = re.match(r"""("(?:[^"\\]|\\.)*"|'(?:[^']|'')*')\s+#""", raw)
+            token = quoted.group(1) if quoted else raw
+        else:
+            token = re.split(r"\s+#", raw, maxsplit=1)[0]
+        values.append((raw, token, not quote and not before))
+    return values
+
+
+def _unquote(value, yaml=False):
+    """The value without its quotes. yaml also reads the '' escape of a single-quoted value."""
+    if value and value[0] in "\"'" and value[-1] == value[0]:
+        quote = value[0]
+        value = value[1:-1]
+        if quote == '"':
+            value = value.replace("\\\\", "\\")
+        elif yaml:
+            value = value.replace("''", "'")
+    return value
+
+
+def _is_null(token):
+    return token in ("~", "null", "Null", "NULL") or not _unquote(token)
+
+
+def _compile(value, yaml=False):
+    try:
+        return re.compile(_unquote(value, yaml))
+    except re.error:
+        return None
+
+
+def _sets_pattern(raw, token):
+    """True when a plain value of <tempo>/config.yaml takes the place of the default shape: as written it compiles,
+    and it has no '' escape, which is read literally there."""
+    escaped = token[:1] == "'" and "''" in token[1:-1]
+    return not _is_null(token) and not escaped and _compile(raw) is not None
+
+
+def ticket_regexes(tempo, root=None, start=None):
+    """Every ticket_pattern (task.ticket_pattern and each task.trackers entry) of <tempo>/config.yaml and of the
+    other config files that apply (config_files). The default shape stays unless <tempo>/config.yaml sets a
+    pattern on a plain line; when <tempo> is a folder below the repo's top, the top's config.yaml has to set one too.
+    Returns (pattern, configured, empty) triples: a configured pattern is held to the strict exceptions, and empty
+    says that its empty matches are hits too, which they are only for a plain value of <tempo>/config.yaml."""
+    found, seen = [], set()
+    configured = False
     if tempo:
-        try:
-            for line in (Path(tempo) / "config.yaml").read_text(encoding="utf-8").splitlines():
-                m = re.match(r"\s*(?:-\s*)?ticket_pattern:\s*(.+?)\s*$", line)
-                if not m:
-                    continue
-                raw = m.group(1)
-                if raw[:1] in "\"'" and raw[-1:] == raw[:1]:
-                    dq = raw[0] == '"'
-                    raw = raw[1:-1]
-                    if dq:
-                        raw = raw.replace("\\\\", "\\")
-                try:
-                    pats.append(re.compile(raw))
-                except re.error:
-                    pass
-        except OSError:
-            pass
-    return (pats, True) if pats else ([re.compile(DEFAULT_TICKET)], False)
+        own = Path(tempo) / "config.yaml"
+        seen.add(os.path.realpath(own))
+        for raw, token, plain in _ticket_values(own):
+            written = _compile(raw) if plain else None
+            if written:
+                found.append((written, True, True))
+            if plain:
+                configured = configured or _sets_pattern(raw, token)
+            rx = None if _is_null(token) else _compile(token, yaml=True)
+            if rx and not (written and rx.pattern == written.pattern):
+                found.append((rx, True, False))
+        if configured and root and Path(os.path.realpath(root)) in Path(os.path.realpath(tempo)).parent.parents:
+            top = _ticket_values(Path(root) / ".tempo" / "config.yaml")
+            configured = any(plain and _sets_pattern(r, t) for r, t, plain in top)
+    for path in config_files(root, start):
+        real = os.path.realpath(path)
+        if real in seen:
+            continue
+        seen.add(real)
+        for _, token, _ in _ticket_values(path):
+            rx = None if _is_null(token) else _compile(token, yaml=True)
+            if rx:
+                found.append((rx, True, False))
+    if not configured:
+        found.append((re.compile(DEFAULT_TICKET), False, False))
+    return found
 
 
 def remote_names(root):
@@ -148,18 +260,17 @@ def remote_names(root):
     return names
 
 
-def scrub_check(body, root=None, tempo=None, target=None):
+def scrub_check(body, root=None, tempo=None, target=None, *, start=None):
     """Hits as (kind, text). Empty means clean enough to publish."""
     hits = []
     for m in ABS_PATH.finditer(body):
         hits.append(("absolute path", m.group(0)))
     for m in EMAIL.finditer(body):
         hits.append(("email", m.group(0)))
-    rxs, configured = ticket_regexes(tempo)
-    for rx in rxs:
+    for rx, configured, empty in ticket_regexes(tempo, root, root or start):
         for m in rx.finditer(body):
             t = m.group(0)
-            if LOCAL_ID.match(t):
+            if LOCAL_ID.match(t) or not (t or empty):
                 continue
             if configured:  # the project's own keys, #N issue numbers included: only TEMPO's own tags pass
                 if re.split(r"[-_]", t)[0].upper() in TEMPO_TAGS:
@@ -452,7 +563,7 @@ def cmd_file(a):
         tempo = find_tempo_root(cwd)
 
         def scrub(text):
-            hits = scrub_check(text + "\n" + a.title, root, tempo, repo)
+            hits = scrub_check(text + "\n" + a.title, root, tempo, repo, start=cwd)
             if hits:
                 print(f"SCRUB: {repo} is public ({vis}); rewrite these with placeholders, then file again:")
                 for kind, t in hits:

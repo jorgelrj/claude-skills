@@ -367,6 +367,20 @@ class Audit(unittest.TestCase):
         (self.d / "stamp-moves.txt").write_text(f"{self.base} {self.head}\n")
         self.assertIn("PASS | qa-r1.md PASS, and only base updates", self.audit()["3"])
 
+    def test_qa_miss_gives_why_check_3_does_not_pass(self):
+        self.assertIsNone(tempo_audit.qa_miss(self.d, self.repo, self.head))
+        self.assertIn("code moved since", tempo_audit.qa_miss(self.d, self.repo, self.base))
+        self.assertIn("git rev-parse", tempo_audit.qa_miss(self.d, self.repo, "nothing"))
+        self.qa(result="FAIL")
+        self.assertIn("Result is not PASS", tempo_audit.qa_miss(self.d, self.repo, self.head))
+        (self.d / "qa-r1.md").write_bytes(b"\xff\xfe\x00")
+        self.assertIn("could not run", tempo_audit.qa_miss(self.d, self.repo, self.head))
+
+    def test_a_task_of_flow_rules_3_is_held_to_the_rules_of_2(self):
+        self.assertEqual(tempo_state.read(self.d)["flow_rules"], 3)
+        self.assertFalse(tempo_audit.older(tempo_state.read(self.d)))
+        self.assertTrue(tempo_audit.older({"flow_rules": 1}))
+
     def test_a_criterion_with_no_result_is_a_mismatch(self):
         p = self.d / "wo-01.md"
         p.write_text(p.read_text().replace("\n## 3", "- [AC-3] WHEN e, the system shall f. Test: t. Live: API /z\n\n## 3"))

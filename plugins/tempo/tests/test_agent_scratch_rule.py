@@ -27,6 +27,13 @@ class AgentShellRules(unittest.TestCase):
                 self.assertTrue(any(all(n in l for n in need) for l in lines), f"{name}: no Rules line with all of {need}")
                 self.assertNotIn("${D:?}", text, name)
 
+    def test_the_investigator_s_browser_profile_lies_in_the_task_folder(self):
+        _, lines = self.rules("investigator")  # its Rules let it write nowhere else
+        [line] = [l for l in lines if l.startswith("- Browser profiles.")]
+        self.assertIn("inside the task folder", line)
+        self.assertNotIn("<procs> profile", line)
+        self.assertNotIn("scratch folder", line)
+
     def test_every_agent_rules_section_forbids_zsh_expansion_flags(self):
         self.assertEqual(sorted(ALL), sorted(p.stem for p in (PLUGIN / "agents").glob("*.md")))
         for name in ALL:

@@ -47,6 +47,8 @@ Usage: tempo_procs.py <command> [args]
   adopt    --task DIR --label L [--pid PID] [--stop CMD]
            Record something started another way: a PID (its process group too) or a stop command.
   list     --task DIR                      the ledger and every live process marked with the task
+  profile  --task DIR                      make a browser profile folder for one check of the task and print its path
+                                           (under ~/.cache/tempo/profiles/<tag>/); a full teardown deletes it
   stop     --task DIR [--label L]          stop the task's services (all, or one label)
   teardown --task DIR [--services-only] [--dry-run]
            Run the ledger's stop commands (last started first), then stop every live process of
@@ -55,6 +57,9 @@ Usage: tempo_procs.py <command> [args]
            left, FAILED for a process that would not stop, and (Windows) UNSURE for a live process that
            still names an exited entry's PID as parent but that no rule could tie to it (not stopped).
            Children of a workspace task or split task (the children its state names) are torn down too.
+           A full teardown (no --services-only) then deletes the folders `profile` made for the task: DELETED
+           (--dry-run: WOULD DELETE) per folder; KEPT, with why, for a symlink, a folder a live process names or works in, or
+           when the processes cannot be listed; FAILED for one that could not be deleted. It deletes nothing else.
   sweep    [--kill] [--kill-pid PID ...] [--min-age MIN] [--all-users]
            Machine-wide. LEFTOVER: marked processes whose session ended, or whose task is DONE,
            FAILED, ABORTED or DROPPED, or whose folder is gone (services also when the task waits on
@@ -67,12 +72,13 @@ Usage: tempo_procs.py <command> [args]
            SUSPECT or DEAD-SESSION is stopped only by naming its PID with --kill-pid (a dead
            session's children go with it).
   preflight [--repo DIR]                   the sweep before a campaign or fleet launches, as fleet.preflight says:
-                                           off, list (default) or stop-leftovers (--kill)
+                                           off, list (default) or stop-leftovers (--kill). Below 20 GB free on the volume of --repo it also
+           prints one LOW DISK line, in every mode; it only warns.
   session-end                              SessionEnd hook: stop what this session's tasks started
   reap     PID [PID ...]                   (internal) SIGTERM, wait, then SIGKILL
   owner                                    print the Claude Code PID this shell runs under
   tag      DIR                             print the task's tag
-Exit 0 ok, 1 something could not be stopped, 2 usage error.
+Exit 0 ok, 1 something could not be stopped or deleted, 2 usage error.
 """
 import argparse
 import datetime as dt
@@ -83,6 +89,7 @@ import re
 import shutil
 import subprocess
 import sys
+import tempfile
 import time
 from pathlib import Path
 
@@ -115,14 +122,15 @@ SUSPECT_RE = re.compile(
     r"qemu-system|/emulator(\s|$)|emulator\s+-avd|\bjava\b.*\s-jar\s|spring-boot|bootRun|"
     r"--watch\b|\bnodemon\b|\bvite\b|next(-server|\s+dev)|nest\s+start|webpack(-dev-server|\s+serve)|tsx\s+watch|"
     r"ts-node-dev|flutter_tester|\bflutter\s+(run|drive|test)|frontend_server|dart.*devtools|chromedriver|"
-    r"--remote-debugging-port|--user-data-dir=/(tmp|var/folders|private)|tail\s+-f\s+/dev/null|sleep\s+infinity|"
+    r"--remote-debugging-port|--user-data-dir=/(tmp|var/folders|private)|tail\s+-f\s+/dev/null|sleep\s+infinity|\b(while|until)\b.*\bdo\s+sleep\s|"
     r"http\.server|uvicorn|gunicorn|xcrun\s+simctl|Simulator\.app|playwright|"
     r"build_runner\s+watch|melos\s+run|npm\s+(run\s+)?(dev|start|serve)|pnpm\s+(run\s+)?(dev|start)|yarn\s+(dev|start)")
 # Parents an orphan is handed to: init, launchd, or a container's subreaper.
 REAPER_RE = re.compile(r"^(/\S*/)?(init|launchd|tini|dumb-init|systemd)(\s|$)")
 # Never suspects: shells, system and editor processes. Claude Code itself is told by is_claude, not by the word:
 # a dev server under a repo's .claude/ folder is as much a suspect as any other.
-NEVER_RE = re.compile(r"^(-?(ba|z|fi)?sh|login|tmux|screen)(\s|$)|/System/|/usr/libexec/|/Applications/(?!.*Simulator)|"
+# an interactive or login shell, not `bash -c <text>`: that one runs a command and can be left over like any other
+NEVER_RE = re.compile(r"^(-?(ba|z|fi)?sh(?!(\s+-\S+)*?\s+-\w*c\w*\s)|login|tmux|screen)(\s|$)|/System/|/usr/libexec/|/Applications/(?!.*Simulator)|"
                       r"watchman|ssh-agent|gpg-agent|launchd|Code Helper|Cursor")
 
 
@@ -993,8 +1001,93 @@ def children_of(d, skip_running=False):
             and not (skip_running and task_status(c["folder"])[0] == "RUNNING")]
 
 
+# ---------- browser profiles ----------
+
+# Where a profile lies is the record that TEMPO made it for a task: HOME_CACHE/profiles/<tag>/<folder>. No other
+# folder is ever deleted, and none is looked for by name.
+
+
+def _profiles(d):
+    """(the folder that holds the task's browser profiles, whether a symlink on the way leads somewhere else)."""
+    folder = HOME_CACHE / "profiles" / tag(d)
+    expected = os.path.join(os.path.realpath(HOME_CACHE), "profiles", folder.name)
+    return folder, os.path.normcase(os.path.realpath(folder)) != os.path.normcase(expected)
+
+
+def profile(a):
+    d = Path(a.task).resolve()
+    if _no_task(d):
+        return 1
+    folder, elsewhere = _profiles(d)
+    if elsewhere:
+        print(f"tempo_procs: refusing: {folder} is or is below a symlink, so no profile is made there", file=sys.stderr)
+        return 1
+    folder.mkdir(parents=True, exist_ok=True)
+    print(tempfile.mkdtemp(prefix="profile-", dir=folder))
+    return 0
+
+
+def _delete_profiles(d, lines, dry_run=False, stopping=()):
+    """Delete the task's browser profile folders that no live process names or works in, add a line per folder to `lines`, and
+    return how many could not be deleted. `stopping`: the pids a --dry-run would have stopped first. Never raises:
+    it runs inside a teardown, whose STOPPED lines must not be lost."""
+    bad = 0
+    try:
+        folder, elsewhere = _profiles(d)
+        if not os.path.lexists(folder):
+            return 0
+        if elsewhere:
+            lines.append(f"KEPT: {d.name} profile {folder} (a symlink leads out of the profile folder)")
+            return 0
+        entries = []
+        for path in sorted(folder.iterdir()):
+            real = os.path.join(os.path.realpath(folder), path.name)
+            if path.is_symlink() or os.path.normcase(os.path.realpath(path)) != os.path.normcase(real):
+                lines.append(f"KEPT: {d.name} profile {path} (a symlink)")
+            elif path.is_dir():
+                entries.append(path)
+        if entries:
+            try:
+                table = snapshot(with_cwd=True)
+            except Exception:
+                table = {}
+            # a table without this process is no table; without its working folder, lsof gave none (Windows has none)
+            if os.getpid() not in table or not (tempo_os.WINDOWS or table[os.getpid()].get("cwd")):
+                lines.append(f"KEPT: {d.name} profile {folder} (the processes cannot be listed)")
+                return 0
+            others = [p for pid, p in table.items() if pid not in stopping]
+            commands = [_norm(p["command"]) for p in others]
+            # by parts too, never the whole path: lsof may escape it, and TEMPO_CACHE may spell it in another case
+            cwds = [_norm(p["cwd"]).rstrip("/").split("/") for p in others if p.get("cwd")]
+            mine = _norm(folder.name)
+            in_folder = any(c[-1] == mine for c in cwds)  # there, a relative path names any of the profiles
+            for path in entries:
+                # by tag and folder name, so that /tmp and /private/tmp read the same
+                named = re.compile(r"(?<![\w.-])" + re.escape(_norm(f"{folder.name}/{path.name}")) + r"(?![\w.-])")
+                pair = (mine, _norm(path.name))
+                if (in_folder or any(named.search(c) for c in commands)
+                        or any(pair in zip(c, c[1:]) for c in cwds)):
+                    lines.append(f"KEPT: {d.name} profile {path} (a live process uses it)")
+                    continue
+                if not dry_run:
+                    try:
+                        shutil.rmtree(path)
+                    except Exception as e:
+                        lines.append(f"FAILED: {d.name} profile {path} ({e})")
+                        bad += 1
+                        continue
+                lines.append(f"{'WOULD DELETE' if dry_run else 'DELETED'}: {d.name} profile {path}")
+        if not dry_run and not any(folder.iterdir()):
+            os.rmdir(folder)
+    except Exception as e:
+        lines.append(f"FAILED: {d.name} profile folder ({type(e).__name__}: {e})")
+        bad += 1
+    return bad
+
+
 def teardown(d, services_only=False, dry_run=False, label=None, quiet=False):
     d = Path(d).resolve()
+    full = not services_only and label is None
     lines, bad, began = [], 0, time.time()
     for c in ([] if label else children_of(d, skip_running=services_only)):  # a parent's wait: running children keep theirs
         cl, cb = teardown(c, services_only, dry_run, quiet=True)
@@ -1033,6 +1126,8 @@ def teardown(d, services_only=False, dry_run=False, label=None, quiet=False):
         for pid in sorted(left):
             lines.append(f"FAILED: {d.name} {targets[pid]['label']}  pid {pid} still running after {how}")
         bad += len(left)
+        if full:
+            bad += _delete_profiles(d, lines)
         now = time.time()
         if rows:
             def mark(rows):  # read again: a start while the stop commands ran added its row, which stays live
@@ -1040,10 +1135,14 @@ def teardown(d, services_only=False, dry_run=False, label=None, quiet=False):
                     if not r.get("stopped") and (label is None or r["label"] == label) and r.get("started_at", 0) <= began:
                         r["stopped"] = now
             _change_ledger(d, mark)
-        if targets or any(l.startswith(("RAN", "EXITED", "UNSURE")) for l in lines):
+        # a child's folder may be gone: nowhere to log, and its parent's processes still have to be stopped
+        if d.is_dir() and (targets or any(l.startswith(("RAN", "EXITED", "UNSURE", "DELETED", "FAILED", "KEPT"))
+                                          for l in lines)):
             with open(d / "procs.log", "a", encoding="utf-8") as f:
                 f.write(f"{time.strftime('%Y-%m-%d %H:%M:%S')} teardown{' services' if services_only else ''}\n"
                         + "".join(f"  {l}\n" for l in lines))
+    elif full:
+        _delete_profiles(d, lines, dry_run=True, stopping=targets)
     if not lines and not quiet:
         lines.append(f"TEARDOWN: {d.name} nothing running")
     return lines, bad
@@ -1327,6 +1426,7 @@ def sweep(a):
 # ---------- preflight ----------
 
 PREFLIGHT_MODES = ("off", "list", "stop-leftovers")
+LOW_DISK_BYTES = 20 * 1024**3  # preflight warns below this much free space
 
 
 def preflight_mode(repo):
@@ -1345,6 +1445,12 @@ def preflight(a):
     """The sweep a campaign or fleet runs before it launches. A SUSPECT or DEAD-SESSION is only ever listed."""
     mode = preflight_mode(a.repo)
     print(f"PREFLIGHT: {mode}")
+    try:
+        free = shutil.disk_usage(a.repo).free
+    except OSError:
+        free = None
+    if free is not None and free < LOW_DISK_BYTES:  # a warning only: it stops no start and deletes nothing
+        print(f"PREFLIGHT: LOW DISK: {free / 1024**3:.1f} GB free (below {LOW_DISK_BYTES // 1024**3} GB)")
     if mode == "off":
         return 0
     return sweep(argparse.Namespace(kill=mode == "stop-leftovers", kill_pid=None, min_age=30, all_users=False,
@@ -1440,6 +1546,7 @@ def main(argv=None):
     ad = sp.add_parser("adopt"); ad.add_argument("--task", required=True); ad.add_argument("--label", required=True)
     ad.add_argument("--pid", type=int); ad.add_argument("--stop")
     ls = sp.add_parser("list"); ls.add_argument("--task", required=True)
+    pr = sp.add_parser("profile"); pr.add_argument("--task", required=True)
     st = sp.add_parser("stop"); st.add_argument("--task", required=True); st.add_argument("--label")
     td = sp.add_parser("teardown"); td.add_argument("--task", required=True)
     td.add_argument("--services-only", action="store_true"); td.add_argument("--dry-run", action="store_true")
@@ -1455,6 +1562,8 @@ def main(argv=None):
         return start(a)
     if a.cmd == "adopt":
         return adopt(a)
+    if a.cmd == "profile":
+        return profile(a)
     if a.cmd == "list":
         d = Path(a.task).resolve()
         refresh_trees(d)

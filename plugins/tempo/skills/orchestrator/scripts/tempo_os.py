@@ -117,6 +117,21 @@ def spawn(args, **kw):
     return proc
 
 
+def lower_priority(nice):
+    """Lower this process's CPU priority by `nice` (1 to 19; 0: leave it). What it starts afterwards inherits it. Windows
+    has classes, not steps: any value means "below normal". Never fails a run."""
+    if not nice:
+        return
+    try:
+        if WINDOWS:
+            k32 = _k32()
+            k32.SetPriorityClass(ctypes.c_void_p(k32.GetCurrentProcess()), 0x4000)  # BELOW_NORMAL_PRIORITY_CLASS
+        else:
+            os.nice(int(nice))
+    except (OSError, ValueError, TypeError, AttributeError):
+        pass
+
+
 def _k32():
     k32 = ctypes.WinDLL("kernel32", use_last_error=True)
     k32.CreateJobObjectW.restype = k32.OpenJobObjectW.restype = k32.GetCurrentProcess.restype = ctypes.c_void_p

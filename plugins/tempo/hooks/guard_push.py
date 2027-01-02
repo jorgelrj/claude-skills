@@ -38,6 +38,13 @@ on a tempo/ branch). Long options are read as git reads them: a unique prefix (`
 option. The session lookup runs only once a push is found, and a failed lookup reads as no
 session, so the tempo/ rule still holds. `gh api` calls and `remote.<name>.push` mappings are not read.
 
+`gh stack push`, `submit`, `sync` and `link` push too (the gh-stack extension) and are read in the same places. The
+first three do not name their branches: a TEMPO session refuses them, and outside one they are refused while a local
+tempo/ branch exists (or under `find -execdir` without `--git-dir`). The branches `link` names are judged as the
+refspecs of a `git push` (PR numbers, PR URLs and the `--base` value are not branches to push), and a TEMPO session
+refuses a `link` it cannot fully read. With `--help` or `-h` and every other `gh stack` command, nothing is pushed.
+The names `gh stack alias` makes and `gh extension exec` are not read.
+
 A command of the PowerShell tool is first turned into such shell lines by read_powershell.py; the rules are the same.
 
 Fail-open, by choice: any other error inside the hook (a crash while reading the command) lets the command through,
@@ -85,6 +92,11 @@ PUSH_LONG = ["--all", "--branches", "--mirror", "--delete", "--tags", "--follow-
              "--no-verify", "--recurse-submodules", "--no-recurse-submodules", "--push-option", "--repo",
              "--receive-pack", "--exec", "--ipv4", "--ipv6"]
 PUSH = re.compile(r"\bpush\b")
+MAY_PUSH = re.compile(r"\b(push|stack)\b")  # git push, or a gh stack command
+GH_REPO_OPTS = {"-R", "--repo"}  # gh's options that take the next word
+STACK_VALUE_OPTS = GH_REPO_OPTS | {"--remote", "--base"}
+UNREADABLE = ("a push the guard cannot fully read ($VAR or a backtick in a word or the directory it runs "
+              "in, or xargs); write the remote, branch and directory out")
 HERE = os.path.dirname(os.path.abspath(__file__))
 SCRIPTS = os.path.join(os.path.dirname(HERE), "skills", "orchestrator", "scripts")
 
@@ -294,15 +306,16 @@ def shell_command(words):
 
 def find_exec(words):
     """The command of `find ... -exec CMD ... ;|+` and whether it runs in each found directory (-execdir,
-    -okdir): the first block naming push, else the first; (None, False) if there is none. segments() already
-    split on `\\;`, so a later block starts its own segment with -exec."""
+    -okdir): the first block naming push, else the first naming stack, else the first; (None, False) if there is none.
+    segments() already split on `\\;`, so a later block starts its own segment with -exec."""
     blocks = []
     for k, w in enumerate(words):
         if w in FIND_EXEC:
             cmd = words[k + 1:]
             cmd = cmd[:next((n for n, x in enumerate(cmd) if x in (";", "+") or x in FIND_EXEC), len(cmd))]
             blocks.append((cmd, w.endswith("dir")))
-    return next((b for b in blocks if PUSH.search(" ".join(b[0]))), blocks[0] if blocks else (None, False))
+    named = (b for pattern in (PUSH, MAY_PUSH) for b in blocks if pattern.search(" ".join(b[0])))
+    return next(named, blocks[0] if blocks else (None, False))
 
 
 def strip_prefixes(words, here):
@@ -400,6 +413,109 @@ def session_bases(raw="", off=None, broke=None, limit=None):
     return bases
 
 
+def repo_args(where, git_dir):
+    """(the --git-dir arguments for git(), True when the repo is not known: each directory find -execdir runs in).
+    git resolves a relative --git-dir/GIT_DIR after every -C."""
+    base = []
+    if git_dir and "$" not in git_dir and "`" not in git_dir and rel(where, git_dir):
+        base = ["--git-dir", rel(where, git_dir)]
+    return base, where is None and not base
+
+
+def local_heads(where, base):
+    return git(where, *base, "for-each-ref", "--format=%(refname:short)", "refs/heads").split()
+
+
+def with_default_branch(bases, where, base):
+    return bases | {git(where, *base, "symbolic-ref", "--short", "refs/remotes/origin/HEAD").partition("/")[2]} - {""}
+
+
+def refspec_faults(refspecs, where, base, unknown, bases_here, deleting=False):
+    """What is refused of the refspecs a push names. bases_here: the base branches in a TEMPO session, else None."""
+    out, tempo = [], bases_here is not None
+
+    def cur(name):
+        return git(where, *base, "rev-parse", "--abbrev-ref", "HEAD") if name in ("HEAD", "@") else name
+
+    for spec in refspecs:
+        if "$" in spec or "`" in spec:
+            continue
+        if tempo and spec.startswith("+"):
+            out.append(f"a force push ({spec}; only --force-with-lease)")
+        src, _, dst = spec.partition(":")
+        if tempo and ("*" in spec or not src.lstrip("+") and not dst):
+            out.append(f"{spec} (a glob or matching refspec; it can push the base branch)")
+            continue
+        if deleting or (dst and not src.lstrip("+")):  # --delete x, or :x
+            if tempo:
+                out.append(f"a delete of {short(dst or src)} (a remote delete is Jorge's call)")
+            continue  # outside a session: removing a pushed tempo/ branch is the cleanup, not the problem
+        src, dst = short(src), short(dst or src)
+        if unknown and (dst in ("HEAD", "@") or tempo and src in ("HEAD", "@")):
+            out.append("HEAD under find -execdir (the branch of each found directory)")
+            continue
+        dst = cur(dst)
+        if dst.startswith(PREFIX):
+            out.append(dst)
+        elif tempo and cur(src).startswith(PREFIX):
+            out.append(f"{cur(src)} pushed as {dst}")
+        elif tempo and dst in bases_here:
+            out.append(f"{dst}, the base branch")
+    return out
+
+
+def stack_command(words):
+    """(the subcommand, the words after it) of a `gh stack` command that pushes, else (None, [])."""
+    i = 1
+    while i < len(words) and words[i].startswith("-"):
+        i += 2 if words[i] in GH_REPO_OPTS else 1
+    if i >= len(words) or words[i] != "stack" or {"--help", "-h"} & set(words):
+        return None, []
+    i += 1
+    while i < len(words) and words[i].startswith("-"):
+        i += 2 if words[i] in STACK_VALUE_OPTS else 1
+    if i >= len(words) or words[i] not in ("push", "submit", "sync", "link"):
+        return None, []
+    return words[i], words[i + 1:]
+
+
+def stack_link_words(words):
+    """(the branches `gh stack link` is given, the values of --remote) from its words: the flags, the values of
+    --base and --remote, PR numbers and PR URLs are not branches."""
+    branches, remotes, option = [], [], None
+    for w in words:
+        if option:
+            remotes += [w] if option == "--remote" else []
+            option = None
+        elif w.startswith("-"):
+            name, eq, value = w.partition("=")
+            if name == "--remote" and eq:
+                remotes.append(value)
+            elif name in ("--base", "--remote") and not eq:
+                option = name
+        elif not (w.isdigit() or re.match(r"https?://", w)):
+            branches.append(w)
+    return branches, remotes
+
+
+def bad_stack_push(sub, where, base, unknown, tempo):
+    """What is refused of `gh stack push`, `submit` and `sync`, which do not name the branches they push."""
+    local = []
+    if not tempo:
+        if unknown:
+            return [f"gh stack {sub} under find -execdir (each found directory's tempo/ branches)"]
+        local = [b for b in local_heads(where, base) if b.startswith(PREFIX)]
+        if not local:
+            return []
+    entry = (f"gh stack {sub} (it does not name the branches it pushes; push each branch by name with "
+             "`git push --force-with-lease origin <branch>`")
+    if sub == "submit":
+        entry += ", then link the pull requests with `tempo_stack.py link --prs A,B`"
+    if local:
+        entry += f"; local: {', '.join(local[:3])}"
+    return [entry + ")"]
+
+
 def bad_pushes(command, cwd, depth=0, gd=None, bases=None, dyn=False):
     """cwd None: each directory find -execdir runs in. gd: the GIT_DIR exported earlier in the line.
     dyn: an earlier cd went to a path the guard cannot read ($VAR, a backtick).
@@ -443,6 +559,26 @@ def bad_pushes(command, cwd, depth=0, gd=None, bases=None, dyn=False):
             else:
                 here = rel(here, words[1])
             continue
+        if os.path.basename(words[0]) == "gh":
+            stack, rest = stack_command(words)
+            if not stack:
+                continue
+            bases = bases() if callable(bases) else bases
+            tempo = bases is not None
+            git_dir = env.get("GIT_DIR", gd)
+            base, unknown = repo_args(where, git_dir)
+            if stack != "link":
+                out += bad_stack_push(stack, where, base, unknown, tempo)
+                continue
+            branches, remotes = stack_link_words(rest)
+            before = [w for w in raw if w not in words]  # NAME=value words and wrappers: env -C $DIR, GIT_DIR=$G
+            read = branches + remotes + before + [git_dir or "", gd or ""]
+            if tempo and (xargs or dyn or any("$" in w or "`" in w for w in read)):
+                out.append(UNREADABLE)
+                continue
+            out += refspec_faults(branches, where, base, unknown,
+                                  with_default_branch(bases, where, base) if tempo else None)
+            continue
         if os.path.basename(words[0]) != "git":
             continue
         # git [-C dir] [-c k=v] [--git-dir d] push ...
@@ -460,17 +596,13 @@ def bad_pushes(command, cwd, depth=0, gd=None, bases=None, dyn=False):
                 i += 2
             else:
                 i += 1
-        base = []  # git resolves a relative --git-dir/GIT_DIR after every -C
-        if git_dir and "$" not in git_dir and "`" not in git_dir and rel(where, git_dir):
-            base = ["--git-dir", rel(where, git_dir)]
-        unknown = where is None and not base  # under find -execdir: the repo is each found directory
+        base, unknown = repo_args(where, git_dir)  # unknown: under find -execdir, each found directory
         if i >= len(words) or words[i] != "push":
             continue
         bases = bases() if callable(bases) else bases
         tempo = bases is not None
         if tempo and (xargs or dyn or any("$" in w or "`" in w for w in unread_words(raw) + [gd or ""])):
-            out.append("a push the guard cannot fully read ($VAR or a backtick in a word or the directory it runs "
-                       "in, or xargs); write the remote, branch and directory out")
+            out.append(UNREADABLE)
             continue
         args, flags, j = [], set(), i + 1
         while j < len(words):
@@ -493,12 +625,12 @@ def bad_pushes(command, cwd, depth=0, gd=None, bases=None, dyn=False):
         if tempo and "--prune" in flags:
             out.append("a delete of remote branches (--prune)")
         if tempo:
-            bases_here = bases | {git(where, *base, "symbolic-ref", "--short", "refs/remotes/origin/HEAD").partition("/")[2]} - {""}
+            bases_here = with_default_branch(bases, where, base)
         if flags & {"--all", "--mirror", "--branches"}:
             if unknown:
                 out.append("--all under find -execdir (each found directory's tempo/ branches)")
                 continue
-            heads = git(where, *base, "for-each-ref", "--format=%(refname:short)", "refs/heads").split()
+            heads = local_heads(where, base)
             local = [b for b in heads if b.startswith(PREFIX)]
             if local:
                 out.append(f"--all would push {', '.join(local[:3])}")
@@ -510,32 +642,7 @@ def bad_pushes(command, cwd, depth=0, gd=None, bases=None, dyn=False):
             refspecs = ["HEAD"]  # (no remote written either: stdin may hold only the remote, so fail closed)
             if tempo and git(where, *base, "config", "push.default") == "matching":
                 out.append("a bare push with push.default=matching (it pushes the base branch too)")
-        def cur(name):
-            return git(where, *base, "rev-parse", "--abbrev-ref", "HEAD") if name in ("HEAD", "@") else name
-        for spec in refspecs:
-            if "$" in spec or "`" in spec:
-                continue
-            if tempo and spec.startswith("+"):
-                out.append(f"a force push ({spec}; only --force-with-lease)")
-            src, _, dst = spec.partition(":")
-            if tempo and ("*" in spec or not src.lstrip("+") and not dst):
-                out.append(f"{spec} (a glob or matching refspec; it can push the base branch)")
-                continue
-            if deleting or (dst and not src.lstrip("+")):  # --delete x, or :x
-                if tempo:
-                    out.append(f"a delete of {short(dst or src)} (a remote delete is Jorge's call)")
-                continue  # outside a session: removing a pushed tempo/ branch is the cleanup, not the problem
-            src, dst = short(src), short(dst or src)
-            if unknown and (dst in ("HEAD", "@") or tempo and src in ("HEAD", "@")):
-                out.append("HEAD under find -execdir (the branch of each found directory)")
-                continue
-            dst = cur(dst)
-            if dst.startswith(PREFIX):
-                out.append(dst)
-            elif tempo and cur(src).startswith(PREFIX):
-                out.append(f"{cur(src)} pushed as {dst}")
-            elif tempo and dst in bases_here:
-                out.append(f"{dst}, the base branch")
+        out += refspec_faults(refspecs, where, base, unknown, bases_here if tempo else None, deleting)
     return out
 
 
@@ -548,7 +655,7 @@ def check(raw, broke=None, limit=None):
         data = json.loads(raw)
         command = (data.get("tool_input") or {}).get("command") or ""
         powershell = data.get("tool_name") == "PowerShell"
-        if not powershell and not re.search(r"\b(push|merge)\b", command):
+        if not powershell and not re.search(r"\b(push|merge|stack)\b", command):
             return None
     except Exception:
         return None
@@ -557,7 +664,7 @@ def check(raw, broke=None, limit=None):
             sys.path.insert(0, HERE)
             import read_powershell
             command = read_powershell.Reading(command).shell
-            if not PUSH.search(command):
+            if not MAY_PUSH.search(command):
                 return None
         cwd = os.path.realpath(data.get("cwd") or os.getcwd())
         bad = bad_pushes(command, cwd, bases=functools.cache(functools.partial(session_bases, raw, off, broke, limit)))

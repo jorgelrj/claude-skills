@@ -51,11 +51,12 @@ MISSING_PACKAGE = re.compile(r"pyyaml|jsonschema|cannot be imported", re.I)
 # opens such a file itself and is not listed here (a script the test starts is not watched). A file read at import or in
 # setUpModule needs the whole file listed; one read in setUpClass, the whole class.
 FAST = (
-    "test_agent_scratch_rule", "test_agents", "test_check_doc", "test_docs_reference", "test_pr_blockers",
-    "test_prompt", "test_relay_wiring", "test_reorient", "test_repro_guard", "test_repro_rules", "test_skill_refs",
-    "test_stale_commands",
+    "test_agent_scratch_rule", "test_agents", "test_brief_source_text", "test_browser_profile_rule_repro", "test_check_doc", "test_docs_reference", "test_next", "test_pr_blockers",
+    "test_prompt", "test_relay_wiring", "test_replay", "test_replay_explained", "test_reorient", "test_repro_guard", "test_repro_rules",
+    "test_skill_refs", "test_stale_commands",
     "test_brief.Brief.test_the_command_runs_the_script_without_the_orchestrator",
     "test_run_tests.Affected",
+    "test_guard_push.GhStack.test_the_safety_row_names_the_gh_stack_pushes",
     "test_campaign.Docs",
     "test_config.Config.test_init_covers_every_schema_key_in_its_table",
     "test_config.Config.test_the_exclude_step_is_a_command_in_every_caller",
@@ -103,7 +104,7 @@ def prompt_only(path):
     if parts[:2] != ["plugins", "tempo"] or not path.endswith(".md") or ".." in parts or "templates" in parts:
         return False
     rest = parts[2:]
-    return rest in (["README.md"], ["CHANGELOG.md"]) or (len(rest) > 1 and rest[0] in ("agents", "commands", "docs", "skills"))
+    return rest in (["README.md"], ["CHANGELOG.md"]) or (len(rest) > 1 and rest[0] in ("agents", "commands", "docs", "modes", "skills"))
 
 
 def changed_paths(base):

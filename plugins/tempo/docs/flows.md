@@ -8,6 +8,8 @@ Read this to know which stages a task runs, where it stops for you, and what aut
 
 ## The stages
 
+From triage to the end of the task, `tempo_next.py` prints each step from the stored state; the orchestrator skill holds no text for these stages.
+
 | Stage | Agent | Writes | Runs in |
 |---|---|---|---|
 | Triage | `triage` | `task.md` (Task Card): type, clarity check, lane, route | every flow |
@@ -74,6 +76,8 @@ For a small, clear request, turned on with `--fast` or for every request with `g
 
 Every stop comes with a recommended answer, so "yes" is always enough. A stop is its own message whose first line is `TEMPO WAITING: <task-id> <stage> <file>`; it is asked in a dialog too when the session has one (never in a fleet worker: answer it with `/tempo:fleet answer`). Answer in the session, or later with `/tempo:resume <task-id> <answer>`. While a task waits, its servers and emulators are stopped.
 
+`tempo_next.py` raises the stops of its stage rules and the gates on `spec.md` and `plan.md`. A question the session writes itself is found at the next ask. Off autopilot the script prints `ASK` with the `wait` command, the message and how the answer is recorded.
+
 ### Gates
 
 | Gate | When | You |
@@ -110,6 +114,8 @@ Bug reporters: TEMPO cannot reach them. The investigator's questions go into the
 ## Autopilot
 
 With `--auto` (or `task.autopilot: true`), TEMPO answers its own questions with its recommendation and keeps going. Each accepted stop is logged with `tempo_state.py decide` into `decisions.md`, and Ship copies the list into the PR body, so you review them at the PR.
+
+`tempo_next.py` judges each stop with `tempo_asks.py critical`. When that finds nothing, it prints `RUN accept-stop` (`RUN accept-gate` for `spec.md` and `plan.md`) with the `decide` commands, one for each open question; else it prints `ASK` with the code and the reason. A GATE-CLARIFY or GATE-EXPLAIN stop, a stop that carries the explanation, a stop of `/tempo:qa` or `/tempo:investigate` and the plan of a plan-only run are always asked.
 
 It stops only for the critical list, the same one a campaign or a fleet batch stops for after your yes:
 

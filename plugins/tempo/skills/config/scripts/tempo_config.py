@@ -7,6 +7,10 @@
 
 Files, later wins:
   1. <plugin>/skills/config/defaults.yaml
+  1b. the user config file            ~/.config/tempo/config.yaml ($XDG_CONFIG_HOME/tempo/config.yaml): your settings
+                                      for every project. The keys of config.yaml except docs: and notify.slack, of
+                                      which only enabled counts (the rest ignored with a WARN);
+                                      version is optional; a literal notify: secret in it fails, as in a committed file
   2. <workspace>/.tempo/workspace.yaml  defaults:      (found by walking up)
   3. the toolchain named by the merged settings      (workspace toolchains:)
   4. <workspace>/.tempo/workspace.yaml  repos.<name>:  (matched by path)
@@ -175,9 +179,10 @@ Commands:
                                          on since is LEFT:. UNCLAIMED:/LEFT:/WARN: lines, exit 0
   keys    [PREFIX ...] [--format tsv|json]
                                          one line per config key in the schema: key, resolved value (JSON), the
-                                         file that set it (default|workspace|config|local|unset), the source
+                                         file that set it (default|user|workspace|config|local|unset), the source
                                          /tempo:init recorded (detected|answered|guess|default|machine) and a
-                                         flag: CHANGED (value differs from the record), GUESS, UNRECORDED or -
+                                         flag: CHANGED (value differs from the record), GUESS, UNRECORDED or -. With a
+                                         user config file, stderr gets NOTE: user config: <path>
   record  --source S KEY ... [--note N]  record each key's resolved value and where it came from in
                                          .tempo/init-answers.yaml; an unchanged entry keeps its date
   notify-destinations                    print, as JSON, {file, destinations, errors}: each Slack destination of the user
@@ -190,7 +195,7 @@ Commands:
                                          env:<VAR> or envref:<NAME>), warnings (the user notify file readable by
                                          others, a Slack destination the file lacks, a TEMPO_SLACK_* variable that is set but
                                          not read) and project (the repo root, else the workspace root). With no repo at --repo or the working directory it merges the defaults,
-                                         the user notify file and the env only. An invalid file or an unset ${env:NAME}:
+                                         the user config file, the user notify file and the env only. An invalid file or an unset ${env:NAME}:
                                          the file and key on stderr, exit 1
   machine [--format lines|json]          this machine's CPUs, memory and load, and the concurrency to suggest
                                          for config.local.yaml (SUGGEST: lines) plus TEST_WORKERS per test run
@@ -342,13 +347,21 @@ def validate(data, path):
     return errors
 
 
+def user_dir():
+    """The user's TEMPO folder: $XDG_CONFIG_HOME/tempo, else ~/.config/tempo."""
+    xdg = os.environ.get("XDG_CONFIG_HOME")
+    return (Path(xdg).expanduser() if xdg else Path.home() / ".config") / "tempo"
+
+
+def user_config_file():
+    """The user config file: config.yaml in user_dir()."""
+    return user_dir() / "config.yaml"
+
+
 def notify_file():
     """The user notify file: $TEMPO_NOTIFY_FILE, else $XDG_CONFIG_HOME/tempo/notify.yaml, else ~/.config/tempo/notify.yaml."""
     given = os.environ.get("TEMPO_NOTIFY_FILE")
-    if given:
-        return Path(given).expanduser()
-    xdg = os.environ.get("XDG_CONFIG_HOME")
-    return (Path(xdg).expanduser() if xdg else Path.home() / ".config") / "tempo" / "notify.yaml"
+    return Path(given).expanduser() if given else user_dir() / "notify.yaml"
 
 
 def validate_notify_file(data, path):
@@ -1003,6 +1016,21 @@ def not_imported(r):
     """The `NOT IMPORTED:` line of a tempo_state.py command that exited 4 because old files wait, else None."""
     lines = (r.stdout + r.stderr).splitlines() if r.returncode == 4 else []
     return next((x for x in lines if x.startswith("NOT IMPORTED:")), None)
+
+
+def sync_gate(task, what):
+    """What `sync` and `ticket-comment` say instead of writing to the ticket, or None to go on (orchestrator 1.0.12):
+    (`<what>: OFF (--no-sync)`, True) for a task that holds the choice, (a WARN: line, False) for a state that cannot
+    be read. No task, and old files not imported yet, go on."""
+    try:
+        r = state_command("show", task, "--json")
+        if r.returncode == 4 or (r.returncode and "is not a task" in r.stderr):
+            return None
+        if r.returncode:
+            raise RuntimeError(((r.stderr or r.stdout).strip().splitlines() or [f"exit {r.returncode}"])[-1])
+        return (f"{what}: OFF (--no-sync)", True) if json.loads(r.stdout).get("no_sync") else None
+    except Exception as e:
+        return f"WARN: nothing written to the ticket: the state of {task} could not be read: {' '.join(str(e).split())}", False
 
 
 def record_sync(task, event, lines):
@@ -1883,6 +1911,24 @@ def resolve_slack_destination(merged, info, nsrc, upath):
                                      f"{unset_tail(merged, project)}")
 
 
+def user_docs_warning(path):
+    return (f"{path}: docs: ignored here; the docs belong to a project, not to a user. "
+            "Move the block to .tempo/config.yaml or delete it.")
+
+
+def drop_user_slack(data, path):
+    """Slack belongs to one project (#217), so the user config file must not pick a destination for every repo. Take
+    its notify.slack out of data, except enabled: false, which turns Slack off everywhere. Return the warnings."""
+    notify = data.get("notify")
+    slack = notify.get("slack") if isinstance(notify, dict) else None
+    if not isinstance(slack, dict):
+        return []
+    ignored = sorted(k for k in slack if k != "enabled")
+    notify["slack"] = {k: v for k, v in slack.items() if k == "enabled"}
+    return [f"{path}: notify.slack.{', notify.slack.'.join(ignored)}: ignored here; Slack is set per project. "
+            "Name a destination of notify.yaml in the project's .tempo/config.yaml."] if ignored else []
+
+
 def resolve(repo_arg):
     """Return (config, info). info lists the files used and warnings."""
     start = Path(repo_arg or ".").resolve()
@@ -1900,7 +1946,22 @@ def resolve(repo_arg):
     layers_before_tc = [defaults]
     layers_after_tc = []
     doc_layers = []  # (root, docs block); paths in a block are relative to its root
+    cpath = user_config_file()  # the user's own settings: over the defaults, under every project file
+    if cpath.is_file():
+        uf = load_yaml(cpath)
+        uf.setdefault("version", 1)  # optional here: the file only overrides
+        errors += validate(uf, cpath)
+        uf.pop("version", None)
+        if uf.pop("docs", None) is not None:
+            info["warnings"].append(user_docs_warning(cpath))
+        info["warnings"] += drop_user_slack(uf, cpath)
+        labeled.append(("user", copy.deepcopy(uf)))
+        notify_layer(uf, cpath, nsrc, errors, nctx)
+        layers_before_tc.append(uf)
+        info["files"].append(str(cpath))
+        info["_user_config"] = str(cpath)
     ws = None
+    tc_label_at = None  # where the toolchain goes in labeled: after the workspace defaults
     if ws_root:
         wpath = ws_root / WORKSPACE_FILE
         ws = load_yaml(wpath)
@@ -1910,6 +1971,7 @@ def resolve(repo_arg):
         layers_before_tc.append(ws.get("defaults") or {})
         wdocs = {**((ws.get("defaults") or {}).get("docs") or {}), **(ws.get("docs") or {})}
         labeled.append(("workspace", copy.deepcopy({**(ws.get("defaults") or {}), **({"docs": wdocs} if wdocs else {})})))
+        tc_label_at = len(labeled)
         if ws.get("docs"):
             doc_layers.append((ws_root, ws["docs"]))
         if repo and (ws.get("defaults") or {}).get("docs"):  # defaults: apply to each repo, so relative to its root
@@ -2021,7 +2083,7 @@ def resolve(repo_arg):
         else:
             try:
                 tc = toolchain_layer(ws, tc_name)
-                labeled.insert(2, ("workspace", copy.deepcopy(tc)))  # merge order: after the workspace defaults
+                labeled.insert(tc_label_at, ("workspace", copy.deepcopy(tc)))  # merge order: after the workspace defaults
                 merged = {}
                 for layer in layers_before_tc + [tc] + layers_after_tc:
                     merged = deep_merge(merged, layer)
@@ -2845,6 +2907,24 @@ def ci_gaps(cfg):
     return out
 
 
+# an option or variable that limits how many CPUs a test or build command uses
+CPU_CAP = re.compile(r"(?:^|\s)(?:-j|-n|-c|-w|-T|--(?:jobs|test-threads|maxWorkers|max-workers|workers|numprocesses|concurrency|parallel))[= ]?\d+%?(?=\s|$)|"
+                     r"(?:^|\s)(?:--runInBand|-i)(?=\s|$)|\b(?:CARGO_BUILD_JOBS|RUST_TEST_THREADS|GOMAXPROCS|CMAKE_BUILD_PARALLEL_LEVEL|VITEST_MAX_\w+|forkCount)=")
+CPU_ENV = {"CARGO_BUILD_JOBS", "RUST_TEST_THREADS", "GOMAXPROCS", "CMAKE_BUILD_PARALLEL_LEVEL"}
+PARALLEL_BUILD = re.compile(r"\b(?:cargo|go|ninja|bazel|xcodebuild|gradlew?)\b")  # builds that take every CPU unless told otherwise
+
+
+def cpu_gaps(cfg):
+    """test_one limits its workers and the whole test or build command does not: the longest runs take every CPU."""
+    c = cfg.get("commands") or {}
+    capped = next((k for k in ("test_local", "test_one") if CPU_CAP.search(c.get(k) or "")), None)
+    if not capped or CPU_ENV & set(cfg.get("env") or {}):
+        return []
+    open_ = [k for k in ("test", "build") if c.get(k) and not CPU_CAP.search(c[k]) and (k == "test" or PARALLEL_BUILD.search(c[k]))]
+    return [f"commands.{capped} limits its workers, but no limit shows in {' and '.join('commands.' + k for k in open_)}: a whole run "
+            "can use every CPU. Give it the same kind of option, in config.local.yaml when it is for this machine only"] if open_ else []
+
+
 def setting_notes(cfg):
     """NOTE: lines of `check`: settings TEMPO no longer reads."""
     out = []
@@ -3157,11 +3237,11 @@ def win_memory():
 
 def machine_suggest(f):
     """Concurrency for this machine, from its facts. A starting point, tuned after a few runs:
-    a builder wants about 3 CPUs and 6 GB, a heavy run about 4 CPUs and 8 GB."""
+    a builder wants about 3 CPUs and 6 GB, a heavy run about 6 CPUs and 8 GB."""
     cpus, mem_gb = f["cpus"], (f["memory_mb"] or 0) / 1024
     fits = max(1, min(cpus // 3, int(mem_gb // 6) if f["memory_mb"] else cpus))  # builders the whole machine holds
     builders = min(4, fits)
-    slots = max(1, min(4, cpus // 4, int(mem_gb // 8) if f["memory_mb"] else 4))
+    slots = max(1, min(4, cpus // 6, int(mem_gb // 8) if f["memory_mb"] else 4))
     # workspace children multiply the builders: keep children x builders within what the machine holds
     limits = {"max_parallel_builders": builders, "max_parallel_children": max(1, min(4, fits // builders)),
               "heavy_slots": slots}
@@ -3281,7 +3361,14 @@ def main(argv=None):
                             print("WARN: " + notify_perm_warning(f))
                         continue
                     data = load_yaml(f)
+                    user = Path(f).resolve() == user_config_file().resolve()
+                    if user:
+                        data.setdefault("version", 1)  # optional in the user config file
                     errs += validate(data, f)
+                    if user and "docs" in data:
+                        print("WARN: " + user_docs_warning(f))
+                    for w in drop_user_slack(data, f) if user else []:
+                        print("WARN: " + w)
                     if Path(f).name == LOCAL_FILE.name and "docs" in data:
                         print(f"WARN: {f}: docs: ignored here; the docs are shared, not per machine. "
                               "Move the block to .tempo/config.yaml or delete it.")
@@ -3299,7 +3386,7 @@ def main(argv=None):
                                         "so builders and QA see every file; a large repo's worktree takes longer to add")
             if info.get("_notify_perm"):
                 info["warnings"].append(info["_notify_perm"])
-            for w in info["warnings"] + worktree_gaps(info.get("repo"), cfg) + link_gaps(info.get("repo"), cfg) + ci_gaps(cfg):
+            for w in info["warnings"] + worktree_gaps(info.get("repo"), cfg) + link_gaps(info.get("repo"), cfg) + ci_gaps(cfg) + cpu_gaps(cfg):
                 print("WARN: " + w)
             moved = state_location_warning(cfg, info.get("repo") or Path(a.repo).resolve())
             if moved:
@@ -3638,6 +3725,8 @@ def main(argv=None):
             rows = key_rows(cfg, info, a.prefixes)
             if a.prefixes and not rows:
                 print(f"keys: no config key matches {' '.join(a.prefixes)}", file=sys.stderr); return 1
+            if info.get("_user_config"):
+                print(f"NOTE: user config: {info['_user_config']}", file=sys.stderr)
             if a.format == "json":
                 print(json.dumps(rows, indent=2, ensure_ascii=False)); return 0
             for r in rows:
@@ -3668,6 +3757,9 @@ def main(argv=None):
             print(text); return code
 
         if a.cmd == "ticket-comment":
+            gate = sync_gate(a.task, "TICKET-COMMENT")
+            if gate:
+                print(gate[0]); return 0
             print(ticket_comment(cfg, info.get("repo") or a.repo, a.key, a.task, a.body_file)); return 0
 
         if a.cmd == "ticket-state":
@@ -3680,9 +3772,10 @@ def main(argv=None):
             print(f"TICKET: {key}\nTRACKER: {tr['type']}" if key else "TICKET: NONE"); return 0
 
         if a.cmd == "sync":
-            out = sync_ticket(cfg, info.get("repo") or a.repo, a.event, a.text, a.check, a.forward)
+            gate = sync_gate(a.task, "SYNC") if a.task and not a.check else None
+            out = [gate[0]] if gate else sync_ticket(cfg, info.get("repo") or a.repo, a.event, a.text, a.check, a.forward)
             code = 0
-            if a.task and not a.check:
+            if a.task and not a.check and (not gate or gate[1]):  # a state that could not be read records nothing
                 code, line = record_sync(a.task, a.event, out)
                 out.append(line)
             print("\n".join(out)); return code

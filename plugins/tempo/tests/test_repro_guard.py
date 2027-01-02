@@ -17,10 +17,12 @@ import tempfile
 import unittest
 from pathlib import Path
 
+import _agents
+
 PLUGIN = Path(__file__).resolve().parents[1]
-ORCHESTRATOR = PLUGIN / "skills" / "orchestrator" / "SKILL.md"
+ORCHESTRATOR = PLUGIN / "skills" / "orchestrator" / "references" / "bug.md"
 AUDIT = PLUGIN / "skills" / "orchestrator" / "scripts" / "tempo_audit.py"
-REPRODUCER = PLUGIN / "agents" / "reproducer.md"
+REPRODUCER = "reproducer"  # the agent, read with its Mode files
 TEMPLATE = PLUGIN / "skills" / "artifact-templates" / "templates" / "repro.md"
 
 REPRO_FILE = '''import unittest
@@ -58,8 +60,9 @@ def source_hash(text, name):
 
 
 def guard_line(path, start):
-    lines = [l for l in path.read_text(encoding="utf-8").splitlines() if l.startswith(start)]
-    assert len(lines) == 1, f"{path.name}: one line starting {start!r}"
+    text = _agents.text(path) if isinstance(path, str) else path.read_text(encoding="utf-8")
+    lines = [l for l in text.splitlines() if l.startswith(start)]
+    assert len(lines) == 1, f"{getattr(path, 'name', path)}: one line starting {start!r}"
     return lines[0]
 
 

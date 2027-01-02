@@ -3200,6 +3200,37 @@ class UsageReadings(Base):
         self.assertEqual(tempo_usage.readings()["five_hour"]["used_pct"], 100.0)
 
 
+    def test_the_use_is_read_from_unified_windows(self):
+        """#420: Claude Code 2.1.358 gives no top-level utilization, so a headless campaign had no reading."""
+        import tempo_usage
+        reset = self.clock + 3600
+        event = {"status": "allowed", "rateLimitType": "seven_day", "resetsAt": reset,
+                 "unifiedWindows": {"seven_day": {"utilization": 0.66, "resetsAt": reset, "status": "allowed"}}}
+        tempo_usage.record_events([event], self.clock)
+        got = tempo_usage.readings()
+        self.assertEqual((got["seven_day"]["used_pct"], got["seven_day"]["resets_at"]), (66.0, reset))
+        self.assertNotIn("five_hour", got)
+        # each window the event names, one it does not know and a damaged one left out
+        tempo_usage.record_events([{**event, "unifiedWindows": {
+            "seven_day": {"utilization": 0.67, "resetsAt": reset}, "five_hour": {"status": "rejected", "resetsAt": reset},
+            "other": {"utilization": 1}}}, {**event, "unifiedWindows": {"seven_day": None}},
+            {**event, "unifiedWindows": []}], self.clock + 1)
+        got = tempo_usage.readings()
+        self.assertEqual((got["seven_day"]["used_pct"], got["five_hour"]["used_pct"]), (67.0, 100.0))
+
+    def test_a_headless_run_that_ends_lets_the_next_node_start(self):
+        """#420: two nodes at once, one reading gone stale; the run that ends brings a fresh one."""
+        import tempo_usage
+        reset = self.clock + 86400
+        tempo_usage.store({"seven_day": {"used_pct": 60, "resets_at": reset}}, self.clock - 2400, "statusline")
+        self.campaign(self.plan([node("A"), node("B")]))
+        self.tick()
+        self.assertEqual(len(self.started()), 1)
+        tempo_usage.record_events([{"status": "allowed", "rateLimitType": "seven_day", "resetsAt": reset, "unifiedWindows": {
+            "seven_day": {"utilization": 0.66, "resetsAt": reset, "status": "allowed"}}}], self.clock)
+        self.tick()
+        self.assertEqual(len(self.started()), 2)
+
     def test_an_old_event_read_late_never_lowers_a_newer_reading(self):
         # worker B's status line read 97% two minutes ago; headless worker A ends now, and its only event (from its
         # start, 3 h ago, 40%) is stamped with the log's time: it must not stand in for the 97%

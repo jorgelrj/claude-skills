@@ -30,7 +30,7 @@ the agent, and on 2026-11-30 a QA agent's run stopped on it again and again (iss
 The hook runs first and its deny reason tells the agent how to rewrite it, so Jorge never sees it.
 An rm whose path starts with a variable that this same command assigns is denied too, ${NAME:?} or not: Claude Code
 follows the assignment and prompts all the same (#307, #257). The reason says to use the literal absolute path: create
-the folder in one call and remove it in a later one, or leave it.
+the folder in one call and remove it in a later one, or leave it (a browser profile is deleted, not left).
 
 It also denies a zsh expansion flag (`${(f)VAR}`) outside single quotes, comments and quoted heredoc bodies. Claude Code
 cannot read one and stops with a permission prompt (#307). The reason gives a `while read -r` rewrite. A nested zsh
@@ -1072,13 +1072,13 @@ def check(raw, broke=None, limit=None):
         return _deny(f"TEMPO guard: `{cdglob}` removes a glob after a cd. Claude Code cannot follow the cd, so it stops "
                      "`cd ... && rm -rf <glob>` with a \"Dangerous rm operation\" permission prompt even under bypassPermissions, "
                      "and the task waits until Jorge answers. Work in a fresh folder instead: run `mktemp -d` in a call "
-                     "of its own, use the path it prints, and remove it in a later call by that literal absolute path, or leave it. Only if Jorge asked for this exact rm, "
+                     "of its own, use the path it prints, and remove it in a later call by that literal absolute path, or leave it (a browser profile is deleted, not left). Only if Jorge asked for this exact rm, "
                      "put TEMPO_ALLOW_RM=1 in the command. Do not ask the user.")
     if rm:
         return _deny(f"TEMPO guard: `{rm}` deletes through a shell variable, and Claude Code stops such an rm with a permission "
                      "prompt that blocks the task until Jorge answers. `${NAME:?}` does not help for a variable set in the same "
                      "command. Write the literal absolute path instead: create the folder in one Bash call (`mktemp -d` alone "
-                     "prints the path), remove it in a later call by that literal absolute path, or leave it. Only if Jorge "
+                     "prints the path), remove it in a later call by that literal absolute path, or leave it (a browser profile is deleted, not left). Only if Jorge "
                      "asked for this exact rm, put TEMPO_ALLOW_RM=1 in the command. Do not ask the user.")
     if flag:
         return _deny(f"TEMPO guard: `{flag[:80]}` uses a zsh expansion flag or a nested expansion. Claude Code cannot read one and stops the command "

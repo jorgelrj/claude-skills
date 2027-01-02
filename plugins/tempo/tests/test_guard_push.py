@@ -2,6 +2,7 @@
 
 Run: python3 -m unittest discover -s <plugin>/tests -v
 """
+import ast
 import importlib.util
 import io
 import json
@@ -414,6 +415,128 @@ class TempoSession(unittest.TestCase):
             self.assertEqual(guard.tempo_bases(), {"develop"})
         with mock.patch.object(tempo_procs, "find_owner", return_value=8):
             self.assertIsNone(guard.tempo_bases())
+
+
+class GhStack(unittest.TestCase):
+    """gh stack push, submit, sync and link push branches (#416); the repo is on feat/x with a local main."""
+    def setUp(self):
+        self.repo = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, self.repo, True)
+        for args in (["init", "-q", "-b", "feat/x"], ["-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "--allow-empty", "-m", "i"],
+                     ["symbolic-ref", "refs/remotes/origin/HEAD", "refs/remotes/origin/main"], ["branch", "main"]):
+            subprocess.run(["git", *args], cwd=self.repo, check=True)
+
+    def bad(self, command, bases=frozenset({"develop"})):
+        return guard.bad_pushes(command, self.repo, bases=None if bases is None else set(bases))
+
+    def tempo_branch(self):
+        subprocess.run(["git", "branch", "tempo/x-wo-01"], cwd=self.repo, check=True)
+
+    def test_the_safety_row_names_the_gh_stack_pushes(self):
+        tree = ast.parse(HOOK.read_text(encoding="utf-8"))
+        strings = {n.value for n in ast.walk(tree) if isinstance(n, ast.Constant) and isinstance(n.value, str)}
+        covered = {s for s in strings if guard.stack_command(["gh", "stack", s])[0] == s}
+        self.assertLessEqual({"push", "submit", "sync", "link"}, covered)
+        doc = (HOOK.parents[1] / "docs" / "safety.md").read_text(encoding="utf-8")
+        row = next(line for line in doc.splitlines() if line.startswith("| `guard_bash.py`: push guard"))
+        for sub in sorted(covered):
+            with self.subTest(sub=sub):
+                self.assertIn(f"`gh stack {sub}`", row)
+
+    def test_gh_stack_in_a_session(self):
+        for command in (
+            "gh stack push",
+            "gh stack submit --auto",
+            "gh stack sync --prune",
+            "gh stack push --remote upstream",
+            "gh stack --remote upstream push",
+            "gh -R o/r stack push",
+            "gh --repo o/r stack submit",
+            "GH_TOKEN=x gh stack sync",
+            "timeout 60 gh stack push",
+            "/usr/local/bin/gh stack push",
+            "sh -c 'gh stack sync'",
+            "cd . && gh stack push",
+            "echo x | xargs gh stack push",
+            "find . -exec gh stack sync \\;",
+        ):
+            with self.subTest(command=command):
+                said = self.bad(command)
+                self.assertEqual(len(said), 1, said)
+                self.assertIn("git push --force-with-lease origin <branch>", said[0])
+        for sub in ("push", "submit", "sync"):
+            said = self.bad(f"gh stack {sub}")[0]
+            self.assertTrue(said.startswith(f"gh stack {sub} ("), said)
+            self.assertEqual("tempo_stack.py link --prs" in said, sub == "submit", said)
+
+    def test_gh_stack_link(self):
+        for command, denied in (
+            ("gh stack link feat/a develop", True),
+            ("gh stack link main feat/a", True),  # origin's default branch
+            ("gh stack link feat/a tempo/x", True),
+            ("gh stack link feat/a refs/heads/tempo/x", True),
+            ("gh stack link $B feat/a", True),
+            ("gh stack link `cat b` feat/a", True),
+            ("gh stack link --remote $R feat/a", True),
+            ("cd $WT && gh stack link feat/a", True),
+            ("env -C $WT gh stack link feat/a", True),
+            ("export GIT_DIR=$G; gh stack link feat/a", True),
+            ("GIT_DIR=$G gh stack link feat/a", True),
+            ("echo feat/a | xargs gh stack link", True),
+            ("gh stack link --base develop feat/a feat/b", False),
+            ("gh stack link --base=develop --open feat/a feat/b", False),
+            ("gh stack link --remote origin feat/a feat/b", False),
+            ("gh stack link 10 20", False),
+            ("gh stack link https://github.com/o/r/pull/10 https://github.com/o/r/pull/20", False),
+        ):
+            with self.subTest(command=command):
+                self.assertEqual(bool(self.bad(command)), denied)
+
+    def test_gh_stack_outside_a_session(self):
+        for command in ("gh stack push", "gh stack submit", "gh stack sync", "gh stack link main feat/a",
+                        "find . -exec gh stack push \\;"):
+            with self.subTest(command=command, tempo=False):
+                self.assertEqual(self.bad(command, None), [])
+        self.assertTrue(self.bad("gh stack link tempo/x feat/a", None))
+        self.assertEqual(self.bad("find . -execdir gh stack push \\;", None),
+                         ["gh stack push under find -execdir (each found directory's tempo/ branches)"])
+        self.tempo_branch()
+        for sub in ("push", "submit", "sync"):
+            with self.subTest(sub=sub, tempo=True):
+                said = self.bad(f"gh stack {sub}", None)
+                self.assertEqual(len(said), 1, said)
+                self.assertIn("tempo/x-wo-01", said[0])
+                self.assertIn("git push --force-with-lease origin <branch>", said[0])
+        self.assertTrue(self.bad("gh stack link tempo/x feat/a", None))
+        self.assertEqual(self.bad("gh stack link main feat/a", None), [])
+        other = tempfile.mkdtemp()  # the repo the command runs in counts, not the session's folder
+        self.addCleanup(shutil.rmtree, other, True)
+        for command in (f"cd {self.repo} && gh stack push", f"GIT_DIR={self.repo}/.git gh stack push",
+                        f"env -C {self.repo} gh stack push"):
+            with self.subTest(command=command):
+                self.assertTrue(guard.bad_pushes(command, other))
+
+    def test_gh_stack_reads_pass(self):
+        self.tempo_branch()
+        for command in (
+            "gh stack view", "gh stack view --json", "gh stack init feat/a", "gh stack add feat/b",
+            "gh stack checkout 7", "gh stack rebase", "gh stack modify", "gh stack unstack", "gh stack merge --yes",
+            "gh stack push --help", "gh stack submit -h", "gh stack link --help", "gh stack --help",
+            "gh stack", "gh pr view 12", "gh stack add push", "echo 'gh stack push'",
+        ):
+            for bases in (frozenset({"develop"}), None):
+                with self.subTest(command=command, bases=bases):
+                    self.assertEqual(self.bad(command, bases), [])
+
+    def test_find_blocks_keep_the_push(self):
+        for command in (
+            "find . -exec gh stack view {} + -exec git push origin develop \\;",
+            "find . -exec gh stack link a {} + -exec git push origin develop \\;",
+            "find . -exec git push origin develop {} + -exec gh stack push \\;",
+        ):
+            with self.subTest(command=command):
+                self.assertEqual(self.bad(command), ["develop, the base branch"])
+        self.assertTrue(self.bad("find . -exec echo {} + -exec gh stack push \\;"))
 
 
 if __name__ == "__main__":

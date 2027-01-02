@@ -21,7 +21,7 @@ sys.path.insert(0, str(PLUGIN / "skills" / "orchestrator" / "scripts"))
 import state_seed  # noqa: E402
 import tempo_procs  # noqa: E402
 sys.path.insert(0, str(Path(__file__).resolve().parent))  # session_owner.py
-from session_owner import register  # noqa: E402
+from session_owner import owners, register  # noqa: E402
 
 
 class Reorient(unittest.TestCase):
@@ -75,12 +75,38 @@ class Reorient(unittest.TestCase):
         text = self.context(self.run_hook())
         self.assertIn("- T-001 (", text)
         self.assertIn("stage REVIEW", text)
-        self.assertIn("§3.10", text)
-        self.assertIn("§2 and §4", text)
+        line = next(x for x in text.splitlines() if x.startswith("- T-001 ("))
+        self.assertNotIn("§", line)  # the engine has a rule for the stage: no section is left to read
+        self.assertIn("tempo_next.py", line)
+        self.assertIn("skills/orchestrator/references/after-stage.md", line)
         self.assertIn(f"tempo_state.py show {d.as_posix()}", text)
         self.assertNotIn("state.md", text)
         self.assertIn("Next action: REVIEW round 2", text)
         self.assertIn("skills/orchestrator/SKILL.md", text)
+
+    def test_the_note_names_the_command_of_the_next_action(self):
+        d = self.task("T-001", "REVIEW", next="REVIEW round 2")
+        text = self.context(self.run_hook())
+        script = PLUGIN / "skills" / "orchestrator" / "scripts" / "tempo_next.py"
+        self.assertIn(f"Then run `python3 {script.as_posix()} {d.as_posix()}` and do the one action it prints.", text)
+        self.assertLess(text.index("Agents in flight keep running: a compaction is not a restart, so send them no "
+                                   "message for it."), text.index("- T-001 ("))
+
+    def test_a_claimed_folder_of_this_session_is_named(self):
+        """A claimed folder that only lies in the checkout gets no line; one that this session registered gets one."""
+        lies = state_seed.seed_claim(self.repo / ".tempo", "T-002", 424242)
+        self.assertEqual(self.run_hook(), "")
+        mine = state_seed.seed_claim(self.tmp / "other" / ".tempo", "T-009", 424242)
+        env = mock.patch.dict(os.environ, {"TEMPO_OWNER": os.environ.get("TEMPO_OWNER") or "424242"})
+        env.start()
+        self.addCleanup(env.stop)
+        self.assertTrue(owners(os.environ))
+        register(self.cache, [mine], dict(os.environ))
+        text = self.context(self.run_hook())
+        script = PLUGIN / "skills" / "orchestrator" / "scripts" / "tempo_next.py"
+        self.assertIn(f"- T-009 ({mine.as_posix()}): claimed, with no state yet. Run `python3 {script.as_posix()} "
+                      f"{mine.as_posix()}`: it prints the `init` that is owed. The request is in this conversation.", text)
+        self.assertNotIn(lies.as_posix(), text)
 
     def test_report_only_flows_name_their_own_sections(self):
         """A /tempo:qa task sits at stage QA and a /tempo:investigate task at INVESTIGATE, but they run under
@@ -89,11 +115,14 @@ class Reorient(unittest.TestCase):
         self.task("INV-AV-2", "INVESTIGATE", flow="INV")
         self.task("T-003", "QA", flow="FEATURE")
         lines = {l.split(" ")[1]: l for l in self.context(self.run_hook()).splitlines() if l.startswith("- ")}
-        self.assertIn("§12 and §2", lines["QA-AV-1"])
+        self.assertIn("§12 and §4", lines["QA-AV-1"])
         self.assertNotIn("§3.11", lines["QA-AV-1"])
-        self.assertIn("§13 and §2", lines["INV-AV-2"])
+        self.assertIn("§13 and §4", lines["INV-AV-2"])
         self.assertNotIn("§3.3", lines["INV-AV-2"])
-        self.assertIn("§3.11 and §2", lines["T-003"])
+        self.assertNotIn("§", lines["T-003"])  # the feature flow's QA is answered by its rule
+        self.assertIn("tempo_next.py", lines["T-003"])
+        for line in lines.values():
+            self.assertIn("references/after-stage.md", line)
 
     def test_ended_tasks_get_no_note(self):
         self.task("T-001", "DONE", "DONE")
@@ -106,11 +135,32 @@ class Reorient(unittest.TestCase):
         self.assertEqual(self.run_hook(), "")
 
     def test_waiting_task_names_its_question(self):
-        self.task("T-001", "SPEC", "WAITING-ON-JORGE", waiting="esc-1.md", explain=True, autopilot=True)
+        self.task("T-001", "REVIEW", "WAITING-ON-JORGE", waiting="esc-1.md", autopilot=True)
         text = self.context(self.run_hook())
-        self.assertIn("§3.6, §3.7, §3.6.1, §4.5", text)
+        self.assertNotIn("§3.10", text)
+        self.assertIn("that command says how to ask again", text)
         self.assertIn("waits on Jorge", text)
         self.assertIn("esc-1.md", text)
+
+    def test_a_waiting_task_of_a_stage_that_is_read_is_asked_again_by_the_next_script(self):
+        self.task("W-1", "JOINT-QA", "WAITING-ON-JORGE", waiting="esc-1.md")
+        text = self.context(self.run_hook())
+        line = next(x for x in text.splitlines() if x.startswith("- W-1 "))
+        self.assertIn("§6.7 and §4", line)
+        self.assertIn("that command says how to ask again", line)
+        self.assertNotIn("§4.2", line)
+
+    def test_a_stage_the_next_script_has_a_rule_for_names_no_section(self):
+        self.task("T-001", "SPEC", "WAITING-ON-JORGE", waiting="esc-1.md", explain=True, autopilot=True)
+        self.task("T-002", "BUILD")
+        lines = [x for x in self.context(self.run_hook()).splitlines() if x.startswith("- ")]
+        self.assertEqual(len(lines), 2)
+        for line in lines:
+            self.assertNotIn("§", line)
+            self.assertIn("tempo_next.py", line)
+            self.assertIn("references/after-stage.md", line)
+        self.assertIn("waits on Jorge", lines[0])
+        self.assertIn("esc-1.md", lines[0])
 
     def test_a_fast_task_is_sent_to_the_fast_lane_file(self):
         self.task("T-001", "BUILD", fast=True)
@@ -122,7 +172,7 @@ class Reorient(unittest.TestCase):
         self.task("T-001", "CI-WAIT")
         self.task("W-1", "JOINT-QA", root=self.tmp)
         text = self.context(self.run_hook(cwd=self.repo / "src"))
-        self.assertIn("§3.12.1", text)
+        self.assertNotIn("§3.12", text)
         self.assertIn("§6.7", text)
         self.assertLess(text.index("- T-001 ("), text.index("- W-1 ("))  # nearest first
 
@@ -140,13 +190,14 @@ class Reorient(unittest.TestCase):
         self.task("W-1", "REPOS", root=self.tmp)
         lines = {l.split(" ")[1]: l for l in self.context(self.run_hook()).splitlines() if l.startswith("- ")}
         found = {t: re.findall(r"/references/([\w-]+\.md)", l) for t, l in lines.items()}
-        self.assertEqual(found, {"QA-AV-1": ["standalone-qa.md"], "T-002": [], "T-003": ["ci-rounds.md"], "T-004": ["stacked.md"],
-                                 "W-1": ["workspaces.md"]})
+        self.assertEqual(found, {t: ["after-stage.md", *more] for t, more in {
+            "QA-AV-1": ["standalone-qa.md"], "T-002": [], "T-003": ["ci-rounds.md"], "T-004": ["stacked.md"],
+            "W-1": ["workspaces.md"]}.items()})
 
     def test_only_on_compact(self):
         self.task("T-001", "BUILD")
         self.assertEqual(self.run_hook(source="startup"), "")
-        self.assertIn("§3.8", self.context(self.run_hook(source="compact")))
+        self.assertIn("stage BUILD", self.context(self.run_hook(source="compact")))
 
     def test_session_registry_wins_over_the_checkout(self):
         owner = tempo_procs.find_owner()

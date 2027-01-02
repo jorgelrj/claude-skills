@@ -33,6 +33,11 @@ class ReportBase(unittest.TestCase):
     def setUp(self):
         self.tmp = Path(tempfile.mkdtemp()).resolve()
         self.addCleanup(shutil.rmtree, self.tmp, True)
+        home = str(self.tmp / "home")  # no test reads the real user config file
+        env = mock.patch.dict(os.environ, {"HOME": home, "USERPROFILE": home,
+                                           "XDG_CONFIG_HOME": str(self.tmp / "xdg")})
+        env.start()
+        self.addCleanup(env.stop)
         self.repo = self.tmp / "acme-billing"
         self.repo.mkdir()
         git(self.repo, "init", "-q", "-b", "feature/ACME-77-invoices")
@@ -153,6 +158,177 @@ class ScrubTests(ReportBase):
     def test_redact_placeholders(self):
         txt = tempo_report.redact(f"{tempo_report.HOME}/a {tempo_report.PLUGIN_ROOT}/b", self.repo)
         self.assertEqual(txt, "<home>/a <plugin>/b")
+
+
+class ConfigFilePatterns(ReportBase):
+    """The patterns of every config file that applies to the repo are added to the scrub."""
+
+    def write(self, path, text, data=None):
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(data if data is not None else text.encode("utf-8"))
+
+    def pattern(self, prefix):
+        return "task:\n  ticket_pattern: '\\b(%s_\\d+)\\b'\n" % prefix
+
+    def config_files(self):
+        return {"user": self.tmp / "xdg" / "tempo" / "config.yaml",
+                "workspace": self.tmp / ".tempo" / "workspace.yaml",
+                "local": self.repo / ".tempo" / "config.local.yaml",
+                "package": self.repo / "packages" / "api" / ".tempo" / "config.yaml"}
+
+    def keys(self, body, repo=None):
+        repo = repo or self.repo
+        hits = tempo_report.scrub_check(body, tempo_report.git_root(repo), tempo_report.find_tempo_root(repo),
+                                        "o/r", start=repo)
+        return {t for k, t in hits if k == "ticket key"}
+
+    def run_file(self, body, repo=None):
+        gh = self.tmp / "bin" / "gh"
+        self.write(gh, "#!/bin/sh\necho PUBLIC\n")
+        gh.chmod(0o755)
+        bf = self.tmp / "body.md"
+        bf.write_text(body, encoding="utf-8")
+        env = {**os.environ, "PATH": f"{gh.parent}{os.pathsep}{os.environ['PATH']}"}
+        p = subprocess.run([sys.executable, str(SCRIPT), "file", "--title", "t", "--body-file", str(bf),
+                            "--target", "o/r", "--repo", str(repo or self.repo), "--dry-run"],
+                           capture_output=True, text=True, env=env)
+        self.assertNotIn("Traceback", p.stderr)
+        return p
+
+    def test_a_config_file_that_cannot_be_read_keeps_the_other_patterns(self):
+        body = "repo_1 user_2 workspace_3 local_4 package_5"
+        for broken in ("user", "workspace", "local", "package"):
+            for how in ("missing", "folder", "no permission", "not utf-8"):
+                with self.subTest(file=broken, how=how):
+                    files = self.config_files()
+                    self.write(self.repo / ".tempo" / "config.yaml", self.pattern("repo"))
+                    for name, path in files.items():
+                        self.write(path, self.pattern("user" if name == "user" else name))
+                    text = self.pattern(broken)
+                    want = {"repo_1", "user_2", "workspace_3", "local_4", "package_5"}
+                    gone = {"user": "user_2", "workspace": "workspace_3", "local": "local_4",
+                            "package": "package_5"}[broken]
+                    path = files[broken]
+                    if how == "not utf-8":
+                        self.write(path, "", data=b"# caf\xe9\n" + text.encode("utf-8"))
+                    elif how == "no permission":
+                        path.chmod(0)
+                        if os.access(path, os.R_OK):
+                            path.chmod(0o644)
+                            self.skipTest("chmod 000 does not stop a read here")
+                        want.discard(gone)
+                    else:
+                        path.unlink()
+                        if how == "folder":
+                            path.mkdir()
+                        want.discard(gone)
+                    p = self.run_file(body)
+                    if path.is_dir():
+                        path.rmdir()
+                    elif path.exists():
+                        path.chmod(0o644)
+                    self.assertEqual(p.returncode, 1, p.stdout + p.stderr)
+                    found = {x.split("ticket key: ")[1] for x in p.stdout.splitlines() if "ticket key: " in x}
+                    self.assertEqual(found, want)
+
+    def test_the_repo_config_that_is_not_utf_8_keeps_its_pattern(self):
+        self.write(self.repo / ".tempo" / "config.yaml", "",
+                   data=b"# caf\xe9\n" + self.pattern("repo").encode("utf-8"))
+        self.write(self.config_files()["user"], self.pattern("user"))
+        p = self.run_file("repo_1 user_2")
+        self.assertIn("SCRUB: ticket key: repo_1", p.stdout)
+        self.assertIn("SCRUB: ticket key: user_2", p.stdout)
+
+    def test_a_pattern_elsewhere_adds_to_the_default_shape(self):
+        (self.repo / ".tempo" / "config.yaml").unlink()
+        self.write(self.config_files()["user"], self.pattern("user"))
+        self.assertEqual(self.keys("user_3 ACME-77 UTF-8 #165 T-001"), {"user_3", "ACME-77"})
+
+    def test_trailing_comment_and_null(self):
+        user = self.config_files()["user"]
+        (self.repo / ".tempo" / "config.yaml").unlink()
+        self.write(user, 'task:\n  ticket_pattern: "\\\\b(user_\\\\d+)\\\\b"  # jira\n')
+        self.assertEqual(self.keys("user_3 ACME-77"), {"user_3", "ACME-77"})
+        for null in ("", "  ", "null", "~", "''", "null  # none", "# none", "'x*'"):
+            with self.subTest(null):
+                self.write(user, f"task:\n  ticket_pattern: {null}\n")
+                self.assertEqual(self.keys("the null value, ACME-77"), {"ACME-77"})
+        self.write(user, self.pattern("user"))
+        for null in ("", "null", "~", "null  # none", "# none"):
+            with self.subTest(repo=null):
+                self.write(self.repo / ".tempo" / "config.yaml", f"task:\n  ticket_pattern: {null}\n")
+                self.assertLessEqual({"user_3", "ACME-77"}, self.keys("user_3 ACME-77"))
+        self.write(self.repo / ".tempo" / "config.yaml", "task:\n  ticket_pattern: [A-Z]+-\\d+  # jira\n")
+        self.assertEqual(self.keys("ABC-12"), {"ABC-12"})
+
+    def test_a_comment_that_breaks_the_value_as_written_keeps_the_default_shape(self):
+        for comment in ("# jira (*)", "# jira :("):
+            with self.subTest(comment):
+                self.write(self.repo / ".tempo" / "config.yaml",
+                           f'task:\n  ticket_pattern: "\\\\b(ACME-\\\\d+)\\\\b"  {comment}\n')
+                self.assertEqual(self.keys("ACME-1 OTHER-12"), {"ACME-1", "OTHER-12"})
+
+    def test_other_yaml_forms_add_their_pattern(self):
+        forms = {"flow map": r"task: {ticket_pattern: '\b(user_\d+)\b'}",
+                 "flow map in a list": r"""  - {type: jira, "ticket_pattern": "\\b(user_\\d+)\\b"}  # jira""",
+                 "trackers in one line": r"task: {trackers: [{type: jira, ticket_pattern: '\b(user_\d+)\b'}]}",
+                 "double-quoted key": "task:\n  " + r""""ticket_pattern": '\b(user_\d+)\b'""",
+                 "single-quoted key": "task:\n  " + r"""'ticket_pattern': '\b(user_\d+)\b'  # jira""",
+                 "plain value before a comment": r"task: {ticket_pattern: user_\d+ # jira}",
+                 "'' escape": "task:\n  " + r"""ticket_pattern: '\b(user''?_?\d+)\b'"""}
+        user, own = self.config_files()["user"], self.repo / ".tempo" / "config.yaml"
+        for name, text in forms.items():
+            with self.subTest(name, file="user"):
+                own.unlink(missing_ok=True)
+                self.write(user, text + "\n")
+                self.assertEqual(self.keys("user_3 ACME-77"), {"user_3", "ACME-77"})
+            with self.subTest(name, file="repo"):
+                user.unlink()
+                self.write(own, text + "\n")
+                self.assertEqual(self.keys("user_3 ACME-77"), {"user_3", "ACME-77"})
+
+    def test_a_pattern_that_can_match_nothing_still_flags_what_it_does_match(self):
+        self.write(self.config_files()["user"], "task:\n  ticket_pattern: '(?:user_\\d+)?'\n")
+        self.assertEqual(self.keys("see user_3 and ACME-77"), {"user_3", "ACME-77"})
+
+    def test_a_package_run_keeps_the_default_shape_when_the_tops_value_compiles_only_without_its_comment(self):
+        self.write(self.repo / ".tempo" / "config.yaml",
+                   'task:\n  ticket_pattern: "\\\\b(user_\\\\d+)\\\\b"  # jira (*)\n')
+        package = self.config_files()["package"]
+        self.write(package, self.pattern("package"))
+        p = self.run_file("package_5 OTHER-12", package.parents[1])
+        self.assertIn("SCRUB: ticket key: OTHER-12", p.stdout)
+
+    def test_the_repo_pattern_that_matches_nothing_still_refuses_the_body(self):
+        self.write(self.repo / ".tempo" / "config.yaml", "task:\n  ticket_pattern: 'x*'\n")
+        p = self.run_file("ACME-77")
+        self.assertEqual(p.returncode, 1, p.stdout + p.stderr)
+        self.assertIn("SCRUB: ticket key: ", p.stdout)
+
+    def test_a_package_pattern_does_not_drop_the_default_shape_of_the_repo(self):
+        (self.repo / ".tempo" / "config.yaml").unlink()
+        package = self.config_files()["package"]
+        self.write(package, self.pattern("package"))
+        self.assertEqual(self.keys("package_5 ACME-77", package.parents[1]), {"package_5", "ACME-77"})
+
+    def test_a_linked_worktree_reads_the_main_checkouts_local_file(self):
+        self.write(self.config_files()["local"], self.pattern("local"))
+        worktree = self.tmp / "linked"
+        git(self.repo, "worktree", "add", "-q", str(worktree))
+        p = self.run_file("local_4", worktree)
+        self.assertEqual(p.returncode, 1, p.stdout + p.stderr)
+        self.assertIn("SCRUB: ticket key: local_4", p.stdout)
+
+    def test_it_needs_the_standard_library_only(self):
+        blocked = self.tmp / "blocked"
+        for name in ("yaml", "jsonschema"):
+            self.write(blocked / f"{name}.py", "raise ImportError('blocked')\n")
+        self.write(self.config_files()["user"], self.pattern("user"))
+        with mock.patch.dict(os.environ, {"PYTHONPATH": str(blocked)}):
+            p = self.run_file("user_3 ACME-77")
+        self.assertEqual(p.returncode, 1, p.stdout + p.stderr)
+        self.assertNotIn("ModuleNotFoundError", p.stderr)
+        self.assertIn("SCRUB: ticket key: ACME-77", p.stdout)
 
 
 class FileTests(ReportBase):

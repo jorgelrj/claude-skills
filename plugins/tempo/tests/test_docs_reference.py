@@ -85,6 +85,59 @@ class ReferenceRowsTest(unittest.TestCase):
         self.assertEqual(sorted(listed - agents - skills), [], "rows in docs/internals.md for files that do not exist")
 
 
+class ModeRows(unittest.TestCase):
+    """docs/internals.md names each Mode file in the row of its agent."""
+
+    def test_each_mode_file_is_in_the_row_of_its_agent(self):
+        text = (DOCS / "internals.md").read_text(encoding="utf-8")
+        files = {p.name for p in (PLUGIN / "modes").glob("*.md")}
+        for name in sorted(files):
+            row = next((x for x in text.splitlines() if x.startswith(f"| `agents/{name.split('-')[0]}.md` |")), "")
+            self.assertIn(f"`modes/{name}`", row, name)
+        self.assertEqual(sorted(set(re.findall(r"modes/([a-z-]+\.md)", text)) - files), [],
+                         "docs/internals.md names a Mode file that does not exist")
+
+
+class Design(unittest.TestCase):
+    """The figures of docs/tempo-engine-design.md are those of the files."""
+
+    def setUp(self):
+        self.text = (REPO / "docs" / "tempo-engine-design.md").read_text(encoding="utf-8")
+        self.skill = (PLUGIN / "skills" / "orchestrator" / "SKILL.md").read_text(encoding="utf-8")
+
+    def test_every_piece_is_built(self):
+        line = self.text.splitlines()[2]
+        self.assertIn("N22, N23, N24, N25 and `brief-source` are built", line)
+        self.assertNotIn("is not", line.split("`docs/")[0])
+
+    def test_the_size_of_the_skill_is_the_size_of_the_file(self):
+        said = re.search(r"The skill is now ([\d,]+) characters", self.text)
+        self.assertIsNotNone(said)
+        self.assertEqual(int(said[1].replace(",", "")), len(self.skill))
+
+    def test_each_part_of_the_skill_has_its_size(self):
+        parts = {p.split("\n")[0]: len(p) for p in re.split(r"(?m)^(?=#{2,3} )", self.skill)}
+
+        def size(*starts):
+            return sum(n for head, n in parts.items() if head.startswith(starts))
+
+        rows = {c[1].strip(): c[3].strip() for c in
+                (x.split("|") for x in self.text.splitlines() if x.startswith("| ")) if len(c) == 5}
+        for part, *heads in (("the preamble", "---"), ("section 0", "## 0 "), ("the start block", "## 1 "),
+                             ("how to run the loop", "## The loop"), ("section 4:", "## 4 "), ("section 4.5", "### 4.5 "),
+                             ("section 5", "## 5 "), ("section 8", "## 8 "), ("sections 6, 12", "## 6 ", "## 12 ", "## 13 ")):
+            said = next((v for k, v in rows.items() if k.startswith(part)), None)
+            self.assertIsNotNone(said, part)
+            self.assertEqual(int(said.replace(",", "")), size(*heads), part)
+
+    def test_the_replay_of_n25_has_its_totals(self):
+        self.assertIn("### Result for N25", self.text)
+        result = self.text.split("### Result for N25", 1)[1].split("\n## ", 1)[0]
+        rows = [x.split("|")[1:-1] for x in result.splitlines() if re.match(r"\| [A-Z]", x) and "AGREES" not in x]
+        self.assertEqual(len(rows), 12)
+        self.assertEqual([sum(int(r[i]) for r in rows) for i in range(1, 5)], [1974, 0, 0, 3331])
+
+
 class LinksTest(unittest.TestCase):
     def pages(self):
         return [PLUGIN / "README.md", PLUGIN / "CHANGELOG.md", *sorted(DOCS.glob("*.md"))]

@@ -863,7 +863,7 @@ class Integrate:
         result = "FAIL" if self.returned else "PASS"
         what = "NONE: no code paths (docs only)" if bars == "NONE" else f"AFFECTED ({a.kind}): {', '.join(packages)}"
         L = [f"# Integration Report: {self.d.name}", f"Inputs: {orders} · Issued by: tempo_integrate.py", "",
-             "## 1 Branch", f"- Integration branch: {a.task_branch}", f"- Base: {a.base_branch} at {a.base}", f"- Tested since: {self.since}", "",
+             "## 1 Branch", f"- Integration branch: {a.task_branch}", f"- Base: {a.base_branch} at {a.base}", f"- Head: {self.head}", f"- Tested since: {self.since}", "",
              "## 2 Merged orders", *([f"- {n}: {b} merged at {tip}" for n, b, tip in self.merged] or ["- NIL"]), "",
              "## 3 Conflicts", *([f"- {x}" for x in self.edits] or ["- NIL"]), "",
              "## 4 Verification", f"- Bars: {what}"]

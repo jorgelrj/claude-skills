@@ -3,12 +3,16 @@
 
 Compaction keeps a summary of the conversation, not the orchestrator skill's rules for the stage a task is in. A run
 that goes on from the summary alone can skip a check the stage owes. This hook adds one context note per open task:
-its stage and status, the orchestrator SKILL.md sections that stage runs under (plus §2, after every stage, and §4,
-gates and escalations), the files under references/ that hold the sections of a rare case, the command that shows its state and its next action.
+its stage and status, the orchestrator SKILL.md sections that stage runs under (plus §4, gates and escalations), the
+files under references/ (after-stage.md, and those that hold what its sections cite), the command that shows its state,
+the tempo_next.py command that prints its one next action, and its next action. A stage that tempo_next.py has a rule
+for names no section: the session is sent to that command. The sections and files are those of tempo_flow.py, the only
+place that holds the Sections map. A claimed folder with no state gets a line with the
+tempo_next.py command when this session registered it.
 
 Which tasks: the open ones this session registered (tempo_procs.py's session registry); when it has none, the open
 ones under the .tempo/ folders of the working directory and the folders above it. An ended task (DONE, FAILED,
-ABORTED) gets no note.
+ABORTED) gets no note, and a claimed folder that only lies in the checkout gets none either.
 
 It also shows what waits on the person, so that a question asked before the compaction is not lost with it: the waiting
 list as its stored rows have it (tempo_asks.py), at most five, to the person and to the model, and the campaign this
@@ -22,7 +26,7 @@ fires on compact: each prints its own JSON, and Claude Code shows both.
 """
 import json
 import os
-import re
+import shlex
 import sys
 from pathlib import Path
 
@@ -31,22 +35,16 @@ PLUGIN = HERE.parent
 SCRIPTS = PLUGIN / "skills" / "orchestrator" / "scripts"
 SKILL = PLUGIN / "skills" / "orchestrator" / "SKILL.md"
 REFERENCES = SKILL.parent / "references"
+NEXT = SCRIPTS / "tempo_next.py"
 ENDED = {"DONE", "FAILED", "ABORTED", "DROPPED"}
 
-# The orchestrator SKILL.md sections each stage runs under.
-SECTIONS = {
-    "TRIAGE": ["3.1"], "EXPLORE": ["3.2"], "INVESTIGATE": ["3.3"], "REPRODUCE": ["3.4"], "ROOT-CAUSE": ["3.5"],
-    "SPEC": ["3.6", "3.7"], "HANDOFF": ["3.7"], "PLAN": ["6.5"], "PLANNED": ["3.13", "3.14"], "SLICES": ["9"],
-    "BUILD": ["3.8"], "INTEGRATE": ["3.9"], "REVIEW": ["3.10"], "QA": ["3.11"], "SHIP": ["3.12"],
-    "CI-WAIT": ["3.12.1"], "REPOS": ["6.6"], "JOINT-QA": ["6.7"],
-}
-# Report-only flows run under their own sections, whatever the stage name (/tempo:qa, /tempo:investigate).
-FLOW_SECTIONS = {"QA": ["12"], "INV": ["13"]}
 MAX_TASKS = 5
 
 
 def access():
     sys.path.insert(0, str(SCRIPTS))
+    import tempo_flow  # noqa: F401 - here, so that the functions below only fetch them
+    import tempo_next  # noqa: F401 - main() calls this before it reads stdin: on Windows its import sets the encoding
     import tempo_state
     return tempo_state
 
@@ -60,6 +58,15 @@ def load(d):
         return None
 
 
+def claimed(d):
+    """Whether `d` is a claimed folder with no state; False too for one that cannot be read."""
+    tempo_state = access()
+    try:
+        return tempo_state.claimed(d)
+    except tempo_state.StoreError:
+        return False
+
+
 def checkout_tasks(cwd):
     """The folders under .tempo/ in cwd and every folder above it, nearest first."""
     out = []
@@ -71,7 +78,8 @@ def checkout_tasks(cwd):
 
 
 def open_tasks(cwd, raw):
-    """[(folder, state)] of the open tasks to name: the session's, else those of the checkouts above `cwd`."""
+    """[(folder, state)] of the open tasks to name: the session's, else those of the checkouts above `cwd`. The state
+    is None for a claimed folder of the session's own list."""
     tempo_state = access()
     import tempo_procs
     with tempo_state.short_waits():
@@ -85,7 +93,10 @@ def open_tasks(cwd, raw):
                 continue
             seen.add(key)
             s = load(d)
-            if not s or (s.get("status") or "RUNNING") in ENDED or s.get("stage") == "DONE":
+            if not s:
+                if not (mine and claimed(d)):
+                    continue
+            elif (s.get("status") or "RUNNING") in ENDED or s.get("stage") == "DONE":
                 continue
             out.append((d, s))
             if len(out) == MAX_TASKS:
@@ -93,48 +104,24 @@ def open_tasks(cwd, raw):
         return out
 
 
-def sections(s):
-    secs = list(FLOW_SECTIONS.get(s.get("flow")) or SECTIONS.get(s.get("stage"), []))
-    if s.get("overlap"):  # review and QA run beside the integrate (3.9.1)
-        secs += [x for x in ("3.10", "3.11") if x not in secs]
-    if s.get("explain") and s.get("stage") in ("SPEC", "HANDOFF", "TRIAGE", "EXPLORE", "ROOT-CAUSE"):
-        secs.append("3.6.1")
-    if s.get("mode") == "PLAN-ONLY" and "3.13" not in secs:
-        secs.append("3.13")
-    if s.get("autopilot"):
-        secs.append("4.5")
-    return secs
-
-
-def reference(sec):
-    """The file under references/ that holds the section `sec`, "" when SKILL.md itself does."""
-    held = re.compile(rf"^(?:#+ )?{re.escape(sec)} ", re.M)
-    return next((p.name for p in sorted(REFERENCES.glob("*.md")) if held.search(p.read_text(encoding="utf-8"))), "")
-
-
-def references(s, secs):
-    """The files under references/ this task goes on with: its sections' own, and those its state calls for."""
-    out = [reference(x) for x in secs]
-    if s.get("stage") == "CI-WAIT" and not (s.get("next") or "").startswith("CI-WAIT: watch"):
-        out.append("ci-rounds.md")
-    if s.get("fast"):
-        out.append("fast-lane.md")
-    if s.get("below"):
-        out.append("stacked.md")
-    if len(s.get("prs") or []) > 1:
-        out.append("several-prs.md")
-    return [x for x in dict.fromkeys(out) if x]
-
-
-def note(d, s):
-    secs = sections(s)
-    where = ", ".join(f"§{x}" for x in secs) + (" and " if secs else "")
-    files = "".join(f", {(REFERENCES / x).as_posix()}" for x in references(s, secs))
+def note(d, s, held):
+    """The line of one task. `held`: tempo_next.held(). `s` is None for a claimed folder."""
+    import tempo_flow
+    command = f"`python3 {shlex.quote(NEXT.as_posix())} {shlex.quote(d.as_posix())}`"
+    if s is None:
+        return (f"- {d.name} ({d.as_posix()}): claimed, with no state yet. Run {command}: it prints the `init` that is "
+                "owed. The request is in this conversation.")
+    moved = tempo_flow.has_rule(s)
+    secs = [] if moved else tempo_flow.sections(s)
+    named = [f"§{x}" for x in secs if x not in tempo_flow.REMOVED]
+    where = [] if moved else [f"{', '.join(named)} and §4" if named else "§4"]
+    where += [(REFERENCES / x).as_posix() for x in tempo_flow.references(s, secs, held)]
     line = (f"- {s.get('task') or d.name} ({d.as_posix()}): stage {s.get('stage')}, status {s.get('status')}. "
-            f"Re-read {where}§2 and §4{files}, and run `python3 {(SCRIPTS / 'tempo_state.py').as_posix()} show {d.as_posix()}`, "
-            "before the next step.")
+            f"Re-read {', '.join(where)}, and run `python3 {(SCRIPTS / 'tempo_state.py').as_posix()} show {d.as_posix()}`, "
+            f"before the next step. Then run {command} and do the one action it prints.")
     if s.get("status") == "WAITING-ON-JORGE" and s.get("waiting"):
-        line += f" It waits on Jorge: {(d / s['waiting']).as_posix()}; ask again only as §4.2 says."
+        line += f" It waits on Jorge: {(d / s['waiting']).as_posix()}; "
+        line += "that command says how to ask again."
     elif s.get("next"):
         line += f" Next action: {s['next']}"
     return line
@@ -169,6 +156,7 @@ def waiting(session, raw):
 
 
 def main():
+    tempo_state = access()  # before stdin is read: see access()
     raw = sys.stdin.read()
     try:
         data = json.loads(raw or "{}")
@@ -177,9 +165,11 @@ def main():
     if data.get("source", "compact") != "compact":
         return
     cwd = Path(data.get("cwd") or os.getcwd())
-    tempo_state = access()
     try:
-        lines = [note(d, s) for d, s in open_tasks(cwd, raw)]
+        tasks = open_tasks(cwd, raw)
+        import tempo_next
+        held = tempo_next.held() if tasks else {}  # once per run: it reads every file under references/
+        lines = [note(d, s, held) for d, s in tasks]
     except tempo_state.Reran:
         return
     try:
@@ -187,8 +177,9 @@ def main():
     except Exception:  # noqa: BLE001 - the notes on the tasks still go out
         block, notes = "", []
     text = ("TEMPO: the conversation was compacted while these TEMPO tasks are open. The summary does not carry the "
-            f"orchestrator's rules: re-read the named sections of {SKILL.as_posix()} (and §0 for the script paths) "
-            "before you act on a task you are running here. Ignore a task another session runs.\n" + "\n".join(lines))
+            f"orchestrator's rules: re-read what each line names, the sections of {SKILL.as_posix()} among them (and §0 for the script paths), "
+            "before you act on a task you are running here. Ignore a task another session runs. Agents in flight keep running: "
+            "a compaction is not a restart, so send them no message for it.\n" + "\n".join(lines))
     text = "\n".join([*([text] if lines else []), *notes])
     if text:
         print(json.dumps({**({"systemMessage": "TEMPO: " + block} if block else {}),
