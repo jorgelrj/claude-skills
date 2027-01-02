@@ -40,7 +40,7 @@ class Stage(Task):
         super().__init__(state, facts)
         self.counters = state.get("counters") or {}
         self.n = self.counters.get("review", 0)
-        self.m = self.counters.get("qa", 0) + 1
+        self.m = _qa_round(self)
 
     def value(self, name, key):
         return known(self.facts[name].get(key), f"{name}.{key}")
@@ -576,7 +576,15 @@ def _accepted(t):
 
 
 def _qa_round(t):
-    return (t.state.get("counters") or {}).get("qa", 0) + 1
+    """The QA round the task is in: the one after the last logged, or that one itself while its PASS was logged without
+    the next stage and still holds (#431): the audit and the way to SHIP are then still owed, no new round."""
+    n = (t.state.get("counters") or {}).get("qa", 0)
+    report, last = t.facts.get("qa"), (t.facts.get("log") or [None])[-1]
+    if not (n and report and last and t.state.get("stage") == "QA" and report.get("round") == n):
+        return n + 1
+    if (last["stage"], last["result"], last["to"] or "", _leaf(last["artifact"])) != ("QA", "PASS", "", report["file"]):
+        return n + 1
+    return n if known(report.get("accepted"), "qa.accepted") or known(report.get("holds"), "qa.holds") else n + 1
 
 
 def _report(t):

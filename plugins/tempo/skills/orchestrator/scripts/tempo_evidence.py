@@ -17,7 +17,8 @@ Usage: tempo_evidence.py <command> --repo DIR ...
                     criteria cite under <task>/qa/, and write the comment body to FILE, which must be in <task>/qa/. --criteria takes the files
                     that hold the criteria text (spec.md, repro.md, wo-01.md, plan.md, task.md for DW-n). The task
                     branch names the comment: --task-branch, else the task's `task_branch`; in a joint
-                    report it also picks the repo's own §1 line. --head is the pushed head: when it is not the QA
+                    report it also picks the repo's own §1 line, and of several on that branch the one whose
+                    commit --repo holds. --head is the pushed head: when it is not the QA
                     head, the two must have the same tree (FOLD), else ERROR; but <task>/stamp-moves.txt (one
                     `<FROM> <HEAD>` line per base update QA did not repeat, or doc-only move before one: `tempo_base.py carry`, 3.12.1) may lead from the QA head to it, and
                     the footer then says the pushed head was not retested. --doc-only-move accepts another
@@ -243,8 +244,8 @@ def parse_report(text, tbranch=""):
     title = text.splitlines()[0] if text else ""
     rnd = re.search(r"/\s*R(\d+)", title)
     heads = [m.groups() for m in (BRANCH_LINE.search(x) for x in s.get(1, [])) if m]
-    mine = [h for b, h in heads if b == tbranch]   # a joint report has one line per repo
-    head = mine[0] if mine else (heads[0][1] if heads else "")
+    # a joint report has one line per repo, and one ticket gives every repo the same branch name: own_head picks
+    heads = [h for b, h in heads if b == tbranch] or [h for _, h in heads]
     result = " ".join(s.get(6, []))
     results = []
     for item in s.get(3, []):
@@ -253,7 +254,8 @@ def parse_report(text, tbranch=""):
             results.append({"tag": m.group(1), "status": m.group(2), **fields(m.group(3))})
     return {
         "round": int(rnd.group(1)) if rnd else 1,
-        "head": head,
+        "head": heads[0] if heads else "",
+        "heads": heads,
         "environment": s.get(2, []),
         "results": results,
         "regression": s.get(4, []),
@@ -394,6 +396,11 @@ def git_tree(repo, rev):
     return r.stdout.strip() if r.returncode == 0 else ""
 
 
+def own_head(repo, heads):
+    """The one of a report's commits that `repo` holds (as tempo_audit.held picks it), else the first."""
+    return next((h for h in heads if git_tree(repo, h)), heads[0] if heads else "")
+
+
 def trail(repo, record, qa_head):
     """[(commit, tree)] that the last QA PASS covers, from its own head on: each line of record (`<FROM> <HEAD>`, a base
     update QA did not repeat) whose FROM has the tree reached so far adds its HEAD."""
@@ -457,6 +464,8 @@ def render(args):
     report = Path(args.report)
     tbranch = task_branch(args)
     rep = parse_report(report.read_text(encoding="utf-8", errors="replace"), tbranch)
+    if len(rep["heads"]) > 1:
+        rep["head"] = own_head(args.repo, rep["heads"])
     if rep["result"] != "PASS" and not (getattr(args, "standalone", False) and rep["result"] == "FAIL"):
         raise Fail(f"{report.name} is {rep['result'] or 'without a result'}; only the PASS round a push rests on is posted")
     qa_dir = os.path.normpath(str((Path(args.task) / "qa").absolute()))

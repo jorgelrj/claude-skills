@@ -319,6 +319,31 @@ class Render(Base):
         self.assertIn("## Joint QA: PASS", body)
         self.assertIn("Checked on `bbbbbbbbbb` of `feat/PD-9-web`", body)
 
+    def test_joint_report_of_repos_on_one_branch_name(self):
+        # #430: one ticket gives every repo the same branch name; each repo's comment rests on its own commit.
+        def commit(repo, name):
+            git = ["git", "-C", str(repo), "-c", "user.name=t", "-c", "user.email=t@example.com"]
+            subprocess.run([*git, "init", "-q"], check=True)
+            (repo / name).write_text(name)
+            subprocess.run([*git, "add", name], check=True)
+            subprocess.run([*git, "commit", "-q", "-m", name], check=True)
+            return subprocess.run([*git, "rev-parse", "HEAD"], check=True, capture_output=True, text=True).stdout.strip()
+        api = self.tmp / "api"
+        api.mkdir()
+        heads = {api: commit(api, "api.txt"), self.repo: commit(self.repo, "web.txt")}
+        (self.task / "qa-joint-r1.md").write_text(REPORT.replace("/ R2", "/ R1").replace(
+            "- Branch: feat/PD-9-login at 0123456789abcdef0123 (tree fedcba9876543210)",
+            f"- api: Branch: feat/PD-9 at {heads[api]} (tree 1)\n- web: Branch: feat/PD-9 at {heads[self.repo]} (tree 2)"))
+        for repo, head in heads.items():
+            code, out = self.render("--task-branch", "feat/PD-9", "--repo", str(repo), "--head", head,
+                                    report="qa-joint-r1.md")
+            self.assertEqual(code, 0, out)
+            self.assertIn(f"Checked on `{head[:10]}` of `feat/PD-9`", self.out.read_text())
+        moved = commit(self.repo, "more.txt")  # code QA did not see: still refused, with the repo's own commit
+        code, out = self.render("--task-branch", "feat/PD-9", "--head", moved, report="qa-joint-r1.md")
+        self.assertEqual(code, 2)
+        self.assertIn(f"QA checked {heads[self.repo][:10]}", out)
+
     def test_a_fail_report_is_not_posted(self):
         (self.task / "qa-r2.md").write_text(REPORT.replace("## 6 Result\nPASS.", "## 6 Result\nFAIL."))
         code, out = self.render()
