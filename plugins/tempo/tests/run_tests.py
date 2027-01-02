@@ -51,7 +51,7 @@ MISSING_PACKAGE = re.compile(r"pyyaml|jsonschema|cannot be imported", re.I)
 # opens such a file itself and is not listed here (a script the test starts is not watched). A file read at import or in
 # setUpModule needs the whole file listed; one read in setUpClass, the whole class.
 FAST = (
-    "test_agent_scratch_rule", "test_agents", "test_brief_source_text", "test_check_doc", "test_docs_reference", "test_next", "test_pr_blockers",
+    "test_agent_scratch_rule", "test_agents", "test_brief_source_text", "test_browser_profile_rule_repro", "test_check_doc", "test_docs_reference", "test_next", "test_pr_blockers",
     "test_prompt", "test_relay_wiring", "test_replay", "test_replay_explained", "test_reorient", "test_repro_guard", "test_repro_rules",
     "test_skill_refs", "test_stale_commands",
     "test_brief.Brief.test_the_command_runs_the_script_without_the_orchestrator",
