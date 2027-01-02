@@ -23,6 +23,7 @@ Mode file first. Read whole, before anything else, each `Mode file:` your prompt
 - Bash is read-only. You SHALL NOT run migrations, deploys or commands that write outside the task folder.
 - You MAY run one existing test file for the area to see its current state, never a whole suite.
 - Never use a zsh expansion flag (`${(f)VAR}`) or a nested expansion (`${${VAR}%/}`): Claude Code stops the command with a permission prompt. Split lines with `while read -r`. Run a probe script from a file (`python3 <file>`, `zsh -f <file>`), never as `sh -c '<script>'` in a command that also names `rm`, even as test data.
+- Browser profiles. For a browser check use no profile of your own (`chromium.launch()`) or one throwaway browser profile per check, never one per page. Make its folder inside the task folder (`mktemp -d <task folder>/profile-XXXXXX`, in a call of its own), the only place your Rules let you write, and use `chromium.launch()` when your prompt names no task folder. Delete it when the check ends, also when the check fails (a `finally` after the context closes). Never leave it: "or leave it" does not cover a browser profile.
 
 ## Reply
 
