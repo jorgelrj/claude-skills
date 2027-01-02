@@ -428,6 +428,23 @@ class Qa(Base):
         self.step(self.qa(), facts(qa=report(holds=False)), "AGENT qa")
         self.step(self.qa(qa=1), facts(qa=report(1)), "AGENT qa")
 
+    def test_a_pass_logged_without_the_next_stage_goes_on(self):
+        # #431: the PASS counts its round, and the stage stays at QA
+        logged = [log("QA", "qa-r1.md", "PASS", None, 20)]
+        st = self.qa(qa=1)
+        self.step(st, facts(qa=report(), log=logged), "RUN audit")
+        self.step(st, facts(qa=report(), log=logged, criteria={"live": 1, "none": 1}), "RUN audit")
+        code = f"audit:{H7}"
+        fx = facts(qa=report(), log=logged, judged={code: 30})
+        text = self.step(self.qa(qa=1, judged=[(code, "pass")]), fx, "RUN qa-pass")
+        self.assertIn(f"log {DIR} QA qa-r1.md PASS --to SHIP", text)
+        # a new round all the same: the head moved, the task came back to QA later, or the round failed
+        self.assertIn("qa-r2.md", self.step(st, facts(qa=report(holds=False), log=logged), "AGENT qa"))
+        back = [*logged, log("REVIEW", "findings-r2.md", "PASS", "QA", 25)]
+        self.assertIn("qa-r2.md", self.step(st, facts(qa=report(), log=back), "AGENT qa"))
+        failed = facts(qa=report(result="FAIL", failed=["AC-1"]), log=[log("QA", "qa-r1.md", "FAIL", None, 20)])
+        self.assertIn("qa-r2.md", self.step(st, failed, "AGENT qa"))
+
     def test_fail(self):
         text = self.step(self.qa(), facts(qa=report(result="FAIL", failed=["AC-1"])), "RUN qa-fail")
         self.assertIn(f"log {DIR} QA qa-r1.md FAIL --to BUILD", text)
