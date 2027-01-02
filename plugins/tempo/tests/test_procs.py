@@ -1125,16 +1125,253 @@ class DeadSession(unittest.TestCase):
         self.assertFalse(tempo_procs.dead_session(nohup))
 
 
+class Profiles(unittest.TestCase):
+    """#427: `profile` makes a task's browser profile folders, and a full teardown deletes those and no other."""
+
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp(prefix="tempo-procs-test-")).resolve()
+        self.addCleanup(shutil.rmtree, self.tmp, True)
+        self.cache = self.tmp / "cache"
+        state_seed.use(self, self.cache)
+        self.task = self.tmp / "repo" / ".tempo" / "T-001"
+        task(self.task)
+        self.outside = self.tmp / "outside"
+        self.outside.mkdir()
+        (self.outside / "file").write_text("x")
+        me = os.getpid()
+        self.table = {me: {**proc(me, 1, "python3 tempo_procs.py"), "cwd": str(self.tmp)}}
+        self.patch(tempo_procs, "HOME_CACHE", self.cache)
+        self.snapshot = self.patch(tempo_procs, "snapshot", mock.Mock(side_effect=lambda *a, **k: dict(self.table)))
+
+    def patch(self, target, name, value):
+        patcher = mock.patch.object(target, name, value)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        return value
+
+    def run_main(self, *args):
+        with contextlib.redirect_stdout(io.StringIO()) as out, contextlib.redirect_stderr(io.StringIO()) as err:
+            code = tempo_procs.main(list(args))
+        return code, out.getvalue(), err.getvalue()
+
+    def profile(self, d=None):
+        code, out, err = self.run_main("profile", "--task", str(d or self.task))
+        self.assertEqual((code, err, out.count("\n")), (0, "", 1))
+        made = Path(out.strip())
+        (made / "file").write_text("x")
+        return made
+
+    def link(self, at, to):
+        try:
+            os.symlink(to, at, target_is_directory=True)
+        except (OSError, NotImplementedError):
+            self.skipTest("no symlinks here")
+
+    def test_profile_makes_a_new_folder_of_the_task_and_prints_only_its_path(self):
+        first, second = self.profile(), self.profile()
+        self.assertNotEqual(first, second)
+        for made in (first, second):
+            self.assertEqual(made.parent, self.cache / "profiles" / tempo_procs.tag(self.task))
+            self.assertTrue(made.name.startswith("profile-") and made.is_dir())
+
+    def test_profile_refuses_a_folder_that_is_no_task(self):
+        code, out, err = self.run_main("profile", "--task", str(self.tmp / "repo" / ".tempo" / "T-009"))
+        self.assertEqual((code, out), (1, ""))
+        self.assertIn("is no task", err)
+        self.assertFalse((self.cache / "profiles").exists())
+
+    def test_profile_refuses_a_profile_folder_that_leads_elsewhere(self):
+        for at in (self.cache / "profiles", self.cache / "profiles" / tempo_procs.tag(self.task)):
+            with self.subTest(at=at.name):
+                at.parent.mkdir(parents=True, exist_ok=True)
+                self.link(at, self.outside)
+                code, out, err = self.run_main("profile", "--task", str(self.task))
+                self.assertEqual((code, out), (1, ""))
+                self.assertIn("refusing", err)
+                self.assertEqual(os.listdir(self.outside), ["file"])
+                at.unlink()
+
+    def test_a_teardown_deletes_the_task_s_profiles_and_a_second_one_deletes_nothing(self):
+        made = self.profile()
+        lines, bad = tempo_procs.teardown(self.task)
+        self.assertEqual((lines, bad), ([f"DELETED: T-001 profile {made}"], 0))
+        self.assertFalse(made.parent.exists())
+        self.assertIn(f"DELETED: T-001 profile {made}", (self.task / "procs.log").read_text(encoding="utf-8"))
+        self.assertEqual(tempo_procs.teardown(self.task), (["TEARDOWN: T-001 nothing running"], 0))
+
+    def test_only_a_full_teardown_deletes(self):
+        made = self.profile()
+        for kwargs in ({"services_only": True}, {"label": "app"}):
+            with self.subTest(kwargs):
+                tempo_procs.teardown(self.task, **kwargs)
+                self.assertTrue((made / "file").exists())
+        lines, bad = tempo_procs.teardown(self.task, dry_run=True)
+        self.assertEqual((lines, bad), ([f"WOULD DELETE: T-001 profile {made}"], 0))
+        self.assertTrue((made / "file").exists())
+
+    def test_a_folder_that_was_not_made_for_the_task_stays(self):
+        other = self.tmp / "repo" / ".tempo" / "T-002"
+        task(other)
+        theirs = self.profile(other)
+        unrecorded = self.tmp / "profile-x"
+        unrecorded.mkdir()
+        mine = self.profile()
+        tempo_procs.teardown(self.task)
+        self.assertFalse(mine.exists())
+        self.assertTrue((theirs / "file").exists() and unrecorded.exists())
+
+    def test_a_profile_that_is_a_symlink_stays_with_its_target(self):
+        entry = self.profile().parent / "profile-link"
+        self.link(entry, self.outside)
+        lines, bad = tempo_procs.teardown(self.task)
+        self.assertTrue(entry.is_symlink() and (self.outside / "file").exists())
+        self.assertIn(f"KEPT: T-001 profile {entry} (a symlink)", lines)
+        self.assertEqual(bad, 0)
+
+    def test_a_symlink_inside_a_profile_is_not_followed(self):
+        made = self.profile()
+        self.link(made / "link", self.outside)
+        tempo_procs.teardown(self.task)
+        self.assertFalse(made.exists())
+        self.assertTrue((self.outside / "file").exists())
+
+    def test_nothing_goes_when_the_task_s_profile_folder_is_a_symlink(self):
+        (self.outside / "profile-a").mkdir()
+        for name in ("profiles", tempo_procs.tag(self.task)):
+            with self.subTest(name=name):
+                at = self.cache / "profiles"
+                target = self.outside
+                if name == "profiles":
+                    (self.tmp / "elsewhere" / tempo_procs.tag(self.task) / "profile-a").mkdir(parents=True)
+                    target = self.tmp / "elsewhere"
+                else:
+                    at.mkdir(parents=True)
+                    at = at / name
+                at.parent.mkdir(parents=True, exist_ok=True)
+                self.link(at, target)
+                lines, bad = tempo_procs.teardown(self.task)
+                self.assertEqual(bad, 0)
+                self.assertTrue(lines[0].startswith("KEPT: T-001 profile "), lines)
+                self.assertTrue((at / "profile-a" if name != "profiles" else target / tempo_procs.tag(self.task) / "profile-a").is_dir())
+                at.unlink()
+                if name == "profiles":
+                    shutil.rmtree(target)
+
+    def test_a_profile_that_a_live_process_names_stays(self):
+        used, idle = self.profile(), self.profile()
+        named = f"/private{used.as_posix()}" if used.as_posix().startswith("/") else used.as_posix()
+        self.table[7] = proc(7, 1, f"chrome --user-data-dir={named} --headless")
+        self.table[8] = proc(8, 1, f"tail -f {idle.as_posix()}-old/log")  # a longer name is another folder
+        lines, bad = tempo_procs.teardown(self.task)
+        self.assertTrue((used / "file").exists())
+        self.assertFalse(idle.exists())
+        self.assertIn(f"KEPT: T-001 profile {used} (a live process uses it)", lines)
+        self.assertEqual(bad, 0)
+
+    def test_a_process_that_works_in_the_profile_folder_keeps_every_profile(self):
+        first, second = self.profile(), self.profile()
+        self.table[7] = {**proc(7, 1, f"chrome --user-data-dir={first.name}"), "cwd": str(first.parent)}
+        lines, bad = tempo_procs.teardown(self.task)
+        self.assertTrue((first / "file").exists() and (second / "file").exists())
+        self.assertEqual(sorted(lines), sorted(f"KEPT: T-001 profile {p} (a live process uses it)" for p in (first, second)))
+        self.assertEqual(bad, 0)
+
+    def test_a_process_that_works_below_a_profile_keeps_that_one(self):
+        used, idle = self.profile(), self.profile()
+        (used / "Default").mkdir()
+        self.table[7] = {**proc(7, 1, "chrome --user-data-dir=."), "cwd": str(used / "Default")}
+        self.table[8] = {**proc(8, 1, "sleep 9"), "cwd": f"{idle}-old"}  # a longer name is another folder
+        tempo_procs.teardown(self.task)
+        self.assertTrue((used / "file").exists())
+        self.assertFalse(idle.exists())
+
+    # what lsof prints under LC_ALL=C for a folder below /Volumes/café: literal backslashes
+    ESCAPED = r"/Volumes/caf\xc3\xa9/cache/profiles"
+
+    def test_an_escaped_working_folder_of_the_profile_folder_keeps_every_profile(self):
+        first, second = self.profile(), self.profile()
+        cwd = f"{self.ESCAPED}/{tempo_procs.tag(self.task)}"
+        self.table[7] = {**proc(7, 1, f"chrome --user-data-dir={first.name}"), "cwd": cwd}
+        tempo_procs.teardown(self.task)
+        self.assertTrue((first / "file").exists() and (second / "file").exists())
+
+    def test_an_escaped_working_folder_below_a_profile_keeps_that_one(self):
+        used, idle = self.profile(), self.profile()
+        cwd = f"{self.ESCAPED}/{tempo_procs.tag(self.task)}/{used.name}/Default"
+        self.table[7] = {**proc(7, 1, "chrome --user-data-dir=."), "cwd": cwd}
+        tempo_procs.teardown(self.task)
+        self.assertTrue((used / "file").exists())
+        self.assertFalse(idle.exists())
+
+    def test_a_working_folder_in_another_letter_case_keeps_the_profile(self):
+        used = self.profile()
+        cwd = f"{str(self.cache).upper()}/profiles/{tempo_procs.tag(self.task)}/{used.name}"
+        self.table[7] = {**proc(7, 1, "chrome --user-data-dir=."), "cwd": cwd}
+        tempo_procs.teardown(self.task)
+        self.assertTrue((used / "file").exists())
+
+    @unittest.skipIf(os.name == "nt", "Windows reads no working folder")
+    def test_nothing_goes_when_the_working_folders_cannot_be_read(self):
+        made = self.profile()
+        del self.table[os.getpid()]["cwd"]
+        lines, bad = tempo_procs.teardown(self.task)
+        self.assertTrue((made / "file").exists())
+        self.assertEqual((lines, bad), ([f"KEPT: T-001 profile {made.parent} (the processes cannot be listed)"], 0))
+
+    def test_a_folder_that_could_not_be_deleted_is_not_reported_as_a_process(self):
+        folder = "FAILED: T-001 profile /c/profiles/t/profile-a (busy)"
+        process = "FAILED: T-001 profile  pid 5 still running after SIGKILL"  # a process whose label is "profile"
+        said = ("TEARDOWN: 1 browser profile folder(s) could not be deleted; see each FAILED profile line and delete "
+                "the folder by hand\n")
+        stopped = "TEARDOWN: 1 process(es) could not be stopped; run /tempo:sweep\n"
+        for lines, bad, want in (([folder], 1, said), ([folder, process], 2, stopped + said)):
+            with self.subTest(bad=bad), mock.patch.object(tempo_procs, "teardown", return_value=(lines, bad)), \
+                    contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()) as err:
+                tempo_state.teardown(self.task, False)
+                self.assertEqual(err.getvalue(), want)
+
+    def test_nothing_goes_without_a_process_table(self):
+        made = self.profile()
+        self.patch(tempo_procs, "task_targets", mock.Mock(return_value={}))
+        for case, effect in (("empty", lambda *a, **k: {}), ("raises", [dict(self.table), RuntimeError("no table")])):
+            with self.subTest(case):
+                self.snapshot.side_effect = effect
+                lines, bad = tempo_procs.teardown(self.task)
+                self.assertTrue((made / "file").exists())
+                self.assertEqual(bad, 0)
+                self.assertEqual([l.split()[0] for l in lines], ["KEPT:"])
+
+    def test_a_folder_that_cannot_be_deleted_is_a_failure_and_the_teardown_goes_on(self):
+        made = self.profile()
+        with mock.patch.object(tempo_procs.shutil, "rmtree", side_effect=OSError("busy")):
+            lines, bad = tempo_procs.teardown(self.task)
+        self.assertEqual((lines, bad), ([f"FAILED: T-001 profile {made} (busy)"], 1))
+        self.assertIn("FAILED: T-001 profile", (self.task / "procs.log").read_text(encoding="utf-8"))
+
+    def test_a_teardown_leaves_worktrees_and_build_outputs(self):
+        builds = (self.tmp / "repo" / ".tempo" / "worktrees" / "T-001-wo-01" / "build" / "file",
+                  self.cache / "campaigns" / "c1" / "stack" / "r" / "build" / "file")
+        for f in builds:
+            f.parent.mkdir(parents=True)
+            f.write_text("x")
+        self.profile()
+        tempo_procs.teardown(self.task)
+        self.assertTrue(all(f.exists() for f in builds))
+
+
 class Preflight(unittest.TestCase):
     """#290: the sweep before a campaign or fleet launches."""
 
-    def run_preflight(self, value):
+    def run_preflight(self, value, free=500 * 1024**3):
         out, seen = io.StringIO(), []
+        usage = mock.Mock(side_effect=free) if isinstance(free, Exception) else mock.Mock(return_value=mock.Mock(free=free))
         config = json.dumps({"config": {"fleet": {} if value is None else {"preflight": value}}})
         with mock.patch.object(tempo_procs, "cfg", return_value=config), \
                 mock.patch.object(tempo_procs, "sweep", lambda a: seen.append(a) or 0), \
+                mock.patch.object(tempo_procs.shutil, "disk_usage", usage), \
                 mock.patch.object(sys, "stdout", out):
-            tempo_procs.main(["preflight", "--repo", "/r"])
+            self.assertEqual(tempo_procs.main(["preflight", "--repo", "/r"]), 0)
+        usage.assert_called_once_with("/r")
         return out.getvalue().strip(), seen
 
     def test_the_mode_decides_whether_it_sweeps_and_stops(self):
@@ -1144,6 +1381,18 @@ class Preflight(unittest.TestCase):
             self.assertEqual((seen[0].kill, seen[0].kill_pid, seen[0].show_in_use), (kill, None, False))
         for value in ("off", False):
             self.assertEqual(self.run_preflight(value), ("PREFLIGHT: off", []))
+
+    def test_low_disk_space_is_one_warning_line_in_every_mode(self):
+        for value, mode, swept in ((None, "list", 1), ("stop-leftovers", "stop-leftovers", 1), ("off", "off", 0)):
+            with self.subTest(mode=mode):
+                said, seen = self.run_preflight(value, free=int(3.25 * 1024**3))
+                self.assertEqual(said, f"PREFLIGHT: {mode}\nPREFLIGHT: LOW DISK: 3.2 GB free (below 20 GB)")
+                self.assertEqual(len(seen), swept)
+
+    def test_enough_or_unreadable_disk_space_says_nothing(self):
+        for free in (20 * 1024**3, OSError("no such volume")):
+            with self.subTest(free=free):
+                self.assertEqual(self.run_preflight("off", free=free), ("PREFLIGHT: off", []))
 
 
 @contextlib.contextmanager

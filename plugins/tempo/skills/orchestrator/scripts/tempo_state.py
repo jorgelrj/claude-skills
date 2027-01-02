@@ -328,8 +328,13 @@ def teardown(d, services_only):
         lines, bad = tempo_procs.teardown(d, services_only=services_only, quiet=True)
         for line in lines:
             print(line)
-        if bad:
-            print(f"TEARDOWN: {bad} process(es) could not be stopped; run /tempo:sweep", file=sys.stderr)
+        # a process line has two spaces after its label, so one labelled "profile" is not taken for a folder
+        folders = sum(1 for line in lines if re.match(r"FAILED: \S+ profile (?! )", line))
+        if bad - folders > 0:
+            print(f"TEARDOWN: {bad - folders} process(es) could not be stopped; run /tempo:sweep", file=sys.stderr)
+        if folders:
+            print(f"TEARDOWN: {folders} browser profile folder(s) could not be deleted; see each FAILED profile line "
+                  "and delete the folder by hand", file=sys.stderr)
     except Exception as e:
         print(f"TEARDOWN: error {e}; run /tempo:sweep", file=sys.stderr)
 
