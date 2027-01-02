@@ -5,6 +5,9 @@ accounts at once. Each command is routed by the project or space it names. It's 
 script with no dependencies (Python 3.8+) and runs on macOS, Linux and
 Windows/WSL.
 
+To give claude.ai and the Claude apps the same accounts, read-only, host the
+[connector](../../connector).
+
 ## Install
 
 From the [jorgelrj-skills](../../../../README.md) marketplace:
