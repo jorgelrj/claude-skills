@@ -1135,8 +1135,9 @@ def teardown(d, services_only=False, dry_run=False, label=None, quiet=False):
                     if not r.get("stopped") and (label is None or r["label"] == label) and r.get("started_at", 0) <= began:
                         r["stopped"] = now
             _change_ledger(d, mark)
-        if targets or any(l.startswith(("RAN", "EXITED", "UNSURE", "DELETED", "FAILED", "KEPT"))
-                          for l in lines):
+        # a child's folder may be gone: nowhere to log, and its parent's processes still have to be stopped
+        if d.is_dir() and (targets or any(l.startswith(("RAN", "EXITED", "UNSURE", "DELETED", "FAILED", "KEPT"))
+                                          for l in lines)):
             with open(d / "procs.log", "a", encoding="utf-8") as f:
                 f.write(f"{time.strftime('%Y-%m-%d %H:%M:%S')} teardown{' services' if services_only else ''}\n"
                         + "".join(f"  {l}\n" for l in lines))

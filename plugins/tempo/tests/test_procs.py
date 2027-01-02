@@ -1220,6 +1220,18 @@ class Profiles(unittest.TestCase):
         self.assertFalse(mine.exists())
         self.assertTrue((theirs / "file").exists() and unrecorded.exists())
 
+    def test_a_child_whose_folder_is_gone_does_not_stop_the_teardown_of_its_parent(self):
+        child = self.tmp / "repo" / ".tempo" / "T-002"
+        task(child)
+        theirs, mine = self.profile(child), self.profile()
+        shutil.rmtree(child)
+        self.patch(tempo_procs, "children_of", lambda d, skip_running=False: [child] if Path(d) == self.task else [])
+        code, out, err = self.run_main("teardown", "--task", str(self.task))
+        self.assertEqual((code, err), (0, ""))
+        self.assertEqual(out.count("DELETED: "), 2)
+        self.assertFalse(theirs.exists() or mine.exists())
+        self.assertFalse(child.exists())  # no log brings the folder back
+
     def test_a_profile_that_is_a_symlink_stays_with_its_target(self):
         entry = self.profile().parent / "profile-link"
         self.link(entry, self.outside)
