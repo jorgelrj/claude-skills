@@ -56,6 +56,7 @@ FAST = (
     "test_skill_refs", "test_stale_commands",
     "test_brief.Brief.test_the_command_runs_the_script_without_the_orchestrator",
     "test_run_tests.Affected",
+    "test_guard_push.GhStack.test_the_safety_row_names_the_gh_stack_pushes",
     "test_campaign.Docs",
     "test_config.Config.test_init_covers_every_schema_key_in_its_table",
     "test_config.Config.test_the_exclude_step_is_a_command_in_every_caller",
